@@ -1455,7 +1455,8 @@ class Editor2D(QWidget):
             return
         if hit[0] == "side":
             _, curve, i = hit
-            self.ctrl.edit("side", lambda data: move_side_point(data, curve, i, a, b), key=key)
+            lim = tuple(self.ctrl.platform.x_lim) if self.ctrl.platform is not None else None
+            self.ctrl.edit("side", lambda data: move_side_point(data, curve, i, a, b, lim), key=key)
         elif hit[0] == "plan":
             _, i, _sgn = hit
             u = float(d.u_of(a))
@@ -1486,7 +1487,10 @@ class Editor2D(QWidget):
 
 
 # ---------------------------------------------------------------- funkce úprav dat (sdílené s panely)
-def move_side_point(d, curve, i, x, z):
+def move_side_point(d, curve, i, x, z, lim=None):
+    """Posun bodu boční křivky. Body jdou zleva doprava; vnitřní bod smí až k limitu délky auta (lim = (x
+    předního, x zadního limitu)) – body za ním včetně krajního (přední/zadní hrana, společná oběma křivkám)
+    se odsunou s ním, ať se dá zadní/přední stěna dotáhnout až k limitu."""
     cur = d[curve]
     other = d["bottom" if curve == "top" else "top"]
     n = len(cur)
@@ -1498,8 +1502,29 @@ def move_side_point(d, curve, i, x, z):
         x = max(x, cur[-2][0] + 2, other[-2][0] + 2)
         cur[-1][0] = other[-1][0] = x
     else:
-        x = min(max(x, cur[i - 1][0] + 1), cur[i + 1][0] - 1)
+        # mez: limit délky auta (nebo hrana karoserie, pokud už leží za ním) s místem pro body za/před bodem
+        if lim:
+            hi, lo = max(lim[1], cur[-1][0]), min(lim[0], cur[0][0])
+            x = min(max(x, lo + (i - 1) + 2), hi - (n - 2 - i) - 2)
+        else:                                          # bez platformy jen mezi sousedy jako dřív
+            x = min(max(x, cur[i - 1][0] + (2 if i == 1 else 1)), cur[i + 1][0] - (2 if i == n - 2 else 1))
         cur[i][0] = x
+        for j in range(i + 1, n):                      # odsunout body za bodem (krajní o 2 mm)
+            gap = 2 if j == n - 1 else 1
+            if cur[j][0] < cur[j - 1][0] + gap:
+                cur[j][0] = round(cur[j - 1][0] + gap, 1)
+        for j in range(i - 1, -1, -1):                 # ... a před ním
+            gap = 2 if j == 0 else 1
+            if cur[j][0] > cur[j + 1][0] - gap:
+                cur[j][0] = round(cur[j + 1][0] - gap, 1)
+        # krajní body jsou společné oběma křivkám
+        for e, nb in ((0, 1), (-1, -2)):
+            if other[e][0] != cur[e][0]:
+                other[e][0] = cur[e][0]
+                if e == 0 and other[nb][0] < cur[0][0] + 2:
+                    other[nb][0] = round(cur[0][0] + 2, 1)
+                if e == -1 and other[nb][0] > cur[-1][0] - 2:
+                    other[nb][0] = round(cur[-1][0] - 2, 1)
     cur[i][1] = z
 
 

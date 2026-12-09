@@ -489,15 +489,27 @@ class Channel:
             d /= np.linalg.norm(d)
             ang = np.radians(float(np.clip(self.data["a"].get("naca_angle", 7.0), 2.0, 25.0)))
             lip = max(self.wall("a"), 0.3)                  # obruba nad hrdlem
-            Aeff = A - n * (h / 2 + lip)
-            h = h + lip
+            u = np.cross(n, d)
+            # zakřivená karoserie (bok přechází ve střechu): okraje hrdla by po tečné rovině vylezly nad povrch –
+            # změří se skutečná hloubka horní hrany hrdla po šířce a hrdlo se zanoří o chybějící kus
+            top = A - n * lip
+            dmin = lip
+            for x in (-0.5, -0.25, 0.25, 0.5):
+                Pt = top + u * (x * w)
+                Si, ni = self.surface(Pt)
+                dmin = min(dmin, float(np.dot(Si - Pt, ni)))
+            extra = float(np.clip(lip - dmin, 0.0, 1.5 * h))
+            Aeff = A - n * (h / 2 + lip + extra)
+            h = h + lip + extra
+            # za hrdlem kanál pokračuje ve sklonu rampy dovnitř karoserie (po tečně by na vypouklém boku vyšel ven)
+            dd = d * np.cos(ang) - n * np.sin(ang)
             P[0] = Aeff
-            D[0] = d
-            P.append(Aeff + d * max(0.6 * h, 4.0))
-            D.append(d)
+            D[0] = dd
+            P.append(Aeff + dd * max(0.6 * h, 4.0))
+            D.append(dd)
             src.append(("auto",))
             self._V0 = n
-            self.naca = dict(A=A.copy(), n=n, s=d, u=np.cross(n, d), W=w, H=h, L=h / np.tan(ang))
+            self.naca = dict(A=A.copy(), n=n, s=d, u=u, W=w, H=h, L=h / np.tan(ang), sink=extra)
         if nA is not None and self.straight("a"):
             P.append(A + nA * self.stub("a", rA))
             D[0] = nA

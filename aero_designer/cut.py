@@ -422,6 +422,11 @@ def cut(design, body, channels, cancel=None):
         if parts:
             walls[ci] = parts[0] if len(parts) == 1 else parts[0].merge(parts[1:])
     if extra_body:
+        # normály všech dílů ve stejném typu – jinak VTK při spojení pole normál zahodí a zobrazení si je
+        # dopočítá samo (tmavé čáry na švech sítě karoserie)
+        for m in [body_cut] + extra_body:
+            if "Normals" in m.point_data:
+                m.point_data["Normals"] = np.asarray(m.point_data["Normals"], float)
         body_cut = body_cut.merge(extra_body)
         if "Normals" in body_cut.point_data:
             body_cut.GetPointData().SetActiveNormals("Normals")

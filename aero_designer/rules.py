@@ -306,6 +306,8 @@ def _channels_rule(d, plat, chs):
     if fails:
         st, val = FAIL, "kolize"
         txt = ". ".join(fails) + ". Interiér musí zůstat celý obalený karoserií, heatbox jen napojte na otvor nebo obtékejte."
+        if warns:                                   # i při kolizi ukázat, kde kanál vychází ven / má tenkou stěnu
+            txt += " Dále: " + ". ".join(warns) + "."
         pts = np.vstack(fpts)
     elif warns:
         st = WARN

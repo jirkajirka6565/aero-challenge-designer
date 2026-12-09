@@ -6,10 +6,10 @@ import traceback
 
 import numpy as np
 
-from PySide6.QtCore import QPoint, QSize, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QAction, QKeySequence
+from PySide6.QtCore import QEvent, QPoint, QSize, Qt, QThread, QTimer, Signal
+from PySide6.QtGui import QAction, QFontMetrics, QKeySequence
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QFileDialog, QHBoxLayout, QInputDialog, QLabel, QMainWindow, QMenu,
-                               QMessageBox, QPushButton, QScrollArea, QSplitter, QStackedWidget, QToolButton, QVBoxLayout, QWidget)
+                               QMessageBox, QPushButton, QScrollArea, QSizePolicy, QSplitter, QStackedWidget, QToolButton, QVBoxLayout, QWidget)
 
 from .editor2d import Editor2D, ViewState
 from .model import EDITABLE, STAGE_LABEL, Controller
@@ -317,7 +317,7 @@ class MainWindow(QMainWindow):
         bar.setFixedHeight(44)
         h = QHBoxLayout(bar)
         h.setContentsMargins(12, 0, 12, 0)
-        h.setSpacing(8)
+        h.setSpacing(6)
         seg = QWidget()
         seg.setObjectName("SegGroup")
         seg.setAttribute(Qt.WA_StyledBackground, True)
@@ -327,15 +327,20 @@ class MainWindow(QMainWindow):
         sl.setSpacing(2)
         self.view_group = QButtonGroup(self)
         self.view_btns = {}
+        bold = self.font()
+        bold.setBold(True)
+        fm = QFontMetrics(bold)
         for key, label in (("3d", "3D"), ("side", "Bok"), ("plan", "Půdorys"), ("front", "Čelo")):
             b = QPushButton(label)
             b.setProperty("seg", True)
             b.setCheckable(True)
             b.setCursor(Qt.PointingHandCursor)
+            b.setMinimumWidth(fm.horizontalAdvance(label) + 26)       # zvýrazněný popisek se nesmí oříznout
             b.clicked.connect(lambda _=False, k=key: self.set_view(k))
             self.view_group.addButton(b)
             self.view_btns[key] = b
             sl.addWidget(b)
+        seg.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         h.addWidget(seg)
         h.addStretch(1)
         self.btn_split = icon_button("split", "3D vedle 2D (Ctrl+3)")
@@ -391,22 +396,31 @@ class MainWindow(QMainWindow):
         wl.addWidget(self.bp_op)
         wa.setDefaultWidget(ww)
         bm.addAction(wa)
+        # viditelnost auta nad podkladem (dřív posuvník přímo v liště – zabíral místo)
+        wa2 = QWidgetAction(self)
+        ww2 = QWidget()
+        wl2 = QHBoxLayout(ww2)
+        wl2.setContentsMargins(14, 4, 14, 4)
+        lab2 = QLabel("Viditelnost auta")
+        lab2.setStyleSheet("color: %s;" % K["muted"])
+        self.car_op = QSlider(Qt.Horizontal)
+        self.car_op.setRange(0, 100)
+        self.car_op.setValue(100)
+        self.car_op.setFixedWidth(110)
+        self.car_op.setToolTip("Průhlednost auta v 2D pohledu (kvůli podkladu)")
+        self.car_op.valueChanged.connect(lambda v: self.vs.set(car_opacity=v / 100.0))
+        wl2.addWidget(lab2)
+        wl2.addStretch(1)
+        wl2.addWidget(self.car_op)
+        wa2.setDefaultWidget(ww2)
+        bm.addAction(wa2)
         bm.addSeparator()
         self.a_bp_rm = bm.addAction("Odebrat podklad", self._bp_remove)
         bm.aboutToShow.connect(self._bp_menu_state)
         self.btn_bp.setMenu(bm)
-        lab2 = QLabel("Auto")
-        lab2.setStyleSheet("color: %s;" % K["dim"])
-        self.car_op = QSlider(Qt.Horizontal)
-        self.car_op.setRange(0, 100)
-        self.car_op.setValue(100)
-        self.car_op.setFixedWidth(90)
-        self.car_op.setToolTip("Průhlednost auta v 2D pohledu (kvůli podkladu)")
-        self.car_op.valueChanged.connect(lambda v: self.vs.set(car_opacity=v / 100.0))
         bl.addWidget(self.btn_bp)
-        bl.addSpacing(6)
-        bl.addWidget(lab2)
-        bl.addWidget(self.car_op)
+        bl.addSpacing(4)
+        bl.addWidget(vsep())
         h.addWidget(self.bp_box)
         self.btn_render.clicked.connect(lambda on: self.set_render(on))
         self.btn_mesh = QPushButton("Úprava sítě")
@@ -431,12 +445,80 @@ class MainWindow(QMainWindow):
         h.addWidget(self.btn_rot)
         h.addWidget(self.btn_mesh)
         h.addWidget(self.btn_render)
+        # úzké okno: nástroje, které se nevejdou, se schovají do nabídky „⋯“
+        self.btn_more = QToolButton()
+        self.btn_more.setText("⋯")
+        self.btn_more.setToolTip("Další nástroje (nevešly se do lišty)")
+        self.btn_more.setPopupMode(QToolButton.InstantPopup)
+        self.btn_more.setStyleSheet("QToolButton::menu-indicator { image: none; width: 0; }")
+        self.btn_more.setMinimumWidth(34)
+        self.btn_more.setMenu(QMenu(self))
+        self.btn_more.menu().aboutToShow.connect(self._fill_more_menu)
+        self.btn_more.hide()
+        h.addWidget(self.btn_more)
+        self.hdr_tools = [self.btn_opaque, self.btn_rot, self.btn_mesh, self.btn_render]
+        self.hdr_collapse = [self.btn_render, self.btn_opaque, self.btn_mesh, self.btn_rot]   # pořadí schovávání
+        self.hdr_stage_ok = {b: True for b in self.hdr_tools}
+        self.hdr_hidden = []
+        self.view_header = bar
+        bar.installEventFilter(self)
+        h.addSpacing(4)
+        h.addWidget(vsep())
+        h.addSpacing(4)
         self.btn_split.clicked.connect(lambda on: self.set_split(on))
         self.btn_ghost.clicked.connect(lambda on: self.set_ghost(on))
         self.btn_fit.clicked.connect(self.fit_view)
         for b in (self.btn_ghost, self.btn_split, self.btn_fit):
             h.addWidget(b)
         return bar
+
+    def _header_for_stage(self, stage):
+        """Nástroje lišty jen tam, kde dávají smysl: úprava sítě u tvaru karoserie, otáčení heatboxu
+        tam, kde se heatbox umisťuje (zkratky E a R fungují dál)."""
+        self.hdr_stage_ok[self.btn_mesh] = stage in ("side", "plan", "sections")
+        self.hdr_stage_ok[self.btn_rot] = stage in ("side", "plan", "channels")
+        self._fit_header()
+
+    def eventFilter(self, obj, ev):
+        if obj is getattr(self, "view_header", None) and ev.type() == QEvent.Resize:
+            QTimer.singleShot(0, self._fit_header)
+        return super().eventFilter(obj, ev)
+
+    def _fit_header(self):
+        """Ukáže nástroje platné pro krok; co se do šířky lišty nevejde, přesune do nabídky „⋯“."""
+        bar = getattr(self, "view_header", None)
+        if bar is None:
+            return
+        for b in self.hdr_tools:
+            b.setVisible(self.hdr_stage_ok[b])
+        self.btn_more.hide()
+        self.hdr_hidden = []
+        lay = bar.layout()
+        for b in self.hdr_collapse:
+            lay.invalidate()
+            if lay.sizeHint().width() <= bar.width():
+                break
+            if b.isVisible():
+                b.hide()
+                self.hdr_hidden.append(b)
+                self.btn_more.show()
+
+    def _fill_more_menu(self):
+        m = self.btn_more.menu()
+        m.clear()
+        for b in self.hdr_tools:                       # v pořadí jako v liště
+            if b not in self.hdr_hidden:
+                continue
+            a = m.addAction(b.text())
+            a.setToolTip(b.toolTip())
+            a.setCheckable(b.isCheckable())
+            a.setChecked(b.isChecked())
+            a.triggered.connect(lambda _=False, bb=b: bb.click())
+            if b.menu() is not None:
+                sub = b.menu()
+                sub.setTitle("%s – volby" % b.text())
+                m.addMenu(sub)
+            m.addSeparator()
 
     def _connect(self):
         c = self.ctrl
@@ -560,6 +642,7 @@ class MainWindow(QMainWindow):
         self.strip.setVisible(stage == "sections")
         self.chan_strip.setVisible(stage == "channels")
         self.toolbar.cfd_btn.setVisible(stage == "channels")
+        self._header_for_stage(stage)
         if changed or force:
             has_ch = self.ctrl.platform is not None and bool(self.ctrl.design().channels)
             default = {"side": ("side", False), "plan": ("plan", False), "sections": ("front", True),
@@ -585,6 +668,7 @@ class MainWindow(QMainWindow):
         self.btn_split.setChecked(self.split3d)
         self.btn_split.setEnabled(mode != "3d")
         self.bp_box.setVisible(mode != "3d")
+        self._fit_header()
         self.editor.setFocus()
 
     def set_split(self, on):

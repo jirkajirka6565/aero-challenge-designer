@@ -968,7 +968,9 @@ class SidePanel(PanelPage):
         d = self.ctrl.design()
         pts = d.top if curve == "top" else d.bottom
         cx, cz = pts[i]
-        self.ctrl.edit("side", lambda data: move_side_point(data, curve, i, cx if x is None else x, cz if z is None else z),
+        lim = tuple(self.ctrl.platform.x_lim) if self.ctrl.platform is not None else None
+        self.ctrl.edit("side", lambda data: move_side_point(data, curve, i, cx if x is None else x,
+                                                            cz if z is None else z, lim),
                        key="side-field-%s-%d" % (curve, i))
 
     def _add(self):
