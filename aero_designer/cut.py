@@ -227,6 +227,7 @@ def _clip_refined(mesh, field, keep_positive, band=2.5, nsub=2, check=None):
 
 
 # ---------------------------------------------------------------- NACA (zapuštěné sání)
+_NACA_DROP = 0.4      # o kolik se povrch může od tečné roviny v hrdle vzdálit na délku rampy (poměr)
 NACA_X = np.linspace(0.0, 1.0, 11)
 NACA_Y = np.array([0.083, 0.157, 0.236, 0.312, 0.389, 0.466, 0.556, 0.680, 0.810, 0.937, 1.0])
 
@@ -252,7 +253,9 @@ def naca_field(design, nc, P):
     A, n, sd, u, W, H, L = nc["A"], nc["n"], nc["s"], nc["u"], nc["W"], nc["H"], nc["L"]
     Q = P - A
     X, Y, Z = Q @ sd, Q @ u, Q @ n
-    m = (X > -L - 3) & (X < 3) & (np.abs(Y) < W / 2 + 3) & (Z > -H - 6) & (Z < 25)
+    # zakřivená karoserie se od tečné roviny v hrdle vzdaluje (dopředu se auto zužuje) – rozsah do hloubky
+    # podle délky rampy; o tom, co se vyřízne, rozhoduje skutečná hloubka pod povrchem (dep)
+    m = (X > -L - 3) & (X < 3) & (np.abs(Y) < W / 2 + 3) & (Z > -H - 6 - _NACA_DROP * L) & (Z < 25)
     if not m.any():
         return out
     xi = (X[m] + L) / L
@@ -272,9 +275,9 @@ def naca_surface(design, nc, nx=40, ny=15, rows=5):
     hw = W / 2 * naca_half(xi)
     Q = A + (-L + xi * L)[:, None, None] * sd + (eta[None, :, None] * hw[:, None, None]) * u
     Q = Q.reshape(-1, 3)
-    lo = np.full(len(Q), -(H + 14.0))
+    lo = np.full(len(Q), -(H + 14.0 + _NACA_DROP * L))
     hi = np.full(len(Q), 14.0)
-    for _ in range(11):
+    for _ in range(14):
         mid = (lo + hi) / 2
         f = body_field(design, Q + mid[:, None] * n)
         inside = f < 0

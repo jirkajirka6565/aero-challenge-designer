@@ -674,11 +674,42 @@ class Editor2D(QWidget):
         return min(max(vs.ch_sec, 0), len(ch.secs) - 1)
 
     def _front_map(self, ch, t):
-        """Střed průřezu a znaménka os (u, v) -> (y, z) v pohledu Čelo."""
+        """Střed průřezu a zobrazení (u, v) -> (y, z) v pohledu Čelo: matice 2×2 s ortonormálními sloupci.
+        Průřez se kreslí ve skutečném tvaru a natočený jako trubka – rámec kanálu nemusí ležet podél os
+        (NACA sání na šikmém boku má osu v podél normály povrchu). Zpětný převod je transpozice."""
         C, T, U, V = ch.frame_at(t)
-        su = -1.0 if U[1] < -0.3 else 1.0
-        sv = -1.0 if V[2] < -0.3 else 1.0
-        return C, su, sv
+        Uy, Vy = np.array([U[1], U[2]], float), np.array([V[1], V[2]], float)
+        nu, nv = np.linalg.norm(Uy), np.linalg.norm(Vy)
+        if nu >= 0.3 and nu >= 0.5 * nv:
+            eu = Uy / nu
+            ev = np.array([-eu[1], eu[0]])
+            if np.dot(ev, Vy) < 0:
+                ev = -ev
+        elif nv >= 0.3:
+            ev = Vy / nv
+            eu = np.array([ev[1], -ev[0]])
+            if np.dot(eu, Uy) < 0:
+                eu = -eu
+        else:                                   # osa míří skoro kolmo k pohledu z boku – jen znaménka
+            eu = np.array([-1.0 if U[1] < -0.3 else 1.0, 0.0])
+            ev = np.array([0.0, -1.0 if V[2] < -0.3 else 1.0])
+        M = np.column_stack([eu, ev])
+        ang = np.degrees(np.arctan2(eu[1], eu[0]))
+        k = np.round(ang / 90.0)
+        if abs(ang - 90.0 * k) < 2.0:           # skoro podél os – zarovnat přesně (bez šikmého „chvění“)
+            M = np.round(M)
+        return C, M
+
+    @staticmethod
+    def _fwd(C, M, u, v):
+        """Bod průřezu (u, v) -> (y, z) v pohledu Čelo."""
+        return C[1] + M[0, 0] * u + M[0, 1] * v, C[2] + M[1, 0] * u + M[1, 1] * v
+
+    @staticmethod
+    def _inv(C, M, a, b):
+        """(y, z) v pohledu Čelo -> bod průřezu (u, v)."""
+        q = M.T @ np.array([a - C[1], b - C[2]])
+        return float(q[0]), float(q[1])
 
     def _chan_outline(self, ch, rings=None, C=None):
         """Obrys trubice v aktuálním průmětu (polygon), nebo None když osa míří do pohledu."""
@@ -889,10 +920,10 @@ class Editor2D(QWidget):
             return
         k = self._ch_sec_index(self.vs, ch)
         t, R, src = ch.secs[k]
-        C, su, sv = self._front_map(ch, t)
+        C, M = self._front_map(ch, t)
 
         def to2(P):
-            return [(C[1] + su * u, C[2] + sv * v) for u, v in P]
+            return [self._fwd(C, M, u, v) for u, v in P]
         for kk in (k - 1, k + 1):
             if 0 <= kk < len(ch.secs):
                 p.setPen(self._dash(K["chan"], 1, 0.4, (3, 3)))
@@ -920,7 +951,7 @@ class Editor2D(QWidget):
         tg = section_target(self.design, ci, k)
         if tg is not None and src[0] == "j":
             top = R[np.argmax(R[:, 1])]
-            self._label(p, self.S(C[1] + su * top[0], C[2] + sv * top[1]),
+            self._label(p, self.S(*self._fwd(C, M, top[0], top[1])),
                         "společný průřez s %s" % self.design.channels[tg[0]].name, K["amber"], 0.85)
         if tg is not None:
             sec = self.design.channels[tg[0]].user_sections()[tg[1]]
@@ -932,7 +963,7 @@ class Editor2D(QWidget):
                 ax = float(sec.get("axis", 0.0))
                 p.setPen(self._dash(K["teal"], 1, 0.7, (6, 3)))
                 vs_ = [v for _, v in sec_full(sec)]
-                p.drawLine(self.S(C[1] + su * ax, C[2] + sv * (min(vs_) - 6)), self.S(C[1] + su * ax, C[2] + sv * (max(vs_) + 6)))
+                p.drawLine(self.S(*self._fwd(C, M, ax, min(vs_) - 6)), self.S(*self._fwd(C, M, ax, max(vs_) + 6)))
             for j, (a, b) in enumerate(ctrl):
                 if j >= nh:
                     p.setPen(QPen(qcolor(K["amber"], 0.45), 1.2))
@@ -952,7 +983,7 @@ class Editor2D(QWidget):
             top = R[np.argmax(R[:, 1])]
             txt = ("automaticky kolem heatboxu" if src[0] == "w"
                    else "převzato z %s v místě odbočky" % (ch.linked(src[1]) or ("?",))[0])
-            self._label(p, self.S(C[1] + su * top[0], C[2] + sv * top[1]), txt, K["amber"], 0.85)
+            self._label(p, self.S(*self._fwd(C, M, top[0], top[1])), txt, K["amber"], 0.85)
 
     def _t_on_channel(self, ch, a, b):
         ca, cb = self._proj(ch.C)
@@ -998,10 +1029,10 @@ class Editor2D(QWidget):
                 t, R, s = ch.secs[k]
                 tg = section_target(self.design, ci, k)
                 if tg is not None:
-                    C, su, sv = self._front_map(ch, t)
+                    C, M = self._front_map(ch, t)
                     sec = self.design.channels[tg[0]].user_sections()[tg[1]]
                     for j, (u, v) in enumerate(sec["pts"]):      # u symetrického jen polovina
-                        chk(("chp", tg[0], tg[1], j), C[1] + su * u, C[2] + sv * v)
+                        chk(("chp", tg[0], tg[1], j), *self._fwd(C, M, u, v))
         if best is None and self.mode in ("side", "plan"):
             for cj, c2 in enumerate(chs):
                 if c2 is None or cj == ci:
@@ -1037,8 +1068,8 @@ class Editor2D(QWidget):
             if tg is None:
                 self.message.emit("Tento průřez se dopočítává automaticky a nelze ho upravovat.")
                 return
-            C, su, sv = self._front_map(ch, t)
-            q = np.array([(a - C[1]) * su, (b - C[2]) * sv])
+            C, M = self._front_map(ch, t)
+            q = np.array(self._inv(C, M, a, b))
             sec = self.design.channels[tg[0]].user_sections()[tg[1]]
             s = ("u", tg[1])
             ci = tg[0]
@@ -1449,8 +1480,8 @@ class Editor2D(QWidget):
             _, ci, ku, j = hit
             ch = self._sel_channel()[1]
             k = self._ch_sec_index(self.vs, ch)
-            C, su, sv = self._front_map(ch, ch.secs[k][0])
-            u, v = (a - C[1]) * su, (b - C[2]) * sv
+            C, M = self._front_map(ch, ch.secs[k][0])
+            u, v = self._inv(C, M, a, b)
             self.ctrl.edit("channels", lambda data: set_channel_sec_pt(data, ci, ku, j, u, v), key=key)
             return
         if hit[0] == "side":
