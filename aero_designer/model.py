@@ -1,0 +1,519 @@
+"""Projekt, modely a jejich historie (strom uložených kroků s odbočkami), rozpracované změny, undo/redo.
+
+Úpravy křivek se nezapisují do historie hned. Mění se „rozpracovaný stav“ (draft) nad vybraným krokem
+a do historie se dostane až tlačítkem Uložit krok (nový krok, případně odbočka) nebo Přepsat krok
+(změna se promítne do všech navazujících kroků).
+"""
+import copy
+import json
+import os
+import time
+import uuid
+
+from PySide6.QtCore import QObject, Signal
+
+from .geometry import Design, default_design, migrate_sections
+
+STAGES = [
+    ("side", "Boční obrys"),
+    ("plan", "Půdorys"),
+    ("sections", "Průřezy"),
+    ("channels", "Kanály"),
+    ("experiments", "Experimenty"),
+    ("final", "Finální analýza"),
+]
+STAGE_LABEL = dict(STAGES)
+STAGE_LABEL["layout"] = "Rozmístění"
+STAGE_LABEL["arches"] = "Podběhy"
+EDITABLE = ("side", "plan", "sections", "channels")
+DATA_KEYS = ("side", "plan", "sections", "layout", "arches", "channels")
+FILE_VERSION = 2
+
+
+def new_model(name):
+    return {
+        "id": uuid.uuid4().hex[:8],
+        "name": name,
+        "nodes": {"1": {"id": 1, "parent": None, "type": "platform", "title": "Platforma", "data": {},
+                        "created": time.time(), "changed": False}},
+        "next_id": 2,
+        "current": 1,
+        "draft": None,
+    }
+
+
+def migrate_model(m):
+    """Starší projekty: krok měl data jedné etapy přímo v 'data'."""
+    for n in m["nodes"].values():
+        if n["type"] in EDITABLE:
+            n["data"] = {n["type"]: n["data"]}
+            n["type"] = "step"
+        if "sections" in n["data"]:
+            n["data"]["sections"] = migrate_sections(n["data"]["sections"])
+    m.setdefault("draft", None)
+    return m
+
+
+class Controller(QObject):
+    """Jediné místo, kde se mění data projektu. Widgety jen poslouchají signály."""
+
+    designChanged = Signal()
+    historyChanged = Signal()
+    modelsChanged = Signal()
+    platformChanged = Signal()
+    undoStateChanged = Signal()
+    blueprintsChanged = Signal()
+    dirtyChanged = Signal(bool)
+
+    def __init__(self):
+        super().__init__()
+        self.platform = None
+        self.models = [new_model("Model A")]
+        self.active = 0
+        self.file_path = None
+        self._undo, self._redo = [], []
+        self._last_key, self._last_t = None, 0.0
+        self._dirty = False
+        self.blueprints = {}       # pohled -> podklad (obrázek), uloženo v projektu
+        self.cooling_cfd = {}      # nastavení dávky CFD chladicích soustav (celý projekt), uloženo v projektu
+        self._cache = {}
+        # cache musí být zneplatněna dřív, než změnu zpracují ostatní posluchači
+        self._draft_only = False
+        self.designChanged.connect(self._design_changed)
+        self.platformChanged.connect(self._cache.clear)
+        self.modelsChanged.connect(self._cache.clear)
+        self.historyChanged.connect(self._cache.clear)
+
+    def _design_changed(self):
+        # úprava rozpracovaného stavu nemění uložené kroky – jejich návrhy (předchozí krok) zůstávají v cache
+        if self._draft_only:
+            for k in [k for k in self._cache if k[1]]:
+                del self._cache[k]
+        else:
+            self._cache.clear()
+
+    # ------------------------------------------------------------ základ
+    @property
+    def model(self):
+        return self.models[self.active]
+
+    def node(self, nid):
+        return self.model["nodes"].get(str(nid))
+
+    @property
+    def current(self):
+        return self.node(self.model["current"])
+
+    @property
+    def draft(self):
+        d = self.model.get("draft")
+        if d and d["base"] == self.model["current"] and d["data"]:
+            return d
+        return None
+
+    def has_draft(self):
+        return self.draft is not None
+
+    def children(self, nid):
+        return sorted((n for n in self.model["nodes"].values() if n["parent"] == nid), key=lambda n: n["id"])
+
+    def path(self, nid=None):
+        nid = self.model["current"] if nid is None else nid
+        out = []
+        n = self.node(nid)
+        while n is not None:
+            out.append(n)
+            n = self.node(n["parent"]) if n["parent"] is not None else None
+        return out[::-1]
+
+    def descendants(self, nid):
+        out, stack = [], [nid]
+        while stack:
+            for c in self.children(stack.pop()):
+                out.append(c)
+                stack.append(c["id"])
+        return out
+
+    def stages_in_path(self, nid=None, with_draft=True):
+        s = set()
+        for n in self.path(nid):
+            s |= set(n["data"].keys())
+        if with_draft and nid is None and self.draft:
+            s |= set(self.draft["data"].keys())
+        return s
+
+    def design_data(self, nid=None, with_draft=True):
+        data = default_design(self.platform)
+        for n in self.path(nid):
+            for k, v in n["data"].items():
+                data[k] = copy.deepcopy(v)
+        if with_draft and nid is None and self.draft:
+            for k, v in self.draft["data"].items():
+                data[k] = copy.deepcopy(v)
+        from .channels import heatbox_ports
+        data["_platform"] = {"wheels": [(w.cx, w.cz, w.r, w.y_in) for w in self.platform.wheels],
+                             "ports": heatbox_ports(self.platform), "hb_box": self.platform.bbox_of("heatbox")}
+        return data
+
+    def design(self, nid=None, with_draft=True):
+        key = (nid, with_draft)
+        d = self._cache.get(key)
+        if d is None:
+            d = self._cache[key] = Design(self.design_data(nid, with_draft))
+        return d
+
+    def previous_design(self):
+        """Pro porovnání: uložený stav kroku (je-li rozpracováno), jinak předchozí krok."""
+        if self.draft:
+            return self.design(with_draft=False)
+        parent = self.current["parent"]
+        return self.design(parent) if parent is not None else None
+
+    # ------------------------------------------------------------ undo
+    def _snapshot(self):
+        return json.dumps({"models": self.models, "active": self.active})
+
+    def checkpoint(self, key=None):
+        now = time.time()
+        if key is not None and key == self._last_key and now - self._last_t < 1.2:
+            self._last_t = now
+            return
+        self._last_key, self._last_t = key, now
+        self._undo.append(self._snapshot())
+        if len(self._undo) > 300:
+            self._undo.pop(0)
+        self._redo.clear()
+        self._set_dirty(True)
+        self.undoStateChanged.emit()
+
+    def _restore(self, snap):
+        d = json.loads(snap)
+        self.models, self.active = d["models"], d["active"]
+        self._last_key = None
+        self.modelsChanged.emit()
+        self.historyChanged.emit()
+        self.designChanged.emit()
+        self.undoStateChanged.emit()
+
+    def undo(self):
+        if self._undo:
+            self._redo.append(self._snapshot())
+            self._restore(self._undo.pop())
+            self._set_dirty(True)
+
+    def redo(self):
+        if self._redo:
+            self._undo.append(self._snapshot())
+            self._restore(self._redo.pop())
+            self._set_dirty(True)
+
+    def can_undo(self):
+        return bool(self._undo)
+
+    def can_redo(self):
+        return bool(self._redo)
+
+    def _set_dirty(self, v):
+        if v != self._dirty:
+            self._dirty = v
+            self.dirtyChanged.emit(v)
+
+    @property
+    def dirty(self):
+        return self._dirty
+
+    # ------------------------------------------------------------ úpravy (rozpracovaný stav)
+    def edit(self, stage, fn, key=None):
+        """Úprava dat etapy v rozpracovaném stavu nad vybraným krokem (historie se nemění)."""
+        if stage not in DATA_KEYS:
+            return
+        self.checkpoint(key)
+        m = self.model
+        new_draft = self.draft is None
+        if m.get("draft") is None or m["draft"]["base"] != m["current"]:
+            m["draft"] = {"base": m["current"], "data": {}}
+        dd = m["draft"]["data"]
+        if stage not in dd:
+            dd[stage] = self.design_data(with_draft=False)[stage]
+        fn(dd[stage])
+        if new_draft:
+            self.historyChanged.emit()
+        self._draft_only = True
+        try:
+            self.designChanged.emit()
+        finally:
+            self._draft_only = False
+
+    def move_part(self, cat, off, key=None):
+        """Posun dílu (Rozmístění). Je-li zapnutý zámek, jdou s heatboxem i kanály (volné konce a body trasy)."""
+        import numpy as np
+        from .channels import shift_free
+        off = [round(float(v), 1) for v in off]
+        d = self.design()
+        old = np.asarray(d.layout.get(cat, np.zeros(3)), float)
+        lock = cat == "heatbox" and bool((d.data.get("layout") or {}).get("hb_lock"))
+        key = key or "move-%s-%.3f" % (cat, time.time())
+        self.edit("layout", lambda data: data.__setitem__(cat, off), key=key)
+        delta = np.asarray(off, float) - old
+        if lock and np.abs(delta).max() > 1e-9:
+            self.edit("channels", lambda data: shift_free(data.get("items", []), delta), key=key)
+
+    def rotate_start(self, cat="heatbox"):
+        """Stav před tažením otočného kroužku (otočení a kanály) – rotate_part pak počítá od něj, takže se
+        zaokrouhlení bodů trasy během tažení nesčítá."""
+        d = self.design()
+        return {"rot": list(d.part_pose(cat).rot),
+                "items": copy.deepcopy((d.data.get("channels") or {}).get("items", []))}
+
+    def rotate_part(self, rot, key=None, cat="heatbox", start=None):
+        """Otočení heatboxu [rx, ry, rz] ve stupních (kolem středu heatboxu, pevné osy auta). Se zámkem se
+        kanály (volné konce a body trasy) otočí s ním; konce v otvorech jdou s otvory samy.
+        start: stav z rotate_start (při tažení)."""
+        import numpy as np
+        from .channels import rotate_free
+        from .pose import euler_deg, rot_matrix
+        rot = euler_deg(rot_matrix(rot))           # jednoznačný zápis úhlů (−180..180)
+        d = self.design()
+        old = d.part_pose(cat)
+        lock = bool((d.data.get("layout") or {}).get("hb_lock"))
+        key = key or "rot-%s-%.3f" % (cat, time.time())
+        self.edit("layout", lambda data: data.__setitem__(cat + "_rot", [round(float(v), 3) for v in rot]), key=key)
+        if not lock:
+            return
+        if start is not None:
+            M = rot_matrix(rot) @ rot_matrix(start["rot"]).T
+
+            def fn(data):
+                data["items"] = copy.deepcopy(start["items"])
+                rotate_free(data["items"], M, old.center())
+            self.edit("channels", fn, key=key)
+            return
+        M = rot_matrix(rot) @ old.R.T                 # změna otočení oproti dosavadnímu
+        if np.abs(M - np.eye(3)).max() > 1e-9:
+            self.edit("channels", lambda data: rotate_free(data.get("items", []), M, old.center()), key=key)
+
+    def set_hb_lock(self, on):
+        self.edit("layout", lambda data: data.__setitem__("hb_lock", bool(on)))
+
+    def _default_title(self, stages):
+        names = [STAGE_LABEL[s] for s in ("side", "plan", "sections", "channels", "layout", "arches") if s in stages]
+        base = " + ".join(names) if names else "Krok"
+        titles = {n["title"] for n in self.model["nodes"].values()}
+        if base not in titles:
+            return base
+        i = 2
+        while "%s %d" % (base, i) in titles:
+            i += 1
+        return "%s %d" % (base, i)
+
+    def save_step(self, title=None):
+        """Uloží rozpracované změny jako nový krok (z kroku, který už má pokračování, vznikne odbočka)."""
+        d = self.draft
+        if d is None:
+            return None
+        self.checkpoint()
+        m = self.model
+        nid = m["next_id"]
+        m["next_id"] += 1
+        m["nodes"][str(nid)] = {"id": nid, "parent": d["base"], "type": "step",
+                                "title": title or self._default_title(d["data"].keys()),
+                                "data": copy.deepcopy(d["data"]), "created": time.time(), "changed": False}
+        m["current"] = nid
+        m["draft"] = None
+        self.historyChanged.emit()
+        self.designChanged.emit()
+        return nid
+
+    def overwrite_step(self):
+        """Zapíše rozpracované změny do vybraného kroku; promítnou se do všech navazujících kroků."""
+        d = self.draft
+        cur = self.current
+        if d is None or cur["parent"] is None:
+            return False
+        self.checkpoint()
+        for k, v in d["data"].items():
+            cur["data"][k] = copy.deepcopy(v)
+        for n in self.descendants(cur["id"]):
+            n["changed"] = True
+        self.model["draft"] = None
+        self.historyChanged.emit()
+        self.designChanged.emit()
+        return True
+
+    def discard_draft(self):
+        if self.model.get("draft") is None:
+            return
+        self.checkpoint()
+        self.model["draft"] = None
+        self.historyChanged.emit()
+        self.designChanged.emit()
+
+    def select(self, nid):
+        n = self.node(nid)
+        if n is None or nid == self.model["current"]:
+            return
+        self.model["current"] = nid
+        if self.model.get("draft") and self.model["draft"]["base"] != nid:
+            self.model["draft"] = None
+        n["changed"] = False
+        self.historyChanged.emit()
+        self.designChanged.emit()
+
+    def delete_node(self, nid):
+        n = self.node(nid)
+        if n is None or n["parent"] is None:
+            return False
+        self.checkpoint()
+        gone = {d["id"] for d in self.descendants(nid)} | {nid}
+        for g in gone:
+            self.model["nodes"].pop(str(g), None)
+        if self.model["current"] in gone:
+            self.model["current"] = n["parent"]
+            self.model["draft"] = None
+        self.historyChanged.emit()
+        self.designChanged.emit()
+        return True
+
+    def rename_node(self, nid, title):
+        n = self.node(nid)
+        if n and title.strip():
+            self.checkpoint()
+            n["title"] = title.strip()
+            self.historyChanged.emit()
+
+    # ------------------------------------------------------------ modely
+    def set_active(self, i):
+        if 0 <= i < len(self.models) and i != self.active:
+            self.active = i
+            self._last_key = None
+            self.modelsChanged.emit()
+            self.historyChanged.emit()
+            self.designChanged.emit()
+
+    def _unique_name(self, base):
+        names = {m["name"] for m in self.models}
+        if base not in names:
+            return base
+        i = 2
+        while "%s (%d)" % (base, i) in names:
+            i += 1
+        return "%s (%d)" % (base, i)
+
+    def add_model(self, name=None, model=None):
+        self.checkpoint()
+        if name is None:
+            letter = chr(ord("A") + len(self.models)) if len(self.models) < 26 else str(len(self.models) + 1)
+            name = "Model " + letter
+        m = model or new_model(name)
+        m["name"] = self._unique_name(name)
+        self.models.append(m)
+        self.active = len(self.models) - 1
+        self.modelsChanged.emit()
+        self.historyChanged.emit()
+        self.designChanged.emit()
+
+    def duplicate_model(self, i):
+        self.checkpoint()
+        m = copy.deepcopy(self.models[i])
+        m["id"] = uuid.uuid4().hex[:8]
+        m["name"] = self._unique_name(m["name"] + " kopie")
+        self.models.insert(i + 1, m)
+        self.active = i + 1
+        self.modelsChanged.emit()
+        self.historyChanged.emit()
+        self.designChanged.emit()
+
+    def rename_model(self, i, name):
+        if name.strip():
+            self.checkpoint()
+            self.models[i]["name"] = name.strip()
+            self.modelsChanged.emit()
+
+    def delete_model(self, i):
+        if len(self.models) <= 1:
+            return False
+        self.checkpoint()
+        self.models.pop(i)
+        self.active = min(self.active, len(self.models) - 1)
+        self.modelsChanged.emit()
+        self.historyChanged.emit()
+        self.designChanged.emit()
+        return True
+
+    # ------------------------------------------------------------ platforma a soubory
+    def set_platform(self, plat):
+        self.platform = plat
+        self.platformChanged.emit()
+        self.historyChanged.emit()
+        self.designChanged.emit()
+
+    def blueprints_changed(self):
+        self._set_dirty(True)
+        self.blueprintsChanged.emit()
+
+    def new_project(self):
+        self.blueprints = {}
+        self.cooling_cfd = {}
+        self.blueprintsChanged.emit()
+        self.models = [new_model("Model A")]
+        self.active = 0
+        self.file_path = None
+        self._undo.clear()
+        self._redo.clear()
+        self._set_dirty(False)
+        self.modelsChanged.emit()
+        self.historyChanged.emit()
+        self.designChanged.emit()
+        self.undoStateChanged.emit()
+
+    def save(self, path):
+        plat_path = self.platform.path if self.platform else None
+        if plat_path:
+            try:
+                plat_path = os.path.relpath(plat_path, os.path.dirname(os.path.abspath(path)))
+            except ValueError:
+                pass
+        base = os.path.dirname(os.path.abspath(path))
+        bps = {}
+        for k, bp in self.blueprints.items():
+            bp = dict(bp)
+            try:
+                bp["path"] = os.path.relpath(bp["path"], base)
+            except ValueError:
+                pass
+            bps[k] = bp
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"app": "Aero Challenge Designer", "version": FILE_VERSION, "platform": plat_path,
+                       "blueprints": bps, "models": self.models, "active": self.active,
+                       "cooling_cfd": self.cooling_cfd}, f, ensure_ascii=False, indent=1)
+        self.file_path = path
+        self._set_dirty(False)
+
+    @staticmethod
+    def read_project(path):
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+        plat = d.get("platform")
+        if plat and not os.path.isabs(plat):
+            plat = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(path)), plat))
+        d["models"] = [migrate_model(m) for m in d["models"]]
+        base = os.path.dirname(os.path.abspath(path))
+        for bp in (d.get("blueprints") or {}).values():
+            if not os.path.isabs(bp["path"]):
+                bp["path"] = os.path.normpath(os.path.join(base, bp["path"]))
+        return d, plat
+
+    def apply_project(self, d, path):
+        self.blueprints = d.get("blueprints") or {}
+        self.cooling_cfd = d.get("cooling_cfd") or {}
+        self.blueprintsChanged.emit()
+        self.models = d["models"]
+        self.active = min(d.get("active", 0), len(self.models) - 1)
+        self.file_path = path
+        self._undo.clear()
+        self._redo.clear()
+        self._set_dirty(False)
+        self.modelsChanged.emit()
+        self.historyChanged.emit()
+        self.designChanged.emit()
+        self.undoStateChanged.emit()

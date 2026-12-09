@@ -1,0 +1,1606 @@
+"""2D editor: boční obrys (Bok), půdorys a volné průřezy (Čelo) kolem promítnuté platformy.
+
+Interiér a heatbox jdou v pohledech přesouvat tažením.
+"""
+import math
+
+import numpy as np
+from PySide6.QtCore import QObject, QPointF, QRectF, Qt, Signal
+from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QPolygonF
+from PySide6.QtWidgets import QMenu, QWidget
+
+from .channels import closed_dense, sec_full
+from .geometry import ETA_MAX, ZETA_MAX
+from .theme import K, MONO, qcolor
+
+PART_ORDER = [("podvozek", K["wood"], 0.85), ("drzaky", K["holder"], 0.9), ("ostatni", K["holder"], 0.9),
+              ("kola", K["wheel"], 0.9), ("interier", K["inter"], 0.32), ("heatbox", K["heat"], 0.55)]
+MOVABLE = ("heatbox", "interier")
+PPM = 4.0  # rozlišení rastru platformy [px/mm]
+HIT = 9
+GHOST = "#6E7C71"
+
+
+class ViewState(QObject):
+    """Stav rozhraní sdílený widgety (co je vybrané, co je vidět)."""
+    changed = Signal()
+    layersChanged = Signal()
+
+    def __init__(self):
+        super().__init__()
+        self.stage = "side"
+        self.side_sel = None      # ("top"|"bottom", index)
+        self.plan_sel = None      # index
+        self.station = 3          # index průřezu (seřazeno podle polohy)
+        self.sec_pt = None        # index řídicího bodu vybraného průřezu
+        self.ghost = True
+        self.car_opacity = 1.0    # průhlednost auta ve 2D pohledech (kvůli podkladu)
+        self.marks = []           # [(body (n,3), "fail"|"warn")] – porušení pravidel
+        self.ch = 0               # vybraný kanál
+        self.ch_item = None       # ("a",) | ("b",) | ("p", i) – vybraný bod trasy kanálu
+        self.ch_sec = 0           # průřez kanálu (index v pořadí po délce, vč. automatických)
+        self.ch_pt = None         # řídicí bod vybraného průřezu kanálu
+        self.layers = {k: True for k in ("body", "side", "plan", "sections", "channels", "podvozek", "kola",
+                                          "interier", "heatbox", "drzaky", "ostatni", "limits")}
+
+    def set(self, **kw):
+        for k, v in kw.items():
+            setattr(self, k, v)
+        self.changed.emit()
+
+    def set_layer(self, layer, on):
+        self.layers[layer] = on
+        self.layersChanged.emit()
+
+
+def fmt(v):
+    return ("%.1f" % v).replace(".", ",")
+
+
+def _raster(tris2d, color, a0, a1, b0, b1):
+    """Rastrování průmětu trojúhelníků (matplotlib Agg) do QImage."""
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.collections import PolyCollection
+    from matplotlib.figure import Figure
+    w, h = max(int((a1 - a0) * PPM), 2), max(int((b1 - b0) * PPM), 2)
+    fig = Figure(figsize=(w / 100.0, h / 100.0), dpi=100)
+    fig.patch.set_alpha(0)
+    canvas = FigureCanvasAgg(fig)
+    ax = fig.add_axes([0, 0, 1, 1])
+    ax.set_xlim(a0, a1)
+    ax.set_ylim(b0, b1)
+    ax.axis("off")
+    ax.patch.set_alpha(0)
+    ax.add_collection(PolyCollection(tris2d, facecolors=color, edgecolors=color, linewidths=0.3, antialiaseds=True))
+    canvas.draw()
+    buf = np.asarray(canvas.buffer_rgba())
+    hh, ww = buf.shape[:2]
+    return QImage(buf.tobytes(), ww, hh, 4 * ww, QImage.Format_RGBA8888).copy()
+
+
+class Editor2D(QWidget):
+    cursorMoved = Signal(str)
+    message = Signal(str)
+    partContext = Signal(str, object)      # pravé tlačítko na dílu (kategorie, globální poloha)
+
+    AXES = {"side": ("x", "z"), "plan": ("x", "y"), "front": ("y", "z")}
+
+    def __init__(self, ctrl, vs, parent=None):
+        super().__init__(parent)
+        self.ctrl, self.vs = ctrl, vs
+        self.mode = "side"
+        self.tf, self.auto = {}, {}
+        self.raster = {}            # (mode, kategorie) -> (QImage, a0, b1)
+        self.drag = None
+        self._drag_n = 0
+        self._press = None
+        self._pan = None
+        self.design = None
+        self.prev = None
+        self.bp_img = {}            # cesta -> QImage
+        self.calib = None           # zarovnání podkladu: {"pts": [...]}
+        self._bp_drag = None
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setMinimumSize(300, 200)
+        ctrl.designChanged.connect(self.refresh)
+        ctrl.platformChanged.connect(self._platform_changed)
+        vs.changed.connect(self.update)
+        vs.layersChanged.connect(self.update)
+        ctrl.blueprintsChanged.connect(self.update)
+
+    # ------------------------------------------------------------ data
+    def refresh(self):
+        if self.ctrl.platform is None:
+            return
+        self.design = self.ctrl.design()
+        self.prev = self.ctrl.previous_design()
+        n = len(self.design.st_u)
+        if n and self.vs.station >= n:
+            self.vs.station = n - 1
+        self.update()
+
+    def _platform_changed(self):
+        self.raster.clear()
+        self.tf.clear()
+        self.auto.clear()
+        self.refresh()
+
+    def set_mode(self, mode):
+        self.mode = mode
+        self.drag = None
+        self.update()
+
+    # ------------------------------------------------------------ transformace
+    def _world_box(self):
+        p = self.ctrl.platform
+        xl, xr = p.x_lim
+        top = p.top_of_payload() + 50
+        if self.design is not None:
+            top = max(top, float(self.design.top[:, 1].max()) + 30)
+        w = p.half_width
+        if self.mode == "side":
+            return xl - 50, xr + 50, p.z_ground - 15, top
+        if self.mode == "plan":
+            return xl - 50, xr + 50, -w - 45, w + 45
+        return -w - 60, w + 60, p.z_ground - 15, top
+
+    def fit(self):
+        if self.ctrl.platform is None or self.width() < 10:
+            return
+        a0, a1, b0, b1 = self._world_box()
+        W, H = self.width(), self.height()
+        s = min(W / (a1 - a0), H / (b1 - b0)) * 0.9
+        self.tf[self.mode] = (s, W / 2 - s * (a0 + a1) / 2, H / 2 + s * (b0 + b1) / 2)
+        self.auto[self.mode] = True
+        self.update()
+
+    def _t(self):
+        if self.mode not in self.tf:
+            self.fit()
+        return self.tf.get(self.mode, (1.0, 0.0, 0.0))
+
+    def S(self, a, b):
+        s, ox, oy = self._t()
+        return QPointF(ox + s * a, oy - s * b)
+
+    def W(self, pt):
+        s, ox, oy = self._t()
+        return (pt.x() - ox) / s, (oy - pt.y()) / s
+
+    def resizeEvent(self, e):
+        if self.auto.get(self.mode, True) and self.drag is None:
+            self.tf.pop(self.mode, None)
+        elif self.mode in self.tf and e.oldSize().width() > 0:
+            s, ox, oy = self.tf[self.mode]
+            dx = (e.size().width() - e.oldSize().width()) / 2
+            dy = (e.size().height() - e.oldSize().height()) / 2
+            self.tf[self.mode] = (s, ox + dx, oy + dy)
+        super().resizeEvent(e)
+
+    # ------------------------------------------------------------ platforma
+    def _proj(self, pts):
+        if self.mode == "side":
+            return pts[..., 0], pts[..., 2]
+        if self.mode == "plan":
+            return pts[..., 0], pts[..., 1]
+        return pts[..., 1], pts[..., 2]
+
+    def _offset2d(self, cat):
+        if cat not in MOVABLE or self.design is None:
+            return 0.0, 0.0
+        o = self.design.layout.get(cat, np.zeros(3))
+        a, b = self._proj(np.asarray(o, float))
+        return float(a), float(b)
+
+    def _cat_raster(self, cat, col):
+        pose = self.design.part_pose(cat) if (cat in MOVABLE and self.design is not None) else None
+        rot = tuple(round(v, 3) for v in pose.rot) if (pose is not None and pose.rotated) else None
+        key = (self.mode, cat, rot)                     # otočený díl má vlastní průmět (posun se přičte až při kreslení)
+        if key not in self.raster:
+            if len(self.raster) > 40:
+                self.raster.clear()
+            parts = [p for p in self.ctrl.platform.parts if p.category == cat]
+            tris = []
+            for p in parts:
+                pts = pose.apply(p.points) - pose.off if rot is not None else p.points
+                a, b = self._proj(pts)
+                t = np.stack([np.column_stack([a[p.tris[:, k]], b[p.tris[:, k]]]) for k in range(3)], axis=1)
+                ar = np.abs((t[:, 1, 0] - t[:, 0, 0]) * (t[:, 2, 1] - t[:, 0, 1]) - (t[:, 2, 0] - t[:, 0, 0]) * (t[:, 1, 1] - t[:, 0, 1]))
+                tris.append(t[ar > 1e-3])
+            if not tris:
+                self.raster[key] = None
+                return None
+            T = np.concatenate(tris)
+            a0, a1 = T[:, :, 0].min() - 1, T[:, :, 0].max() + 1
+            b0, b1 = T[:, :, 1].min() - 1, T[:, :, 1].max() + 1
+            self.raster[key] = (_raster(T, col, a0, a1, b0, b1), a0, b1, a1, b0)
+        return self.raster[key]
+
+    def _part_box(self, cat):
+        """Obdélník průmětu dílu (se započteným posunem) ve světových souřadnicích."""
+        r = self._cat_raster(cat, dict((c, col) for c, col, _ in PART_ORDER)[cat])
+        if r is None:
+            return None
+        _, a0, b1, a1, b0 = r
+        da, db = self._offset2d(cat)
+        return a0 + da, a1 + da, b0 + db, b1 + db
+
+    # ------------------------------------------------------------ kreslení
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.fillRect(self.rect(), QColor(K["vp"]))
+        if self.ctrl.platform is None or self.design is None:
+            p.end()
+            return
+        p.setRenderHint(QPainter.Antialiasing, True)
+        self._grid(p)
+        self._paint_blueprint(p)
+        s = self._t()[0]
+        cats = {pp.category for pp in self.ctrl.platform.parts}
+        p.save()
+        p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        for cat, col, alpha in PART_ORDER:
+            if cat not in cats or not self.vs.layers.get(cat, True):
+                continue
+            r = self._cat_raster(cat, col)
+            if r is None:
+                continue
+            img, a0, b1, _, _ = r
+            da, db = self._offset2d(cat)
+            tl = self.S(a0 + da, b1 + db)
+            p.setOpacity(alpha * self.vs.car_opacity)
+            p.drawImage(QRectF(tl.x(), tl.y(), img.width() / PPM * s, img.height() / PPM * s), img)
+        p.restore()
+        if self.drag and self.drag[0][0] == "part":
+            box = self._part_box(self.drag[0][1])
+            if box:
+                p.setPen(self._dash(K["heat"] if self.drag[0][1] == "heatbox" else K["inter"], 1.2, 0.9))
+                p.setBrush(Qt.NoBrush)
+                p.drawRect(QRectF(self.S(box[0], box[3]), self.S(box[1], box[2])))
+        self._limits(p)
+        p.save()
+        p.setOpacity(max(self.vs.car_opacity, 0.25))
+        if self.mode == "side":
+            self._paint_side(p)
+        elif self.mode == "plan":
+            self._paint_plan(p)
+        elif self._chan():
+            self._paint_front_body(p)
+        else:
+            self._paint_front(p)
+        p.restore()
+        if self.vs.layers.get("channels", True):
+            if self.mode in ("side", "plan"):
+                self._paint_channels(p)
+            elif self._chan():
+                self._paint_channel_front(p)
+        self._paint_marks(p)
+        if self.calib is not None:
+            self._paint_calib(p)
+        p.end()
+
+    def _paint_marks(self, p):
+        if not self.vs.marks:
+            return
+        for pts, st in self.vs.marks:
+            if not len(pts):
+                continue
+            a, b = self._proj(np.asarray(pts, float))
+            col = QColor(K["red"] if st == "fail" else K["amber"])
+            p.setPen(QPen(col, 1.2))
+            fill = QColor(col)
+            fill.setAlphaF(0.35)
+            p.setBrush(fill)
+            seen = set()
+            for x, y in zip(a, b):
+                q = self.S(float(x), float(y))
+                key = (int(q.x()) // 3, int(q.y()) // 3)
+                if key in seen:
+                    continue
+                seen.add(key)
+                p.drawEllipse(q, 3.2, 3.2)
+
+    # ------------------------------------------------------------ podklad (blueprint)
+    def blueprint(self, mode=None):
+        return self.ctrl.blueprints.get(mode or self.mode)
+
+    def _image(self, bp):
+        path = bp["path"]
+        img = self.bp_img.get(path)
+        if img is None:
+            img = QImage(path)
+            self.bp_img[path] = img
+        return img
+
+    def _bp_rect(self, bp, img):
+        s = self._t()[0]
+        tl = self.S(bp["a0"], bp["b1"])
+        return QRectF(tl.x(), tl.y(), img.width() * bp["mmpp"] * s, img.height() * bp["mmpp"] * s)
+
+    def _paint_blueprint(self, p):
+        bp = self.blueprint()
+        if not bp:
+            return
+        img = self._image(bp)
+        if img.isNull():
+            return
+        r = self._bp_rect(bp, img)
+        p.save()
+        p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        p.setOpacity(bp.get("opacity", 0.6))
+        if bp.get("flip"):
+            p.translate(r.center().x(), 0)
+            p.scale(-1, 1)
+            p.translate(-r.center().x(), 0)
+        p.drawImage(r, img)
+        p.restore()
+
+    def _px_of(self, bp, img, a, b):
+        """Světový bod -> pixel neotočeného obrázku."""
+        px = (a - bp["a0"]) / bp["mmpp"]
+        py = (bp["b1"] - b) / bp["mmpp"]
+        if bp.get("flip"):
+            px = img.width() - px
+        return px, py
+
+    def load_blueprint(self, path):
+        img = QImage(path)
+        if img.isNull():
+            self.message.emit("Obrázek se nepodařilo načíst.")
+            return False
+        self.bp_img[path] = img
+        a0, a1, b0, b1 = self._world_box()
+        mmpp = (a1 - a0) / img.width()
+        self.ctrl.blueprints[self.mode] = {"path": path, "a0": a0, "b1": (b0 + b1) / 2 + img.height() * mmpp / 2,
+                                           "mmpp": mmpp, "opacity": 0.6, "flip": False}
+        self.ctrl.blueprints_changed()
+        self.update()
+        return True
+
+    def start_calibration(self):
+        if not self.blueprint():
+            return
+        self.calib = {"pts": []}
+        self.message.emit(self._calib_hint())
+        self.setCursor(Qt.CrossCursor)
+        self.update()
+
+    CALIB_TEXT = {
+        "side": ("přední okraj auta", "zadní okraj auta", "zem (spodek kola)"),
+        "plan": ("přední okraj auta", "zadní okraj auta", "osu auta"),
+        "front": ("levý okraj karoserie", "pravý okraj karoserie", "zem (spodek kola)"),
+    }
+
+    def _calib_hint(self):
+        k = len(self.calib["pts"])
+        return "Zarovnání podkladu %d/3: klikněte na obrázku na %s. (Esc = zrušit)" % (k + 1, self.CALIB_TEXT[self.mode][k])
+
+    def _calib_click(self, pos):
+        bp = self.blueprint()
+        img = self._image(bp)
+        a, b = self.W(pos)
+        self.calib["pts"].append(self._px_of(bp, img, a, b))
+        if len(self.calib["pts"]) < 3:
+            self.message.emit(self._calib_hint())
+            self.update()
+            return
+        (x1, _), (x2, _), (_, y3) = self.calib["pts"]
+        self.calib = None
+        plat, d = self.ctrl.platform, self.design
+        if self.mode in ("side", "plan"):
+            A1, A2 = d.xf, d.xr
+        else:
+            A1, A2 = -plat.half_width, plat.half_width
+        B3 = plat.z_ground if self.mode in ("side", "front") else 0.0
+        flip = x2 < x1
+        if flip:
+            x1, x2 = img.width() - x1, img.width() - x2
+        if abs(x2 - x1) < 2:
+            self.message.emit("Body jsou příliš blízko, zarovnání zrušeno.")
+            return
+        mmpp = (A2 - A1) / (x2 - x1)
+        bp.update({"mmpp": mmpp, "flip": flip, "a0": A1 - x1 * mmpp, "b1": B3 + y3 * mmpp})
+        self.ctrl.blueprints_changed()
+        self.message.emit("Podklad zarovnán.")
+        self.update()
+
+    def _paint_calib(self, p):
+        bp = self.blueprint()
+        if not bp:
+            return
+        img = self._image(bp)
+        p.setPen(QPen(QColor(K["amber"]), 1.5))
+        for px, py in self.calib["pts"]:
+            if bp.get("flip"):
+                px = img.width() - px
+            c = self.S(bp["a0"] + px * bp["mmpp"], bp["b1"] - py * bp["mmpp"])
+            p.drawLine(c + QPointF(-8, 0), c + QPointF(8, 0))
+            p.drawLine(c + QPointF(0, -8), c + QPointF(0, 8))
+
+    def _grid(self, p):
+        s = self._t()[0]
+        a0, b1 = self.W(QPointF(0, 0))
+        a1, b0 = self.W(QPointF(self.width(), self.height()))
+        step = 10 if s * 10 >= 7 else 50
+        for major in (False, True):
+            st = 50 if major else step
+            if not major and step == 50:
+                continue
+            p.setPen(QPen(QColor(K["grid2"] if major else K["grid"]), 1))
+            for a in np.arange(math.floor(a0 / st) * st, a1 + st, st):
+                if not major and a % 50 == 0:
+                    continue
+                x = self.S(a, 0).x()
+                p.drawLine(QPointF(x, 0), QPointF(x, self.height()))
+            for b in np.arange(math.floor(b0 / st) * st, b1 + st, st):
+                if not major and b % 50 == 0:
+                    continue
+                y = self.S(0, b).y()
+                p.drawLine(QPointF(0, y), QPointF(self.width(), y))
+        p.setPen(QColor(K["dim"]))
+        f = p.font()
+        f.setFamily(MONO.split(",")[0])
+        f.setPointSizeF(8)
+        p.setFont(f)
+        lab = 100 if s * 100 > 40 else 200
+        for a in np.arange(math.floor(a0 / lab) * lab, a1 + lab, lab):
+            p.drawText(QPointF(self.S(a, 0).x() + 3, self.height() - 8), "%d" % a)
+
+    def _dash(self, col, w=1.0, alpha=1.0, pattern=(4, 4)):
+        pen = QPen(qcolor(col, alpha), w)
+        pen.setDashPattern(list(pattern))
+        return pen
+
+    def _limits(self, p):
+        plat = self.ctrl.platform
+        if not self.vs.layers.get("limits", True):
+            return
+        H, Wd = self.height(), self.width()
+        p.setPen(self._dash(K["red"], 1, 0.6))
+        if self.mode in ("side", "plan"):
+            for x in plat.x_lim:
+                sx = self.S(x, 0).x()
+                p.drawLine(QPointF(sx, 0), QPointF(sx, H))
+        if self.mode in ("side", "front"):
+            p.setPen(self._dash(K["red"], 1, 0.45, (2, 4)))
+            sy = self.S(0, plat.z_bottom).y()
+            p.drawLine(QPointF(0, sy), QPointF(Wd, sy))
+        if self.mode in ("plan", "front"):
+            p.setPen(self._dash(K["red"], 1, 0.6))
+            for y in (-plat.half_width, plat.half_width):
+                if self.mode == "plan":
+                    sy = self.S(0, y).y()
+                    p.drawLine(QPointF(0, sy), QPointF(Wd, sy))
+                else:
+                    sx = self.S(y, 0).x()
+                    p.drawLine(QPointF(sx, 0), QPointF(sx, H))
+        if self.mode == "side" and self.vs.layers.get("kola", True):
+            s = self._t()[0]
+            p.setPen(self._dash(K["red"], 1, 0.5, (2, 3)))
+            p.setBrush(Qt.NoBrush)
+            for w in plat.wheels:
+                r = (w.r + 2.0) * s
+                p.drawEllipse(self.S(w.cx, w.cz), r, r)
+
+    def _poly(self, pts):
+        return QPolygonF([self.S(a, b) for a, b in pts])
+
+    def _point(self, p, pt, col, selected, small=False):
+        if selected:
+            p.setPen(QPen(QColor(K["text"]), 2))
+            p.setBrush(QColor(col))
+            p.drawEllipse(pt, 6.5, 6.5)
+        else:
+            p.setPen(QPen(QColor(col), 1.8))
+            p.setBrush(QColor(K["vp"]))
+            r = 3.5 if small else 4.5
+            p.drawEllipse(pt, r, r)
+
+    def _station_lines(self, p, lo, hi):
+        if not self.vs.layers.get("sections", True) or self._chan():
+            return
+        d = self.design
+        for i in range(len(d.st_u)):
+            x = d.station_x(i)
+            sel = i == self.vs.station and self.vs.stage == "sections"
+            p.setPen(self._dash(K["amber"] if sel else K["secc"], 1.4 if sel else 1, 0.9 if sel else 0.25, (3, 3)))
+            p.drawLine(self.S(x, lo(x)), self.S(x, hi(x)))
+
+    def _paint_side(self, p):
+        d = self.design
+        xs, zt, zb = d.side_samples(260)
+        top, bot = list(zip(xs, zt)), list(zip(xs, zb))
+        sx, smax = d.silhouette_top(200)
+        if self.vs.layers.get("body", True):
+            path = QPainterPath()
+            path.addPolygon(self._poly(list(zip(sx, np.maximum(smax, d.ztop(sx)))) + bot[::-1]))
+            path.closeSubpath()
+            s_ = self._t()[0]
+            for cx, cz, rin, rout, yt in d.arch_params():
+                c = QPainterPath()
+                c.addEllipse(self.S(cx, cz), rin * s_, rin * s_)
+                p.save()
+                p.setClipPath(path)
+                p.setPen(QPen(qcolor(K["acc"], 0.35), 1, Qt.DashLine))
+                p.setBrush(Qt.NoBrush)
+                p.drawEllipse(self.S(cx, cz), rout * s_, rout * s_)
+                p.setPen(QPen(QColor(K["acc"]), 1.6))
+                p.drawEllipse(self.S(cx, cz), rin * s_, rin * s_)
+                p.restore()
+                path = path.subtracted(c)
+            p.fillPath(path, qcolor(K["acc"], 0.07 * self.vs.car_opacity))
+            if np.any(smax > d.ztop(sx) + 0.5):
+                p.setPen(QPen(qcolor(K["secc"], 0.45), 1.2))
+                p.setBrush(Qt.NoBrush)
+                p.drawPolyline(self._poly(list(zip(sx, smax))))
+        if self.vs.ghost and self.prev is not None:
+            gx, gt, gb = self.prev.side_samples(200)
+            p.setPen(self._dash(GHOST, 1.3, 1, (5, 4)))
+            p.setBrush(Qt.NoBrush)
+            p.drawPolyline(self._poly(list(zip(gx, gt))))
+            p.drawPolyline(self._poly(list(zip(gx, gb))))
+        self._station_lines(p, lambda x: float(d.zbot(x)), lambda x: float(d.ztop(x)))
+        if not self.vs.layers.get("side", True):
+            return
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(QColor(K["acc"]), 2.2))
+        p.drawPolyline(self._poly(top))
+        p.setPen(QPen(QColor(K["acc"]), 1.6))
+        p.drawPolyline(self._poly(bot))
+        p.drawLine(self.S(xs[0], zb[0]), self.S(xs[0], zt[0]))
+        p.drawLine(self.S(xs[-1], zb[-1]), self.S(xs[-1], zt[-1]))
+        if self._chan():
+            return
+        for curve in ("top", "bottom"):
+            pts = d.top if curve == "top" else d.bottom
+            for i, (x, z) in enumerate(pts):
+                self._point(p, self.S(x, z), K["acc"], self.vs.side_sel == (curve, i))
+
+    def _paint_plan(self, p):
+        d = self.design
+        xs = np.linspace(d.xf, d.xr, 260)
+        b = d.bhalf(xs)
+        up, lo = list(zip(xs, b)), list(zip(xs, -b))
+        if self.vs.layers.get("body", True):
+            path = QPainterPath()
+            path.addPolygon(self._poly(up + lo[::-1]))
+            path.closeSubpath()
+            p.fillPath(path, qcolor(K["teal"], 0.07 * self.vs.car_opacity))
+        if self.vs.ghost and self.prev is not None:
+            gx = np.linspace(self.prev.xf, self.prev.xr, 200)
+            gb = self.prev.bhalf(gx)
+            p.setPen(self._dash(GHOST, 1.3, 1, (5, 4)))
+            p.setBrush(Qt.NoBrush)
+            p.drawPolyline(self._poly(list(zip(gx, gb))))
+            p.drawPolyline(self._poly(list(zip(gx, -gb))))
+        self._station_lines(p, lambda x: -float(d.bhalf(x)), lambda x: float(d.bhalf(x)))
+        if not self.vs.layers.get("plan", True):
+            return
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(QColor(K["teal"]), 2.2))
+        p.drawPolyline(self._poly(up))
+        p.setPen(QPen(qcolor(K["teal"], 0.6), 1.6))
+        p.drawPolyline(self._poly(lo))
+        p.drawLine(self.S(xs[0], -b[0]), self.S(xs[0], b[0]))
+        p.drawLine(self.S(xs[-1], -b[-1]), self.S(xs[-1], b[-1]))
+        if self._chan():
+            return
+        for i, (u, y) in enumerate(d.plan):
+            x = float(d.x_of(u))
+            self._point(p, self.S(x, y), K["teal"], self.vs.plan_sel == i)
+            p.setPen(QPen(qcolor(K["teal"], 0.45), 1.2))
+            p.setBrush(Qt.NoBrush)
+            p.drawEllipse(self.S(x, -y), 3, 3)
+
+    def _sel_station(self):
+        n = len(self.design.st_u)
+        return min(self.vs.station, n - 1) if n else None
+
+    def _paint_front(self, p):
+        d = self.design
+        i = self._sel_station()
+        if i is None:
+            return
+        if self.vs.layers.get("sections", True):
+            for k in range(len(d.st_u)):
+                if k != i:
+                    p.setPen(QPen(qcolor(K["secc"], 0.25), 1.1))
+                    p.setBrush(Qt.NoBrush)
+                    p.drawPolygon(self._poly(d.ring(d.station_half(k))))
+        x = d.station_x(i)
+        b, zb, zt = float(d.bhalf(x)), float(d.zbot(x)), float(d.ztop(x))
+        if self.vs.ghost and self.prev is not None and len(self.prev.st_u) > i:
+            p.setPen(self._dash(GHOST, 1.3, 1, (5, 4)))
+            p.drawPolygon(self._poly(self.prev.ring(self.prev.station_half(i))))
+        # obálka z obrysů: šířka z půdorysu, výška z bočního obrysu
+        p.setPen(self._dash(K["dim"], 1, 0.6, (3, 3)))
+        p.setBrush(Qt.NoBrush)
+        p.drawRect(QRectF(self.S(-b, zt), self.S(b, zb)))
+        act = d.ring(d.actual_half(x))
+        ring = d.ring(d.station_half(i))
+        if np.abs(act - ring).max() > 0.5:
+            p.setPen(QPen(qcolor(K["secc"], 0.7), 1.2, Qt.DashLine))
+            p.setBrush(Qt.NoBrush)
+            p.drawPolygon(self._poly(act))
+        path = QPainterPath()
+        path.addPolygon(self._poly(ring))
+        path.closeSubpath()
+        p.fillPath(path, qcolor(K["amber"], 0.08))
+        p.setPen(QPen(QColor(K["amber"]), 2.2))
+        p.drawPath(path)
+        ctrl = d.station_controls(i)
+        iw = d.stations[i]["iw"]
+        p.setPen(self._dash(K["amber"], 1, 0.35, (2, 3)))
+        p.drawPolyline(self._poly(ctrl))
+        for j, (yy, zz) in enumerate(ctrl):
+            fixed = j == 0 or j == len(ctrl) - 1
+            for sgn in (1, -1):
+                c = self.S(sgn * yy, zz)
+                if sgn == -1:
+                    if j == 0 or j == len(ctrl) - 1:
+                        continue
+                    p.setPen(QPen(qcolor(K["amber"], 0.4), 1.2))
+                    p.setBrush(Qt.NoBrush)
+                    p.drawEllipse(c, 3, 3)
+                    continue
+                if fixed:
+                    col = K["acc"]
+                    p.setPen(QPen(QColor(K["vp"]), 1.5))
+                    p.setBrush(QColor(col))
+                    p.drawRect(QRectF(c.x() - 4, c.y() - 4, 8, 8))
+                elif j == iw:
+                    sel = self.vs.sec_pt == j
+                    r = 7 if sel else 5.5
+                    p.setPen(QPen(QColor(K["text"] if sel else K["vp"]), 1.8))
+                    p.setBrush(QColor(K["teal"]))
+                    p.drawPolygon(QPolygonF([c + QPointF(0, -r), c + QPointF(r, 0), c + QPointF(0, r), c + QPointF(-r, 0)]))
+                else:
+                    self._point(p, c, K["amber"], self.vs.sec_pt == j)
+
+    # ------------------------------------------------------------ kanály
+    def _chan(self):
+        return self.vs.stage == "channels"
+
+    def _sel_channel(self):
+        chs = self.design.channels if self.design is not None else []
+        if not chs:
+            return None, None
+        i = min(max(self.vs.ch, 0), len(chs) - 1)
+        return i, chs[i]
+
+    @staticmethod
+    def _ch_sec_index(vs, ch):
+        return min(max(vs.ch_sec, 0), len(ch.secs) - 1)
+
+    def _front_map(self, ch, t):
+        """Střed průřezu a znaménka os (u, v) -> (y, z) v pohledu Čelo."""
+        C, T, U, V = ch.frame_at(t)
+        su = -1.0 if U[1] < -0.3 else 1.0
+        sv = -1.0 if V[2] < -0.3 else 1.0
+        return C, su, sv
+
+    def _chan_outline(self, ch, rings=None, C=None):
+        """Obrys trubice v aktuálním průmětu (polygon), nebo None když osa míří do pohledu."""
+        a, b = self._proj(ch.rings if rings is None else rings)
+        ca, cb = self._proj(ch.C if C is None else C)
+        da, db = np.gradient(ca), np.gradient(cb)
+        n = np.hypot(da, db)
+        if (n > 1e-6).sum() < 2:
+            return None
+        valid = n > 0.05 * np.median(n[n > 1e-6])
+        idx = np.where(valid, np.arange(len(n)), -1)
+        idx = np.maximum.accumulate(idx)
+        idx[idx < 0] = int(np.argmax(valid))
+        na, nb = -db[idx] / n[idx], da[idx] / n[idx]
+        off = (a - ca[:, None]) * na[:, None] + (b - cb[:, None]) * nb[:, None]
+        hi, lo = off.max(axis=1), off.min(axis=1)
+        left = np.column_stack([ca + na * hi, cb + nb * hi])
+        right = np.column_stack([ca + na * lo, cb + nb * lo])
+        return np.vstack([left, right[::-1]])
+
+    def _paint_channels(self, p):
+        d = self.design
+        chs = d.channels
+        if not chs:
+            return
+        edit = self._chan()
+        ci, _ = self._sel_channel()
+        for k, ch in enumerate(chs):
+            if ch is None:
+                continue
+            active = edit and k == ci
+            alpha = 1.0 if active else (0.55 if edit else 0.45)
+            if ch.mirror:
+                mo = self._chan_outline(ch, ch.ring_sets()[1], ch.axis_sets()[1])
+                if mo is not None:
+                    mp = QPainterPath()
+                    mp.addPolygon(self._poly(mo))
+                    mp.closeSubpath()
+                    p.fillPath(mp, qcolor(K["chan"], 0.06))
+                    p.setPen(self._dash(K["chan"], 1.2, 0.55 * alpha, (4, 3)))
+                    p.setBrush(Qt.NoBrush)
+                    p.drawPath(mp)
+            out = self._chan_outline(ch)
+            path = QPainterPath()
+            if out is not None:
+                path.addPolygon(self._poly(out))
+                path.closeSubpath()
+            for ring in (ch.rings[0], ch.rings[-1]):
+                ra, rb = self._proj(ring)
+                path.addPolygon(self._poly(zip(ra, rb)))
+                path.closeSubpath()
+            p.fillPath(path, qcolor(K["chan"], 0.16 if active else 0.07))
+            p.setPen(QPen(qcolor(K["chan"], alpha), 2.2 if active else 1.1))
+            p.setBrush(Qt.NoBrush)
+            if out is not None:
+                p.drawPolygon(self._poly(out))
+            for ring in (ch.rings[0], ch.rings[-1]):
+                ra, rb = self._proj(ring)
+                p.drawPolygon(self._poly(zip(ra, rb)))
+            ca, cb = self._proj(ch.C)
+            p.setPen(self._dash(K["chan"], 1, 0.6 * alpha, (5, 3)))
+            p.drawPolyline(self._poly(zip(ca, cb)))
+            self._paint_openings(p, ch, alpha)
+            if not active:
+                if edit:
+                    a0, b0 = self._proj(ch.C[len(ch.C) // 2])
+                    self._label(p, self.S(float(a0), float(b0)), ch.name, K["chan"], 0.7)
+                continue
+            # průřezy
+            ks = self._ch_sec_index(self.vs, ch)
+            for k2, (t, R, src) in enumerate(ch.secs):
+                ra, rb = self._proj(ch.ring_at(t))
+                sel = k2 == ks
+                p.setPen(QPen(qcolor(K["amber"] if sel else K["chan"], 1.0 if sel else 0.45), 2.0 if sel else 1.0))
+                p.setBrush(Qt.NoBrush)
+                p.drawPolygon(self._poly(zip(ra, rb)))
+                if src[0] == "u" and 0 < t < 1:
+                    C = ch.frame_at(t)[0]
+                    a0, b0 = self._proj(C)
+                    c = self.S(float(a0), float(b0))
+                    r = 6.5 if sel else 5
+                    p.setPen(QPen(QColor(K["text"] if sel else K["vp"]), 1.5))
+                    p.setBrush(QColor(K["amber"]))
+                    p.drawPolygon(QPolygonF([c + QPointF(0, -r), c + QPointF(r, 0), c + QPointF(0, r), c + QPointF(-r, 0)]))
+            self._paint_size_handles(p, k, ch)
+            # body trasy
+            for P, src in zip(ch.knots, ch.knot_src):
+                a0, b0 = self._proj(P)
+                c = self.S(float(a0), float(b0))
+                if src[0] in ("a", "b"):
+                    col = K["acc"] if src[0] == "a" else K["chan"]
+                    kind = ch.end_kind(src[0])
+                    sel = self.vs.ch_item == src
+                    r = 6 if sel else 5
+                    p.setPen(QPen(QColor(K["text"] if sel else (K["heat"] if kind == "port" else K["amber"] if kind == "join" else K["vp"])), 1.8))
+                    p.setBrush(QColor(col))
+                    if kind == "join":
+                        p.drawEllipse(c, r, r)
+                    else:
+                        p.drawRect(QRectF(c.x() - r, c.y() - r, 2 * r, 2 * r))
+                    extra = {"port": " · heatbox", "join": " · větev z %s" % ch.join_parent(src[0])}.get(kind, "")
+                    if kind != "join" or src[0] == "b":
+                        self._label(p, c, ("vstup" if src[0] == "a" else "výstup") + extra, col, 0.9)
+                elif src[0] == "p":
+                    self._point(p, c, K["chan"], self.vs.ch_item == src)
+                else:
+                    p.setPen(QPen(qcolor(K["chan"], 0.6), 1.2))
+                    p.setBrush(Qt.NoBrush)
+                    p.drawEllipse(c, 2.5, 2.5)
+
+    def _size_handles(self, ci, ch):
+        """Úchyty šířky (Půdorys) nebo výšky (Bok) vybraného průřezu kanálu."""
+        if self.mode not in ("side", "plan") or ch is None:
+            return None
+        k = self._ch_sec_index(self.vs, ch)
+        tg = section_target(self.design, ci, k)
+        if tg is None:
+            return None
+        t, R, src = ch.secs[k]
+        C, T, U, V = ch.frame_at(t)
+        col = 0 if self.mode == "plan" else 1
+        axis, other = (U, V) if col == 0 else (V, U)
+        a2 = np.array(self._proj(axis), float)
+        if np.hypot(*a2) < 0.35:
+            return None                          # osa průřezu míří do pohledu
+        lo, hi = float(R[:, col].min()), float(R[:, col].max())
+        oc = float((R[:, 1 - col].max() + R[:, 1 - col].min()) / 2)
+        base = C + other * oc
+        return dict(tg=tg, col=col, axis=axis, a2=a2, lo=lo, hi=hi, base=base,
+                    P={"lo": base + axis * lo, "hi": base + axis * hi})
+
+    def _paint_size_handles(self, p, ci, ch):
+        h = self._size_handles(ci, ch)
+        if h is None:
+            return
+        A = self.S(*map(float, self._proj(h["P"]["lo"])))
+        B = self.S(*map(float, self._proj(h["P"]["hi"])))
+        p.setPen(self._dash(K["amber"], 1.2, 0.8, (2, 2)))
+        p.drawLine(A, B)
+        for q in (A, B):
+            p.setPen(QPen(QColor(K["vp"]), 1.2))
+            p.setBrush(QColor(K["amber"]))
+            p.drawRect(QRectF(q.x() - 4, q.y() - 4, 8, 8))
+        self._label(p, B, ("šířka %s" if h["col"] == 0 else "výška %s") % fmt(h["hi"] - h["lo"]), K["amber"], 0.95)
+
+    def _paint_openings(self, p, ch, alpha):
+        """NACA rampa (půdorys v Půdorysu, profil v Boku) a vnější obrys hrdla se stěnou."""
+        from .cut import _offset, naca_outline
+        if ch.naca is not None and self.mode in ("side", "plan"):
+            nc = ch.naca
+            if self.mode == "plan":
+                poly = naca_outline(nc)
+            else:
+                poly = np.array([nc["A"] - nc["s"] * nc["L"], nc["A"], nc["A"] - nc["n"] * nc["H"]])
+            a_, b_ = self._proj(poly)
+            path = QPainterPath()
+            path.addPolygon(self._poly(zip(a_, b_)))
+            path.closeSubpath()
+            p.fillPath(path, qcolor(K["chan"], 0.14 * alpha))
+            p.setPen(QPen(qcolor(K["chan"], 0.9 * alpha), 1.4))
+            p.setBrush(Qt.NoBrush)
+            p.drawPath(path)
+            ta, tb = self._proj(nc["A"] - nc["s"] * nc["L"])
+            self._label(p, self.S(float(ta), float(tb)), "NACA", K["chan"], 0.8 * alpha)
+        for which in ("a", "b"):
+            if ch.end_mode(which) != "scoop":
+                continue
+            k = 0 if which == "a" else len(ch.C) - 1
+            R = _offset(ch.R[[k]], ch.wall(which))[0]
+            ring = ch.C[k] + ch.U[k] * R[:, 0:1] + ch.V[k] * R[:, 1:2]
+            a_, b_ = self._proj(ring)
+            p.setPen(QPen(qcolor(K["chan"], 0.95 * alpha), 2.0))
+            p.setBrush(Qt.NoBrush)
+            p.drawPolygon(self._poly(zip(a_, b_)))
+
+    def _label(self, p, c, text, col, alpha=1.0):
+        f = p.font()
+        f.setFamily(MONO.split(",")[0])
+        f.setPointSizeF(8)
+        p.setFont(f)
+        p.setPen(qcolor(col, alpha))
+        p.drawText(c + QPointF(9, -8), text)
+
+    def _paint_front_body(self, p):
+        """Čelo v etapě Kanály: řez karoserií v místě vybraného průřezu kanálu."""
+        ci, ch = self._sel_channel()
+        if ch is None or not self.vs.layers.get("body", True):
+            return
+        t = ch.secs[self._ch_sec_index(self.vs, ch)][0]
+        x = float(ch.frame_at(t)[0][0])
+        d = self.design
+        if not d.xf < x < d.xr:
+            return
+        ring = d.body_grid([x])[0][:, 1:3]
+        path = QPainterPath()
+        path.addPolygon(self._poly(ring))
+        path.closeSubpath()
+        p.fillPath(path, qcolor(K["secc"], 0.07))
+        p.setPen(QPen(qcolor(K["secc"], 0.6), 1.4))
+        p.setBrush(Qt.NoBrush)
+        p.drawPath(path)
+        top = ring[np.argmax(ring[:, 1])]
+        self._label(p, self.S(float(top[0]), float(top[1])), "řez karoserií x %s" % fmt(x), K["secc"], 0.6)
+
+    def _paint_channel_front(self, p):
+        ci, ch = self._sel_channel()
+        if ch is None:
+            return
+        k = self._ch_sec_index(self.vs, ch)
+        t, R, src = ch.secs[k]
+        C, su, sv = self._front_map(ch, t)
+
+        def to2(P):
+            return [(C[1] + su * u, C[2] + sv * v) for u, v in P]
+        for kk in (k - 1, k + 1):
+            if 0 <= kk < len(ch.secs):
+                p.setPen(self._dash(K["chan"], 1, 0.4, (3, 3)))
+                p.setBrush(Qt.NoBrush)
+                p.drawPolygon(self._poly(to2(ch.secs[kk][1])))
+        s = self._t()[0]
+        cc = self.S(C[1], C[2])
+        for which, tt in (("a", 0.0), ("b", 1.0)):
+            if abs(t - tt) < 1e-6 and ch.end_kind(which) == "port":
+                r = ch.end(which)[2]
+                p.setPen(self._dash(K["heat"], 1.3, 0.95, (3, 3)))
+                p.setBrush(Qt.NoBrush)
+                p.drawEllipse(cc, r * s, r * s)
+                self._label(p, self.S(C[1] + r, C[2] + r), "otvor heatboxu Ø%s" % fmt(2 * r), K["heat"], 0.9)
+        path = QPainterPath()
+        path.addPolygon(self._poly(to2(R)))
+        path.closeSubpath()
+        p.fillPath(path, qcolor(K["chan"], 0.16))
+        p.setPen(QPen(QColor(K["amber"]), 2.2))
+        p.setBrush(Qt.NoBrush)
+        p.drawPath(path)
+        p.setPen(QPen(qcolor(K["chan"], 0.8), 1))
+        p.drawLine(cc + QPointF(-5, 0), cc + QPointF(5, 0))
+        p.drawLine(cc + QPointF(0, -5), cc + QPointF(0, 5))
+        tg = section_target(self.design, ci, k)
+        if tg is not None and src[0] == "j":
+            top = R[np.argmax(R[:, 1])]
+            self._label(p, self.S(C[1] + su * top[0], C[2] + sv * top[1]),
+                        "společný průřez s %s" % self.design.channels[tg[0]].name, K["amber"], 0.85)
+        if tg is not None:
+            sec = self.design.channels[tg[0]].user_sections()[tg[1]]
+            nh = len(sec["pts"])
+            ctrl = to2(sec_full(sec))
+            p.setPen(self._dash(K["amber"], 1, 0.35, (2, 3)))
+            p.drawPolygon(self._poly(ctrl))
+            if sec.get("sym"):
+                ax = float(sec.get("axis", 0.0))
+                p.setPen(self._dash(K["teal"], 1, 0.7, (6, 3)))
+                vs_ = [v for _, v in sec_full(sec)]
+                p.drawLine(self.S(C[1] + su * ax, C[2] + sv * (min(vs_) - 6)), self.S(C[1] + su * ax, C[2] + sv * (max(vs_) + 6)))
+            for j, (a, b) in enumerate(ctrl):
+                if j >= nh:
+                    p.setPen(QPen(qcolor(K["amber"], 0.45), 1.2))
+                    p.setBrush(Qt.NoBrush)
+                    p.drawEllipse(self.S(a, b), 3, 3)
+                    continue
+                if sec.get("sym") and j in (0, nh - 1):
+                    q = self.S(a, b)
+                    sel = self.vs.ch_pt == j
+                    p.setPen(QPen(QColor(K["text"] if sel else K["vp"]), 1.5))
+                    p.setBrush(QColor(K["teal"]))
+                    rr = 6 if sel else 4.5
+                    p.drawRect(QRectF(q.x() - rr, q.y() - rr, 2 * rr, 2 * rr))
+                    continue
+                self._point(p, self.S(a, b), K["amber"], self.vs.ch_pt == j)
+        else:
+            top = R[np.argmax(R[:, 1])]
+            txt = ("automaticky kolem heatboxu" if src[0] == "w"
+                   else "převzato z %s v místě odbočky" % (ch.linked(src[1]) or ("?",))[0])
+            self._label(p, self.S(C[1] + su * top[0], C[2] + sv * top[1]), txt, K["amber"], 0.85)
+
+    def _t_on_channel(self, ch, a, b):
+        ca, cb = self._proj(ch.C)
+        k = int(np.argmin((ca - a) ** 2 + (cb - b) ** 2))
+        return float(ch.t[k])
+
+    def _hit_channel(self, pos):
+        chs = self.design.channels
+        if not chs:
+            return None
+        ci, ch = self._sel_channel()
+        best, bd = None, HIT
+
+        def chk(item, a, b):
+            nonlocal best, bd
+            q = self.S(float(a), float(b))
+            dist = math.hypot(q.x() - pos.x(), q.y() - pos.y())
+            if dist < bd:
+                best, bd = item, dist
+
+        if ch is not None:
+            if self.mode in ("side", "plan"):
+                h = self._size_handles(ci, ch)
+                if h is not None:
+                    tci, tku = h["tg"]
+                    orig = [list(q) for q in self.design.channels[tci].user_sections()[tku]["pts"]]
+                    for side in ("lo", "hi"):
+                        a, b = self._proj(h["P"][side])
+                        chk(("chw", tci, tku, h, orig), a, b)
+                    if best is not None:
+                        return best
+                nu = len(ch.user_sections())
+                for k, (t, R, s) in enumerate(ch.secs):
+                    if s[0] == "u" and 0 < s[1] < nu - 1:
+                        a, b = self._proj(ch.frame_at(t)[0])
+                        chk(("chs", ci, k, s[1]), a, b)
+                for P, src in zip(ch.knots, ch.knot_src):
+                    if src[0] == "p" or (src[0] in ("a", "b") and not ch.is_locked(src[0])):
+                        a, b = self._proj(P)
+                        chk(("chk", ci, src), a, b)
+            else:
+                k = self._ch_sec_index(self.vs, ch)
+                t, R, s = ch.secs[k]
+                tg = section_target(self.design, ci, k)
+                if tg is not None:
+                    C, su, sv = self._front_map(ch, t)
+                    sec = self.design.channels[tg[0]].user_sections()[tg[1]]
+                    for j, (u, v) in enumerate(sec["pts"]):      # u symetrického jen polovina
+                        chk(("chp", tg[0], tg[1], j), C[1] + su * u, C[2] + sv * v)
+        if best is None and self.mode in ("side", "plan"):
+            for cj, c2 in enumerate(chs):
+                if c2 is None or cj == ci:
+                    continue
+                a, b = self._proj(c2.C)
+                s_, ox, oy = self._t()
+                dd = np.hypot(ox + s_ * a - pos.x(), oy - s_ * b - pos.y()).min()
+                if dd < 8:
+                    return ("chsel", cj)
+        return best
+
+    def _add_channel_point(self, a, b):
+        ci, ch = self._sel_channel()
+        if ch is None:
+            return
+        if self.mode in ("side", "plan"):
+            t = self._t_on_channel(ch, a, b)
+            if t < 0.01 or t > 0.99:
+                self.message.emit("Bod trasy musí ležet mezi vstupem a výstupem.")
+                return
+            P = [float(v) for v in ch.frame_at(t)[0]]
+            if self.mode == "side":
+                P[0], P[2] = a, b
+            else:
+                P[0], P[1] = a, b
+            j = ch.path_insert_index(t)
+            self.ctrl.edit("channels", lambda data: data["items"][ci]["path"].insert(j, [round(v, 2) for v in P]))
+            self.vs.set(ch_item=("p", j))
+        else:
+            k = self._ch_sec_index(self.vs, ch)
+            t, R, s = ch.secs[k]
+            tg = section_target(self.design, ci, k)
+            if tg is None:
+                self.message.emit("Tento průřez se dopočítává automaticky a nelze ho upravovat.")
+                return
+            C, su, sv = self._front_map(ch, t)
+            q = np.array([(a - C[1]) * su, (b - C[2]) * sv])
+            sec = self.design.channels[tg[0]].user_sections()[tg[1]]
+            s = ("u", tg[1])
+            ci = tg[0]
+            ctrl = np.asarray(sec["pts"], float)
+            n = len(ctrl)
+            sym = bool(sec.get("sym"))
+            if sym:
+                ax = float(sec.get("axis", 0.0))
+                q[0] = ax + abs(q[0] - ax)
+            best, bk = 1e9, 0
+            for k in range(n - 1 if sym else n):
+                p0, p1 = ctrl[k], ctrl[(k + 1) % n]
+                v = p1 - p0
+                tt = np.clip(np.dot(q - p0, v) / max(np.dot(v, v), 1e-12), 0, 1)
+                dist = np.linalg.norm(p0 + tt * v - q)
+                if dist < best:
+                    best, bk = dist, k
+            ins = bk + 1
+            self.ctrl.edit("channels", lambda data: _ch_secs(data, ci)[s[1]]["pts"].insert(ins, [round(float(q[0]), 3), round(float(q[1]), 3)]))
+            self.vs.set(ch_pt=ins)
+
+    def _delete_channel_item(self):
+        ci, ch = self._sel_channel()
+        if ch is None:
+            return
+        if self.mode == "front":
+            tg = section_target(self.design, ci, self._ch_sec_index(self.vs, ch))
+            j = self.vs.ch_pt
+            if tg is None or j is None:
+                return
+            ci, s = tg[0], ("u", tg[1])
+            sec = self.design.channels[ci].user_sections()[s[1]]
+            if sec.get("sym") and j in (0, len(sec["pts"]) - 1):
+                self.message.emit("Body na ose symetrie nelze smazat.")
+                return
+            if len(sec["pts"]) <= 3:
+                self.message.emit("Průřez musí mít alespoň 3 body.")
+                return
+            self.ctrl.edit("channels", lambda data: _ch_secs(data, ci)[s[1]]["pts"].pop(j))
+            self.vs.set(ch_pt=None)
+            return
+        it = self.vs.ch_item
+        if it and it[0] == "p":
+            self.ctrl.edit("channels", lambda data: data["items"][ci]["path"].pop(it[1]))
+            self.vs.set(ch_item=None)
+            return
+        t, R, s = ch.secs[self._ch_sec_index(self.vs, ch)]
+        if s[0] == "u" and 0 < s[1] < len(ch.user_sections()) - 1:
+            self.ctrl.edit("channels", lambda data: _ch_secs(data, ci).pop(s[1]))
+            self.vs.set(ch_sec=max(0, self.vs.ch_sec - 1), ch_pt=None)
+
+    # ------------------------------------------------------------ zásah myší
+    def _hit(self, pos):
+        d = self.design
+        if self._chan():
+            return self._hit_channel(pos)
+        best, bd = None, HIT
+
+        def chk(item, pt):
+            nonlocal best, bd
+            dist = math.hypot(pt.x() - pos.x(), pt.y() - pos.y())
+            if dist < bd:
+                best, bd = item, dist
+
+        if self.mode == "side" and self.vs.layers.get("side", True):
+            for curve, arr in (("top", d.top), ("bottom", d.bottom)):
+                for i, (x, z) in enumerate(arr):
+                    chk(("side", curve, i), self.S(x, z))
+        elif self.mode == "plan" and self.vs.layers.get("plan", True):
+            for i, (u, y) in enumerate(d.plan):
+                x = float(d.x_of(u))
+                chk(("plan", i, 1), self.S(x, y))
+                chk(("plan", i, -1), self.S(x, -y))
+        elif self.mode == "front":
+            i = self._sel_station()
+            if i is not None:
+                ctrl = d.station_controls(i)
+                for j, (yy, zz) in enumerate(ctrl):
+                    if j == 0 or j == len(ctrl) - 1:
+                        continue
+                    chk(("sec", i, j, 1), self.S(yy, zz))
+                    chk(("sec", i, j, -1), self.S(-yy, zz))
+        return best
+
+    def _hit_part(self, pos):
+        a, b = self.W(pos)
+        for cat in MOVABLE:
+            if not self.vs.layers.get(cat, True) or not any(pp.category == cat for pp in self.ctrl.platform.parts):
+                continue
+            box = self._part_box(cat)
+            if box and box[0] <= a <= box[1] and box[2] <= b <= box[3]:
+                return cat
+        return None
+
+    def mousePressEvent(self, e):
+        if self.design is None:
+            return
+        self.setFocus()
+        if self.calib is not None and e.button() == Qt.LeftButton:
+            self._calib_click(e.position())
+            return
+        if e.modifiers() & Qt.ControlModifier and e.button() == Qt.LeftButton and self.blueprint():
+            bp = self.blueprint()
+            self._bp_drag = (self.W(e.position()), bp["a0"], bp["b1"])
+            return
+        if e.button() in (Qt.RightButton, Qt.MiddleButton):
+            self._pan = (e.position(), self._t())
+            self._press = e.position()
+            return
+        if e.button() != Qt.LeftButton:
+            return
+        hit = self._hit(e.position())
+        if hit is None:
+            cat = self._hit_part(e.position())
+            if cat is None:
+                return
+            off = self.design.layout.get(cat, np.zeros(3)).copy()
+            hit = ("part", cat, off)
+        if hit[0] == "chsel":
+            self.vs.set(ch=hit[1], ch_item=None, ch_sec=0, ch_pt=None)
+            return
+        self._drag_n += 1
+        self.drag = (hit, "drag%d" % self._drag_n, self.W(e.position()))
+        if hit[0] == "chk":
+            self.vs.set(ch_item=hit[2])
+        elif hit[0] == "chs":
+            self.vs.set(ch_sec=hit[2], ch_item=None, ch_pt=None)
+        elif hit[0] == "chp":
+            self.vs.set(ch_pt=hit[3])
+        if hit[0] == "side":
+            self.vs.set(side_sel=(hit[1], hit[2]))
+        elif hit[0] == "plan":
+            self.vs.set(plan_sel=hit[1])
+        elif hit[0] == "sec":
+            self.vs.set(sec_pt=hit[2])
+
+    def mouseMoveEvent(self, e):
+        if self.design is None:
+            return
+        a, b = self.W(e.position())
+        ax = self.AXES[self.mode]
+        self.cursorMoved.emit("%s %s   %s %s" % (ax[0], fmt(a), ax[1], fmt(b)))
+        if self._bp_drag is not None:
+            (a0, b0), ba, bb = self._bp_drag
+            bp = self.blueprint()
+            bp["a0"], bp["b1"] = ba + a - a0, bb + b - b0
+            self.update()
+            return
+        if self._pan is not None:
+            start, (s, ox, oy) = self._pan
+            dp = e.position() - start
+            self.tf[self.mode] = (s, ox + dp.x(), oy + dp.y())
+            self.auto[self.mode] = False
+            self.update()
+            return
+        if self.drag is None:
+            if self._hit(e.position()):
+                self.setCursor(Qt.PointingHandCursor)
+            elif self._hit_part(e.position()):
+                self.setCursor(Qt.SizeAllCursor)
+            else:
+                self.setCursor(Qt.CrossCursor)
+            return
+        hit, key, start = self.drag
+        if e.modifiers() & Qt.ShiftModifier and hit[0] == "side":
+            pts = self.design.top if hit[1] == "top" else self.design.bottom
+            a = float(pts[hit[2]][0])
+        self._apply_drag(hit, a, b, key, start)
+
+    def mouseReleaseEvent(self, e):
+        if self._bp_drag is not None:
+            self._bp_drag = None
+            self.ctrl.blueprints_changed()
+            return
+        if self._pan is not None:
+            moved = (e.position() - self._press).manhattanLength() > 3
+            self._pan = None
+            if not moved and e.button() == Qt.RightButton:
+                self._context(e)
+            return
+        self.drag = None
+        self.update()
+
+    def mouseDoubleClickEvent(self, e):
+        if self.design is None or e.button() != Qt.LeftButton:
+            return
+        if self._hit(e.position()):
+            return
+        a, b = self.W(e.position())
+        self.add_point_at(a, b)
+
+    def add_point_at(self, a, b):
+        """Přidá řídicí bod na místo (a, b) v aktuálním pohledu."""
+        d = self.design
+        if self._chan():
+            self._add_channel_point(a, b)
+            return
+        if self.mode == "side":
+            if not d.xf + 0.5 < a < d.xr - 0.5:
+                self.message.emit("Bod musí ležet mezi přední a zadní hranou karoserie.")
+                return
+            curve = "top" if abs(b - float(d.ztop(a))) <= abs(b - float(d.zbot(a))) else "bottom"
+            pts = (d.top if curve == "top" else d.bottom)[:, 0]
+            k = int(np.searchsorted(pts, a))
+            if k <= 0 or k >= len(pts) or a - pts[k - 1] < 1 or pts[k] - a < 1:
+                self.message.emit("Příliš blízko existujícímu bodu.")
+                return
+            self.ctrl.edit("side", lambda data: data[curve].insert(k, [round(a, 1), round(b, 1)]))
+            self.vs.set(side_sel=(curve, k))
+        elif self.mode == "plan":
+            u = float(d.u_of(a))
+            us = d.plan[:, 0]
+            if not 0.002 < u < 0.998:
+                self.message.emit("Bod musí ležet mezi přední a zadní hranou karoserie.")
+                return
+            k = int(np.searchsorted(us, u))
+            if k <= 0 or k >= len(us) or u - us[k - 1] < 0.004 or us[k] - u < 0.004:
+                self.message.emit("Příliš blízko existujícímu bodu.")
+                return
+            y = max(abs(b), 1.0)
+            self.ctrl.edit("plan", lambda data: data["pts"].insert(k, [round(u, 4), round(y, 1)]))
+            self.vs.set(plan_sel=k)
+        elif self.mode == "front":
+            i = self._sel_station()
+            if i is None:
+                return
+            x = d.station_x(i)
+            bh, zb, zt = float(d.bhalf(x)), float(d.zbot(x)), float(d.ztop(x))
+            eta = min(abs(a) / bh, ETA_MAX)
+            zeta = min(max((b - zb) / max(zt - zb, 1e-6), 0.0), ZETA_MAX)
+            ctrl = np.asarray(d.stations[i]["pts"], float)
+            q = np.array([eta, zeta])
+            best, bk = 1e9, 0
+            for k in range(len(ctrl) - 1):
+                p0, p1 = ctrl[k], ctrl[k + 1]
+                v = p1 - p0
+                t = np.clip(np.dot(q - p0, v) / max(np.dot(v, v), 1e-12), 0, 1)
+                dist = np.linalg.norm(p0 + t * v - q)
+                if dist < best:
+                    best, bk = dist, k
+            ins = bk + 1
+
+            def fn(data):
+                st = sorted(data["stations"], key=lambda s: s["u"])
+                data["stations"] = st
+                s = st[i]
+                s["pts"].insert(ins, [round(eta, 4), round(zeta, 4)])
+                if ins <= s["iw"]:
+                    s["iw"] += 1
+            self.ctrl.edit("sections", fn)
+            self.vs.set(sec_pt=ins)
+
+    def wheelEvent(self, e):
+        if self.design is None:
+            return
+        if e.modifiers() & Qt.ControlModifier and self.blueprint():
+            bp = self.blueprint()
+            a, b = self.W(e.position())
+            f = 1.02 ** (e.angleDelta().y() / 120)
+            bp["a0"] = a - (a - bp["a0"]) * f
+            bp["b1"] = b - (b - bp["b1"]) * f
+            bp["mmpp"] *= f
+            self.ctrl.blueprints_changed()
+            self.update()
+            return
+        s, ox, oy = self._t()
+        f = 1.15 ** (e.angleDelta().y() / 120)
+        ns = max(0.2, min(40.0, s * f))
+        f = ns / s
+        pos = e.position()
+        self.tf[self.mode] = (ns, pos.x() - (pos.x() - ox) * f, pos.y() - (pos.y() - oy) * f)
+        self.auto[self.mode] = False
+        self.update()
+
+    def keyPressEvent(self, e):
+        if e.key() == Qt.Key_Escape and self.calib is not None:
+            self.calib = None
+            self.message.emit("Zarovnání podkladu zrušeno.")
+            self.update()
+            return
+        if e.key() in (Qt.Key_Delete, Qt.Key_Backspace):
+            self.delete_selected()
+        elif e.key() == Qt.Key_F:
+            self.fit()
+        else:
+            super().keyPressEvent(e)
+
+    def _context(self, e):
+        hit = self._hit(e.position())
+        if hit is None and self._hit_part(e.position()) == "heatbox":
+            self.partContext.emit("heatbox", e.globalPosition().toPoint())
+            return
+        m = QMenu(self)
+        if self._chan():
+            if hit and hit[0] == "chk" and hit[2][0] == "p":
+                self.vs.set(ch_item=hit[2])
+                m.addAction("Smazat bod trasy", self._delete_channel_item)
+            elif hit and hit[0] == "chs":
+                self.vs.set(ch_sec=hit[2], ch_item=None, ch_pt=None)
+                m.addAction("Smazat průřez kanálu", self._delete_channel_item)
+            elif hit and hit[0] == "chp":
+                self.vs.set(ch_pt=hit[3])
+                m.addAction("Smazat bod průřezu", self._delete_channel_item)
+            else:
+                a, b = self.W(e.position())
+                m.addAction("Přidat bod průřezu sem" if self.mode == "front" else "Přidat bod trasy sem",
+                            lambda: self.add_point_at(a, b))
+            m.addSeparator()
+            m.addAction("Přizpůsobit pohled", self.fit)
+            m.exec(e.globalPosition().toPoint())
+            return
+        if hit and hit[0] in ("side", "plan", "sec"):
+            if hit[0] == "side":
+                self.vs.set(side_sel=(hit[1], hit[2]))
+            elif hit[0] == "plan":
+                self.vs.set(plan_sel=hit[1])
+            else:
+                self.vs.set(sec_pt=hit[2])
+            m.addAction("Smazat bod", self.delete_selected)
+        else:
+            a, b = self.W(e.position())
+            m.addAction("Přidat bod sem", lambda: self.add_point_at(a, b))
+        m.addSeparator()
+        m.addAction("Přizpůsobit pohled", self.fit)
+        m.exec(e.globalPosition().toPoint())
+
+    # ------------------------------------------------------------ úpravy
+    def delete_selected(self, kind=None):
+        if kind is None and self._chan():
+            self._delete_channel_item()
+            return
+        kind = kind or self.mode
+        d = self.design
+        if d is None:
+            return
+        if kind == "side":
+            sel = self.vs.side_sel
+            if not sel:
+                return
+            curve, i = sel
+            pts = d.top if curve == "top" else d.bottom
+            if i == 0 or i == len(pts) - 1 or len(pts) <= 2:
+                self.message.emit("Krajní body obrysu nelze smazat.")
+                return
+            self.ctrl.edit("side", lambda data: data[curve].pop(i))
+            self.vs.set(side_sel=None)
+        elif kind == "plan":
+            i = self.vs.plan_sel
+            if i is None:
+                return
+            if i == 0 or i == len(d.plan) - 1:
+                self.message.emit("Krajní body půdorysu nelze smazat.")
+                return
+            self.ctrl.edit("plan", lambda data: data["pts"].pop(i))
+            self.vs.set(plan_sel=None)
+        elif kind in ("front", "sections"):
+            i, j = self._sel_station(), self.vs.sec_pt
+            if i is None or j is None:
+                return
+            st = d.stations[i]
+            if j in (0, len(st["pts"]) - 1, st["iw"]):
+                self.message.emit("Body napojení na obrysy nelze smazat.")
+                return
+            if len(st["pts"]) <= 4:
+                return
+
+            def fn(data):
+                ss = sorted(data["stations"], key=lambda s: s["u"])
+                data["stations"] = ss
+                s = ss[i]
+                s["pts"].pop(j)
+                if j < s["iw"]:
+                    s["iw"] -= 1
+            self.ctrl.edit("sections", fn)
+            self.vs.set(sec_pt=None)
+
+    def _apply_drag(self, hit, a, b, key, start):
+        d = self.design
+        if hit[0] == "chk":
+            _, ci, src = hit
+            mode = self.mode
+            if mode == "plan" and abs(b) * self._t()[0] < 8:
+                b = 0.0                              # přichycení na osu auta
+            self.ctrl.edit("channels", lambda data: move_channel_knot(data, ci, src, mode, a, b), key=key)
+            return
+        if hit[0] == "chs":
+            _, ci, k, ku = hit
+            ch = d.channels[ci]
+            t = self._t_on_channel(ch, a, b)
+            self.ctrl.edit("channels", lambda data: set_channel_sec_t(data, ci, ku, t), key=key)
+            return
+        if hit[0] == "chw":
+            _, tci, tku, h, orig = hit
+            b0 = np.array(self._proj(h["base"]), float)
+            sv_ = float(np.dot(np.array([a, b]) - b0, h["a2"]) / np.dot(h["a2"], h["a2"]))
+            mid = (h["lo"] + h["hi"]) / 2
+            half0 = max((h["hi"] - h["lo"]) / 2, 1e-6)
+            f = max(abs(sv_ - mid), 0.5) / half0
+            col = h["col"]
+
+            def fn(data):
+                sec = _ch_secs(data, tci)[tku]
+                sec["pts"] = [[round(mid + (q[0] - mid) * f, 3) if col == 0 else q[0],
+                               round(mid + (q[1] - mid) * f, 3) if col == 1 else q[1]] for q in orig]
+            self.ctrl.edit("channels", fn, key=key)
+            return
+        if hit[0] == "chp":
+            _, ci, ku, j = hit
+            ch = self._sel_channel()[1]
+            k = self._ch_sec_index(self.vs, ch)
+            C, su, sv = self._front_map(ch, ch.secs[k][0])
+            u, v = (a - C[1]) * su, (b - C[2]) * sv
+            self.ctrl.edit("channels", lambda data: set_channel_sec_pt(data, ci, ku, j, u, v), key=key)
+            return
+        if hit[0] == "side":
+            _, curve, i = hit
+            self.ctrl.edit("side", lambda data: move_side_point(data, curve, i, a, b), key=key)
+        elif hit[0] == "plan":
+            _, i, _sgn = hit
+            u = float(d.u_of(a))
+            self.ctrl.edit("plan", lambda data: move_plan_point(data, i, u, abs(b)), key=key)
+        elif hit[0] == "sec":
+            _, i, j, _sgn = hit
+            x = d.station_x(i)
+            bh, zb, zt = float(d.bhalf(x)), float(d.zbot(x)), float(d.ztop(x))
+            eta = min(abs(a) / bh, ETA_MAX)
+            zeta = min(max((b - zb) / max(zt - zb, 1e-6), 0.0), ZETA_MAX)
+            self.ctrl.edit("sections", lambda data: set_section_point(data, i, j, eta, zeta), key=key)
+        elif hit[0] == "part":
+            _, cat, off0 = hit
+            da, db = a - start[0], b - start[1]
+            off = list(map(float, off0))
+            if self.mode == "side":
+                off[0] += da
+                if cat == "heatbox":
+                    off[2] += db
+            elif self.mode == "plan":
+                off[0] += da
+                off[1] += db
+            else:
+                off[1] += da
+                if cat == "heatbox":
+                    off[2] += db
+            self.ctrl.move_part(cat, off, key=key)
+
+
+# ---------------------------------------------------------------- funkce úprav dat (sdílené s panely)
+def move_side_point(d, curve, i, x, z):
+    cur = d[curve]
+    other = d["bottom" if curve == "top" else "top"]
+    n = len(cur)
+    x, z = round(float(x), 1), round(float(z), 1)
+    if i == 0:
+        x = min(x, cur[1][0] - 2, other[1][0] - 2)
+        cur[0][0] = other[0][0] = x
+    elif i == n - 1:
+        x = max(x, cur[-2][0] + 2, other[-2][0] + 2)
+        cur[-1][0] = other[-1][0] = x
+    else:
+        x = min(max(x, cur[i - 1][0] + 1), cur[i + 1][0] - 1)
+        cur[i][0] = x
+    cur[i][1] = z
+
+
+def move_plan_point(d, i, u, y):
+    pts = d["pts"]
+    n = len(pts)
+    if 0 < i < n - 1:
+        pts[i][0] = round(min(max(u, pts[i - 1][0] + 0.004), pts[i + 1][0] - 0.004), 4)
+    pts[i][1] = round(max(float(y), 1.0), 1)
+
+
+def _sorted_stations(d):
+    d["stations"] = sorted(d["stations"], key=lambda s: s["u"])
+    return d["stations"]
+
+
+def set_section_point(d, i, j, eta, zeta):
+    s = _sorted_stations(d)[i]
+    pts = s["pts"]
+    if j == 0 or j == len(pts) - 1:
+        return
+    if j == s["iw"]:
+        eta = 1.0
+    pts[j] = [round(float(min(max(eta, 0.0), ETA_MAX)), 4), round(float(min(max(zeta, 0.0), ZETA_MAX)), 4)]
+
+
+def set_station_u(d, i, u):
+    st = _sorted_stations(d)
+    obj = st[i]
+    obj["u"] = round(float(u), 4)
+    st.sort(key=lambda s: s["u"])
+    return st.index(obj)
+
+
+# ---------------------------------------------------------------- úpravy kanálů
+def _ch_secs(d, ci):
+    c = d["items"][ci]
+    c["secs"] = sorted(c["secs"], key=lambda q: q["t"])
+    return c["secs"]
+
+
+def move_channel_knot(d, ci, src, mode, a, b):
+    c = d["items"][ci]
+    if src[0] in ("a", "b"):
+        if c[src[0]].get("port"):
+            return
+        P = c[src[0]]["p"]
+    elif src[0] == "p" and src[1] < len(c["path"]):
+        P = c["path"][src[1]]
+    else:
+        return
+    if mode == "side":
+        P[0], P[2] = round(float(a), 2), round(float(b), 2)
+    elif mode == "plan":
+        P[0], P[1] = round(float(a), 2), round(float(b), 2)
+    else:
+        P[1], P[2] = round(float(a), 2), round(float(b), 2)
+
+
+def set_channel_knot(d, ci, src, xyz):
+    c = d["items"][ci]
+    if src[0] in ("a", "b"):
+        c[src[0]]["p"] = [round(float(v), 2) for v in xyz]
+    elif src[0] == "p" and src[1] < len(c["path"]):
+        c["path"][src[1]] = [round(float(v), 2) for v in xyz]
+
+
+def set_channel_sec_t(d, ci, k, t):
+    secs = _ch_secs(d, ci)
+    if not 0 < k < len(secs) - 1:
+        return k
+    lo, hi = secs[k - 1]["t"] + 0.01, secs[k + 1]["t"] - 0.01
+    secs[k]["t"] = round(float(min(max(t, lo), hi)), 4)
+    return k
+
+
+def set_channel_sec_pt(d, ci, k, j, u, v):
+    secs = _ch_secs(d, ci)
+    sec = secs[k]
+    pts = sec["pts"]
+    if j < len(pts):
+        if sec.get("sym"):
+            ax = float(sec.get("axis", 0.0))
+            u = ax if j in (0, len(pts) - 1) else max(float(u), ax)
+        pts[j] = [round(float(u), 3), round(float(v), 3)]
+
+
+def section_target(design, ci, k):
+    """Uživatelský průřez, který se upravuje při výběru průřezu k kanálu ci: (index kanálu, index průřezu).
+    Začátek větve z konce jiného kanálu sdílí průřez s mateřským kanálem (upravuje se jeho koncový průřez).
+    None = automatický průřez (kolem heatboxu, odbočka uprostřed kanálu)."""
+    ch = design.channels[ci]
+    if ch is None or not ch.secs:
+        return None
+    t, R, src = ch.secs[min(max(k, 0), len(ch.secs) - 1)]
+    if src[0] == "u":
+        return ci, src[1]
+    if src[0] == "j" and src[1] == "a":
+        name, tj = ch.linked("a")
+        if tj >= 0.999:
+            for pi, par in enumerate(design.channels):
+                if par is not None and par.name == name and par.end_kind("b") != "join":
+                    return pi, len(par.user_sections()) - 1
+    return None

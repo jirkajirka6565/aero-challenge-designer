@@ -1,0 +1,15 @@
+# prostředí a mezivýsledky
+.venv/
+.cache/
+__pycache__/
+*.pyc
+
+# výsledky CFD (velké, každý si je stahuje z clusteru sám)
+cfd_batches/
+
+# značka vývojářského počítače (aktualizace jen upozorní) a zálohy lokálních úprav z aktualizací
+.dev
+*.lokalni-*
+
+# stary instalator (nahrazen instalaci v okne)
+instalace.bat
