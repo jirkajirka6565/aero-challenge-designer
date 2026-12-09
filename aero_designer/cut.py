@@ -261,13 +261,16 @@ def naca_field(design, nc, P):
     xi = (X[m] + L) / L
     hw = W / 2 * naca_half(xi)
     dep = -body_field(design, P[m])
-    g = np.maximum.reduce([-(X[m] + L), X[m] - 0.5, np.abs(Y[m]) - hw, dep - H * np.clip(xi, 0, 1)])
+    # rampa končí přesně v rovině hrdla – dál drží obruba nad ústím (čelní stěnu dodá naca_surface)
+    g = np.maximum.reduce([-(X[m] + L), X[m] - 0.05, np.abs(Y[m]) - hw, dep - H * np.clip(xi, 0, 1)])
     out[m] = g
     return out
 
 
-def naca_surface(design, nc, nx=40, ny=15, rows=5):
-    """Podlaha a boční stěny rampy jako síť (povrch se hledá půlením podél normály)."""
+def naca_surface(design, nc, nx=40, ny=15, rows=5, hole=None):
+    """Podlaha, boční stěny a čelní stěna rampy jako síť (povrch se hledá půlením podél normály).
+    Čelní stěna v rovině hrdla uzavírá prostor mezi podlahou a povrchem (spodek obruby nad ústím);
+    hole(W): pole kanálu (záporné uvnitř) – v čelní stěně se jím vyřízne ústí."""
     import pyvista as pv
     A, n, sd, u, W, H, L = nc["A"], nc["n"], nc["s"], nc["u"], nc["W"], nc["H"], nc["L"]
     xi = np.linspace(0, 1, nx)
@@ -301,6 +304,19 @@ def naca_surface(design, nc, nx=40, ny=15, rows=5):
         k = np.linspace(0, 1, rows)
         grid(F[:, e][:, None, :] * (1 - k)[None, :, None] + S[:, e][:, None, :] * k[None, :, None])
     m = pv.PolyData(np.vstack(pts), np.concatenate(faces)).clean()
+    # čelní stěna: od podlahy k povrchu (o kousek nad, ať zakryje hranu řezu karoserie), s otvorem kanálu
+    k = np.linspace(0, 1, 18)[None, :, None]
+    top = S[-1] + n * EDGE_OVERLAP
+    E = F[-1][:, None, :] * (1 - k) + top[:, None, :] * k
+    pts, faces = [], []
+    grid(E)
+    wall = pv.PolyData(np.vstack(pts), np.concatenate(faces)).clean().triangulate()
+    if hole is not None:
+        wall = _clip_refined(wall, hole, keep_positive=True, band=1.5, nsub=2)
+    if wall.n_cells:
+        for k_ in list(wall.point_data.keys()):
+            del wall.point_data[k_]
+        m = m.merge(wall)
     return m.compute_normals(point_normals=True, cell_normals=False, split_vertices=False,
                              auto_orient_normals=False, consistent_normals=False)
 
@@ -421,7 +437,7 @@ def cut(design, body, channels, cancel=None):
                     extra_body.append(sh)
             if g.get("naca") is not None:
                 check()
-                extra_body.append(naca_surface(design, g["naca"]))
+                extra_body.append(naca_surface(design, g["naca"], hole=lambda W, g=g: tube_field(g, W)))
         if parts:
             walls[ci] = parts[0] if len(parts) == 1 else parts[0].merge(parts[1:])
     if extra_body:

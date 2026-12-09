@@ -249,7 +249,13 @@ class Design:
     def surface_point_normal(self, P):
         """Nejbližší bod povrchu karoserie v řezu x bodu P a vnější normála v něm."""
         x = float(np.clip(P[0], self.xf + 1.5, self.xr - 1.5))
-        G = self.body_grid([x - 1.0, x, x + 1.0])
+        cache = self.__dict__.setdefault("_sp_cache", {})
+        kx = round(x * 2.0) / 2.0             # NACA hrdlo se ptá víckrát skoro na stejné x – řez stačí jednou
+        if kx not in cache:
+            if len(cache) > 64:
+                cache.clear()
+            cache[kx] = self.body_grid([kx - 1.0, kx, kx + 1.0])
+        G = cache[kx]
         ring = G[1]
         k = int(np.argmin(np.hypot(ring[:, 1] - P[1], ring[:, 2] - P[2])))
         R = len(ring)
@@ -281,8 +287,9 @@ class Design:
         if self._channels is None:
             from .channels import build_channels
             pl = self.data.get("_platform") or {}
+            body_sig = self.body_key()
             self._channels = build_channels(self.channel_data, pl.get("ports", []), self.part_pose("heatbox"),
-                                            pl.get("hb_box"), surface=self.surface_point_normal)
+                                            pl.get("hb_box"), surface=self.surface_point_normal, body_sig=body_sig)
         return self._channels
 
     # --- rozměry ---
@@ -580,13 +587,32 @@ class Design:
         xs = np.linspace(self.xf, self.xr, n)
         return xs, self.ztop(xs), self.zbot(xs)
 
+    def body_key(self):
+        """Podpis tvaru karoserie (obrys, půdorys, průřezy, podběhy, kola) – pro paměť odvozených tvarů."""
+        k = self.__dict__.get("_body_key")
+        if k is None:
+            import json
+            k = self._body_key = json.dumps([self.data.get(q) for q in ("side", "plan", "sections", "arches")]
+                                            + [(self.data.get("_platform") or {}).get("wheels")],
+                                            sort_keys=True, default=str)
+        return k
+
     def silhouette_top(self, n=200):
-        """Skutečná nejvyšší výška karoserie po délce (může být nad obrysem, pokud průřez jde nad osu)."""
-        xs = np.linspace(self.xf, self.xr, n)
-        prof = self.profiles(xs)
-        zt, zb = self.ztop(xs), self.zbot(xs)
-        zmax = zb + prof[:, :, 1].max(axis=1) * np.maximum(zt - zb, 0.2)
-        return xs, zmax
+        """Skutečná nejvyšší výška karoserie po délce (může být nad obrysem, pokud průřez jde nad osu).
+        Pamatuje se podle tvaru karoserie – úpravy kanálů ji nemění."""
+        key = (self.body_key(), n)
+        if key not in _SIL:
+            xs = np.linspace(self.xf, self.xr, n)
+            prof = self.profiles(xs)
+            zt, zb = self.ztop(xs), self.zbot(xs)
+            zmax = zb + prof[:, :, 1].max(axis=1) * np.maximum(zt - zb, 0.2)
+            if len(_SIL) > 16:
+                _SIL.clear()
+            _SIL[key] = (xs, zmax)
+        return _SIL[key]
+
+
+_SIL = {}
 
 
 def deep(d):

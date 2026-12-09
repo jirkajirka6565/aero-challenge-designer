@@ -643,6 +643,8 @@ class MainWindow(QMainWindow):
         self.chan_strip.setVisible(stage == "channels")
         self.toolbar.cfd_btn.setVisible(stage == "channels")
         self._header_for_stage(stage)
+        if changed:
+            self._update_rule_marks()                 # kolize kanálů se ukazují jen v kroku Kanály
         if changed or force:
             has_ch = self.ctrl.platform is not None and bool(self.ctrl.design().channels)
             default = {"side": ("side", False), "plan": ("plan", False), "sections": ("front", True),
@@ -996,7 +998,16 @@ class MainWindow(QMainWindow):
         """Kontrola pravidel ve vlákně na pozadí (po úpravách), výsledek se použije jen pokud je aktuální."""
         if self.ctrl.platform is None or not self.ctrl.models:
             return
+        # nikdy dvě kontroly naráz (běží v Pythonu a berou kreslení procesor) a ne během tažení myší
+        if getattr(self, "_rules_running", False):
+            self._rules_pending = True
+            return
+        if QApplication.mouseButtons() != Qt.NoButton:
+            self._rules_timer.start()
+            return
         import threading
+        self._rules_running = True
+        self._rules_pending = False
         self._rules_gen += 1
         gen, design, plat = self._rules_gen, self.ctrl.design(), self.ctrl.platform
         design.channels            # vyhodnotit kanály v hlavním vlákně
@@ -1012,6 +1023,10 @@ class MainWindow(QMainWindow):
 
     def _rules_ready(self, payload):
         gen, res = payload
+        self._rules_running = False
+        if getattr(self, "_rules_pending", False):         # mezitím přišla další úprava – zkontrolovat znovu
+            self._rules_pending = False
+            self._rules_timer.start()
         if gen != self._rules_gen:
             return
         if res is None:
@@ -1071,6 +1086,11 @@ class MainWindow(QMainWindow):
             for r in self.rule_results:
                 if r.status != "ok" and (self.rule_focus is None or r.key == self.rule_focus):
                     marks.append((r.points, r.status))
+        elif self.vs.stage == "channels":
+            # v kroku Kanály vždy ukázat, kde kanál prochází interiérem nebo heatboxem (i bez zvýraznění pravidel)
+            for r in self.rule_results:
+                if r.key == "kanaly" and r.status == "fail" and r.points is not None and len(r.points):
+                    marks.append((r.points, "fail"))
         self.a_rule_hl.setChecked(self.rule_highlight)
         self.vs.marks = marks
         self.view3d.set_marks(marks)

@@ -5,8 +5,8 @@ Interiér a heatbox jdou v pohledech přesouvat tažením.
 import math
 
 import numpy as np
-from PySide6.QtCore import QObject, QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QPolygonF
+from PySide6.QtCore import QLineF, QObject, QPointF, QRectF, Qt, Signal
+from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QPolygonF, QTransform
 from PySide6.QtWidgets import QMenu, QWidget
 
 from .channels import closed_dense, sec_full
@@ -259,6 +259,7 @@ class Editor2D(QWidget):
                 p.setBrush(Qt.NoBrush)
                 p.drawRect(QRectF(self.S(box[0], box[3]), self.S(box[1], box[2])))
         self._limits(p)
+        self._paint_local_slice(p)
         p.save()
         p.setOpacity(max(self.vs.car_opacity, 0.25))
         if self.mode == "side":
@@ -279,6 +280,120 @@ class Editor2D(QWidget):
         if self.calib is not None:
             self._paint_calib(p)
         p.end()
+
+    # ------------------------------------------------------------ místní řez díly (kanály)
+    SLICE_CATS = (("interier", "#F0D9A0", "interiér"), ("heatbox", K["heat"], "heatbox"),
+                  ("drzaky", "#B9C4BA", "držáky"), ("ostatni", "#B9C4BA", "ostatní"))
+    SLICE_AXIS = {"plan": (2, "z"), "side": (1, "y"), "front": (0, "x")}
+
+    def _slice_band(self):
+        """Pás hloubky pro místní půdorys: rozsah průřezu kanálu (podél osy pohledu) ve vybraném bodě trasy,
+        jinak ve vybraném průřezu. -> (lo, hi) nebo None."""
+        ci, ch = self._sel_channel()
+        if ch is None:
+            return None
+        axis = self.SLICE_AXIS[self.mode][0]
+        it = self.vs.ch_item
+        path = ch.data.get("path", [])
+        if it and it[0] == "p" and 0 <= it[1] < len(path):
+            P = np.asarray(path[it[1]], float)
+            k = int(np.argmin(np.linalg.norm(ch.C - P, axis=1)))
+        else:
+            t = ch.secs[self._ch_sec_index(self.vs, ch)][0]
+            k = int(np.argmin(np.abs(ch.t - t)))
+        ring = ch.rings[k]
+        lo, hi = float(ring[:, axis].min()), float(ring[:, axis].max())
+        if hi - lo < 1.0:
+            c = (lo + hi) / 2
+            lo, hi = c - 0.5, c + 0.5
+        return lo, hi
+
+    def _slab_layer(self, cat, axis, lo, hi, col):
+        """Část dílu v pásu lo..hi (podél osy pohledu): rastr průmětu (výplň) a úsečky řezů na hranách pásu
+        (obrys). -> (QImage, a0, b1, a1, b0, úsečky (n, 2, 2)) nebo None. Výsledek se pamatuje."""
+        pose = self.design.part_pose(cat) if cat in MOVABLE else None
+        key = (self.mode, cat, round(lo, 0), round(hi, 0),
+               None if pose is None else (tuple(np.round(pose.off, 1)), tuple(pose.rot)))
+        cache = self.__dict__.setdefault("_slabs", {})
+        if key in cache:
+            self._slab_last[cat] = cache[key]
+            return cache[key]
+        if self.drag is not None and cat in self._slab_last:
+            return self._slab_last[cat]        # během tažení nepřepočítávat – plynulost; po puštění se dopočítá
+        if len(cache) > 60:
+            cache.clear()
+        out = None
+        try:
+            from .rules import _surface
+            if self.ctrl.platform.parts_of(cat):
+                S = _surface(self.ctrl.platform, cat)
+                if pose is not None:
+                    S = pose.poly(S)
+                lo_, hi_ = round(lo, 0) - 0.5, round(hi, 0) + 0.5
+                bb = list(S.bounds)
+                bb[2 * axis], bb[2 * axis + 1] = lo_, hi_
+                slab = S.clip_box(bb, invert=False).extract_surface(algorithm="dataset_surface").triangulate()
+                if slab.n_cells:
+                    P = np.asarray(slab.points)
+                    T = slab.faces.reshape(-1, 4)[:, 1:]
+                    a, b = self._proj(P)
+                    tri = np.stack([np.column_stack([a[T[:, k]], b[T[:, k]]]) for k in range(3)], axis=1)
+                    a0, a1 = tri[:, :, 0].min() - 1, tri[:, :, 0].max() + 1
+                    b0, b1 = tri[:, :, 1].min() - 1, tri[:, :, 1].max() + 1
+                    img = _raster(tri, col, a0, a1, b0, b1)
+                    segs = []
+                    for d in (lo_, hi_):
+                        origin = np.zeros(3)
+                        origin[axis] = d
+                        sl = S.slice(normal=np.eye(3)[axis], origin=origin)
+                        if sl.n_cells:
+                            Ls = np.asarray(sl.lines).reshape(-1, 3)[:, 1:]
+                            sa, sb = self._proj(np.asarray(sl.points))
+                            segs.append(np.stack([np.column_stack([sa[Ls[:, 0]], sb[Ls[:, 0]]]),
+                                                  np.column_stack([sa[Ls[:, 1]], sb[Ls[:, 1]]])], axis=1))
+                    segs = np.concatenate(segs) if segs else np.zeros((0, 2, 2))
+                    out = (img, a0, b1, a1, b0, segs)
+        except Exception:  # noqa: BLE001 – místní půdorys je jen pomůcka, nesmí shodit kreslení
+            out = None
+        cache[key] = out
+        self._slab_last[cat] = out
+        return out
+
+    def _paint_local_slice(self, p):
+        """Kanály: místní půdorys interiéru a dalších dílů – jen jejich část v rozsahu průřezu kanálu
+        (Půdorys: z, Bok: y, Čelo: x) ve vybraném místě. Hranice, kolem které se kanál ohýbá."""
+        if not self._chan() or self.mode not in self.SLICE_AXIS or not self.vs.layers.get("channels", True):
+            return
+        band = self._slice_band()
+        if band is None:
+            return
+        if not hasattr(self, "_slab_last"):
+            self._slab_last = {}
+        axis, axname = self.SLICE_AXIS[self.mode]
+        s = self._t()[0]
+        labels = []
+        for cat, col, name in self.SLICE_CATS:
+            if not self.vs.layers.get(cat, True):
+                continue
+            lay = self._slab_layer(cat, axis, band[0], band[1], col)
+            if lay is None:
+                continue
+            img, a0, b1, a1, b0, segs = lay
+            tl = self.S(a0, b1)
+            p.save()
+            p.setOpacity(0.3)
+            p.drawImage(QRectF(tl.x(), tl.y(), img.width() / PPM * s, img.height() / PPM * s), img)
+            p.restore()
+            if len(segs):
+                pen = QPen(QColor(col), 1.6)
+                pen.setCapStyle(Qt.RoundCap)
+                p.setPen(pen)
+                p.drawLines([QLineF(self.S(float(q[0, 0]), float(q[0, 1])), self.S(float(q[1, 0]), float(q[1, 1])))
+                             for q in segs])
+            labels.append((self.S((a0 + a1) / 2, b1), name, col))
+        for i, (q, name, col) in enumerate(labels):
+            self._label(p, q + QPointF(4, -4 - 12 * i),
+                        "%s · %s %s až %s mm (rozsah kanálu)" % (name, axname, fmt(band[0]), fmt(band[1])), col, 0.9)
 
     def _paint_marks(self, p):
         if not self.vs.marks:
@@ -484,7 +599,12 @@ class Editor2D(QWidget):
                 p.drawEllipse(self.S(w.cx, w.cz), r, r)
 
     def _poly(self, pts):
-        return QPolygonF([self.S(a, b) for a, b in pts])
+        A = np.asarray(pts if isinstance(pts, (np.ndarray, list, tuple)) else list(pts), float).reshape(-1, 2)
+        if not len(A):
+            return QPolygonF()
+        s, ox, oy = self._t()
+        X, Y = (ox + s * A[:, 0]).tolist(), (oy - s * A[:, 1]).tolist()
+        return QPolygonF([QPointF(x, y) for x, y in zip(X, Y)])
 
     def _point(self, p, pt, col, selected, small=False):
         if selected:

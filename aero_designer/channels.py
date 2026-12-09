@@ -331,22 +331,35 @@ def _frames(C, V0=None):
     up = np.array([0.0, 0.0, 1.0]) if V0 is None else np.asarray(V0, float)
     if abs(np.dot(T[0], up)) > 0.9:
         up = np.array([1.0, 0.0, 0.0])
-    V = np.zeros_like(C)
-    V[0] = up - np.dot(up, T[0]) * T[0]
-    V[0] /= np.linalg.norm(V[0])
-    for i in range(len(C) - 1):
-        v1 = C[i + 1] - C[i]
-        c1 = np.dot(v1, v1)
+    v0 = up - np.dot(up, T[0]) * T[0]
+    v0 /= np.linalg.norm(v0)
+    # postupný přenos rámce – v obyčejných floatech (numpy na trojicích je tu řádově pomalejší)
+    Cl, Tl = C.tolist(), T.tolist()
+    vx, vy, vz = (float(q) for q in v0)
+    out = [(vx, vy, vz)]
+    for i in range(len(Cl) - 1):
+        (ax, ay, az), (bx, by, bz) = Cl[i], Cl[i + 1]
+        dx, dy, dz = bx - ax, by - ay, bz - az
+        c1 = dx * dx + dy * dy + dz * dz
         if c1 < 1e-12:
-            V[i + 1] = V[i]
+            out.append((vx, vy, vz))
             continue
-        rL = V[i] - (2 / c1) * np.dot(v1, V[i]) * v1
-        tL = T[i] - (2 / c1) * np.dot(v1, T[i]) * v1
-        v2 = T[i + 1] - tL
-        c2 = np.dot(v2, v2)
-        V[i + 1] = rL - (2 / c2) * np.dot(v2, rL) * v2 if c2 > 1e-12 else rL
-        V[i + 1] -= np.dot(V[i + 1], T[i + 1]) * T[i + 1]
-        V[i + 1] /= max(np.linalg.norm(V[i + 1]), 1e-9)
+        t0x, t0y, t0z = Tl[i]
+        t1x, t1y, t1z = Tl[i + 1]
+        k = 2.0 / c1 * (dx * vx + dy * vy + dz * vz)
+        rx, ry, rz = vx - k * dx, vy - k * dy, vz - k * dz
+        k = 2.0 / c1 * (dx * t0x + dy * t0y + dz * t0z)
+        ex, ey, ez = t1x - (t0x - k * dx), t1y - (t0y - k * dy), t1z - (t0z - k * dz)
+        c2 = ex * ex + ey * ey + ez * ez
+        if c2 > 1e-12:
+            k = 2.0 / c2 * (ex * rx + ey * ry + ez * rz)
+            rx, ry, rz = rx - k * ex, ry - k * ey, rz - k * ez
+        k = rx * t1x + ry * t1y + rz * t1z
+        rx, ry, rz = rx - k * t1x, ry - k * t1y, rz - k * t1z
+        nrm = max((rx * rx + ry * ry + rz * rz) ** 0.5, 1e-9)
+        vx, vy, vz = rx / nrm, ry / nrm, rz / nrm
+        out.append((vx, vy, vz))
+    V = np.array(out, float)
     U = np.cross(V, T)
     return T, U, V
 
@@ -776,14 +789,20 @@ class Channel:
         """Body a plochy otevřené trubice (pyvista formát)."""
         rings = self.rings if rings is None else rings
         n, m, _ = rings.shape
-        pts = rings.reshape(-1, 3)
-        idx = np.arange(m)
-        nxt = (idx + 1) % m
-        faces = []
-        for i in range(n - 1):
-            a, c = i * m, (i + 1) * m
-            faces.append(np.column_stack([np.full(m, 4), a + idx, c + idx, c + nxt, a + nxt]).ravel())
-        return pts, np.concatenate(faces) if faces else np.zeros(0, int)
+        return rings.reshape(-1, 3), _tube_faces(n, m)
+
+    def view_mesh(self):
+        """Sítě trubice pro 3D (vč. zrcadlené kopie): [(body, plochy (k, 5), normály)] – pamatují se
+        (kanál z paměti se při úpravě jiného kanálu nepřepočítává)."""
+        vm = getattr(self, "_view_mesh", None)
+        if vm is None:
+            vm = []
+            for rings, C in zip(self.ring_sets(), self.axis_sets()):
+                pts, faces = self.mesh(rings)
+                nrm = (rings - C[:, None, :]).reshape(-1, 3)          # normála ~ směr od osy trubky
+                vm.append((pts, faces.reshape(-1, 5), nrm / np.maximum(np.linalg.norm(nrm, axis=1, keepdims=True), 1e-9)))
+            self._view_mesh = vm
+        return vm
 
     def closed_mesh(self):
         """Trubice s uzavřenými konci (těleso pro export a kontrolu)."""
@@ -815,12 +834,61 @@ class Channel:
         return (max(before) + 1) if before else 0
 
 
-def build_channels(data, ports, hb_offset, hb_box, surface=None):
-    """Vyhodnotí kanály; větve se napojí na mateřský kanál (podle jména) – mateřský se spočítá dřív."""
+_FACES = {}
+
+
+def _tube_faces(n, m):
+    """Čtyřúhelníky trubice z n prstenců po m bodech (pyvista formát), pamatují se podle (n, m)."""
+    key = (n, m)
+    if key not in _FACES:
+        if n < 2:
+            _FACES[key] = np.zeros(0, int)
+        else:
+            i = np.arange(n - 1)[:, None] * m
+            j = np.arange(m)[None, :]
+            jn = (j + 1) % m
+            f = np.stack([np.full((n - 1, m), 4), i + j, i + m + j, i + m + jn, i + jn], axis=-1)
+            _FACES[key] = f.reshape(-1)
+            if len(_FACES) > 64:
+                _FACES.pop(next(iter(_FACES)))
+    return _FACES[key]
+
+
+_BUILT = {}            # paměť sestavených kanálů: klíč (data kanálu, heatbox, karoserie, mateřské kanály) -> Channel
+_BUILT_MAX = 96
+
+
+def _sig(obj):
+    import json
+    return json.dumps(obj, sort_keys=True, default=lambda o: np.asarray(o).tolist() if hasattr(o, "__len__") else str(o))
+
+
+def build_channels(data, ports, hb_offset, hb_box, surface=None, body_sig=None):
+    """Vyhodnotí kanály; větve se napojí na mateřský kanál (podle jména) – mateřský se spočítá dřív.
+    body_sig: podpis tvaru karoserie – kanály, jejichž vstupy se nezměnily, se vezmou z paměti (při tažení
+    jednoho kanálu se ostatní nepřepočítávají)."""
     import traceback
     items = (data or {}).get("items", [])
     by_name = {c.get("name"): i for i, c in enumerate(items)}
     built, state = [None] * len(items), [0] * len(items)
+    pose_sig = (_sig(list(np.asarray(getattr(hb_offset, "off", hb_offset), float).ravel())),
+                _sig(getattr(hb_offset, "rot", None)), _sig(getattr(hb_offset, "c0", None)))
+    common = None if body_sig is None else (_sig(ports), pose_sig, _sig(hb_box), body_sig)
+    keys = {}
+
+    def key_of(i, seen=()):
+        if common is None:
+            return None
+        if i in keys:
+            return keys[i]
+        it = items[i]
+        par = []
+        for w in ("a", "b"):
+            j = by_name.get(((it.get(w) or {}).get("join") or {}).get("ch"))
+            if j is not None and j != i and j not in seen:
+                par.append(key_of(j, seen + (i,)))
+        keys[i] = (_sig(it), common, tuple(par))
+        return keys[i]
 
     def get(i):
         if state[i] == 2:
@@ -838,15 +906,27 @@ def build_channels(data, ports, hb_offset, hb_box, surface=None):
                 return None
             C, T, U, V = par.frame_at(t)
             return C, T, par.section_curves([t])[0], U, V
+        k = key_of(i)
+        if k is not None and k in _BUILT:
+            built[i] = _BUILT[k]
+            state[i] = 2
+            return built[i]
         try:
             built[i] = Channel(items[i], ports, hb_offset, hb_box, resolver, surface)
         except Exception:  # noqa: BLE001 – vadný kanál nesmí shodit zbytek návrhu
             traceback.print_exc()
             built[i] = None
+        if k is not None and built[i] is not None:
+            if len(_BUILT) >= _BUILT_MAX:
+                _BUILT.pop(next(iter(_BUILT)))
+            _BUILT[k] = built[i]
         state[i] = 2
         return built[i]
     for i in range(len(items)):
         get(i)
+    for ch in built:                          # větve na koncích se určují znovu (kanál může být z paměti)
+        if ch is not None:
+            ch.forks = set()
     for ch in built:
         if ch is None:
             continue

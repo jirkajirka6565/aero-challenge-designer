@@ -466,14 +466,12 @@ class Viewport3D(QWidget):
         def merge(items):
             P, F, N, off = [], [], [], 0
             for ch in items:
-                for rings, C in zip(ch.ring_sets(), ch.axis_sets()):
-                    pts, faces = ch.mesh(rings)
-                    f = faces.reshape(-1, 5).copy()
+                for pts, f5, nrm in ch.view_mesh():
+                    f = f5.copy()
                     f[:, 1:] += off
                     P.append(pts)
                     F.append(f.ravel())
-                    n = (rings - C[:, None, :]).reshape(-1, 3)        # normála ~ směr od osy trubky
-                    N.append(n / np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-9))
+                    N.append(nrm)
                     off += len(pts)
             if not P:
                 return pv.PolyData()
