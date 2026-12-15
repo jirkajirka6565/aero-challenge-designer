@@ -1,15 +1,14 @@
 """Widgety hlavního okna: horní lišta, historie, vrstvy, pás průřezů, panely vlastností."""
-import math
 
 import numpy as np
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen, QPolygonF
-from PySide6.QtWidgets import (QAbstractButton, QAbstractSpinBox, QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox, QFrame,
-                               QHBoxLayout, QLabel, QPushButton, QScrollArea, QSizePolicy, QSlider, QToolButton, QVBoxLayout,
+from PySide6.QtWidgets import (QAbstractButton, QAbstractSpinBox, QCheckBox, QComboBox, QDoubleSpinBox, QFrame,
+                               QHBoxLayout, QLabel, QPushButton, QScrollArea, QSlider, QToolButton, QVBoxLayout,
                                QWidget)
 
 from . import channels as CH
-from .editor2d import (fmt, move_plan_point, move_side_point, section_target, set_channel_knot, set_channel_sec_t,
+from .editor2d import (fmt, move_plan_point, move_side_point, section_target, set_channel_sec_t,
                        set_section_point, set_station_u)
 from .geometry import make_profile
 from .model import STAGES
@@ -562,7 +561,14 @@ class LayersPanel(QWidget):
         self.lay.setSpacing(0)
         self._on, self._off = icon("eye", K["dim"], 15), icon("eyeoff", "#4A564B", 15)
 
+    def set_visible(self, key, on):
+        """Nastaví oko vrstvy (jako klik na něj – vyšle toggled)."""
+        eye = getattr(self, "eyes", {}).get(key)
+        if eye is not None and eye.isChecked() != bool(on):
+            eye.setChecked(bool(on))
+
     def build(self, platform):
+        self.eyes = {}
         while self.lay.count():
             w = self.lay.takeAt(0).widget()
             if w:
@@ -590,6 +596,7 @@ class LayersPanel(QWidget):
             eye.setFixedSize(24, 24)
             eye.setToolTip("Zobrazit / skrýt")
             eye.toggled.connect(lambda on, k=key, b=eye, l=lab: self._toggle(k, on, b, l))
+            self.eyes[key] = eye
             h.addWidget(sw)
             h.addWidget(lab, 1)
             h.addWidget(eye)
@@ -828,6 +835,9 @@ class LayoutBlock(QWidget):
         names = {"interier": "Interiér", "heatbox": "Heatbox"}
         for cat, ax in axes:
             f = Field("%s · posun %s" % (names[cat], "xyz"[ax]), "mm", -500, 500)
+            if cat == "interier" and ax == 2:
+                f.setToolTip("Zvednutí interiéru nad desku podvozku (0 = stojí na desce, níž ho nepustí kolize). "
+                             "Zvednutý interiér musí být pevně spojený s karoserií.")
             f.edited.connect(lambda val, c=cat, a=ax: self._set(c, a, val))
             self.fields[(cat, ax)] = f
             v.addWidget(f)
@@ -846,9 +856,52 @@ class LayoutBlock(QWidget):
         self.lock.setStyleSheet("padding: 6px 14px;")
         self.lock.toggled.connect(lambda val: self.ctrl.set_hb_lock(val))
         v.addWidget(self.lock)
-        hint = QLabel("Díly lze posouvat i tažením v pohledu.")
+        hint = QLabel("Díly lze posouvat i tažením v pohledu (v Boku a Čele i nahoru – interiér jde zvednout nad "
+                      "desku). Heatbox, interiér a podvozek se nesmí protínat – díl se zastaví v dotyku.")
+        hint.setWordWrap(True)
         hint.setStyleSheet("color: %s; font-size: 11px; padding: 6px 14px;" % K["dim"])
         v.addWidget(hint)
+        # kolize ve starším projektu / po změně platformy (z kontroly pravidel)
+        self.col_lab = QLabel()
+        self.col_lab.setWordWrap(True)
+        self.col_lab.setStyleSheet("color: %s; font-size: 11px; padding: 2px 14px 4px 14px;" % K["red"])
+        self.col_btn = text_button("Odsunout díly z kolize", "warn")
+        self.col_btn.setToolTip("Posune interiér a heatbox nejmenším posunem tak, aby se díly neprotínaly.")
+        self.col_btn.clicked.connect(self._resolve)
+        cw = QWidget()
+        cl = QHBoxLayout(cw)
+        cl.setContentsMargins(14, 0, 14, 8)
+        cl.addWidget(self.col_btn)
+        cl.addStretch(1)
+        self.col_row = cw
+        v.addWidget(self.col_lab)
+        v.addWidget(cw)
+        self.set_collisions([])
+
+    def set_collisions(self, items):
+        """Kolize v návrhu [(díl, druhý díl, hloubka)] – upozornění a tlačítko k odsunutí."""
+        from .collision import BAND, LABEL_GEN, LABELS
+        if not items:
+            self.col_lab.hide()
+            self.col_row.hide()
+            return
+        txt = []
+        for a, b, depth in items:
+            how = ("o %.1f mm" % depth) if depth <= BAND else ("o víc než %.1f mm" % BAND)
+            txt.append("%s zasahuje do %s %s." % (LABELS[a].capitalize(), LABEL_GEN.get(b, b), how.replace(".", ",")))
+        self.col_lab.setText(" ".join(txt))
+        self.col_lab.show()
+        self.col_row.show()
+
+    def _resolve(self):
+        from PySide6.QtWidgets import QApplication
+        QApplication.setOverrideCursor(Qt.WaitCursor)           # hledání volné polohy trvá až pár sekund
+        try:
+            msg = self.ctrl.resolve_collisions()
+        finally:
+            QApplication.restoreOverrideCursor()
+        if msg:
+            self.ctrl.notice.emit(msg)
 
     def refresh(self, d):
         for (cat, ax), f in self.fields.items():
@@ -929,7 +982,7 @@ class SidePanel(PanelPage):
         self.v.addWidget(self.f_rr)
         self.arches = ArchesBlock(ctrl)
         self.v.addWidget(self.arches)
-        self.layout_block = LayoutBlock(ctrl, [("interier", 0), ("heatbox", 0), ("heatbox", 2)])
+        self.layout_block = LayoutBlock(ctrl, [("interier", 0), ("interier", 2), ("heatbox", 0), ("heatbox", 2)])
         self.v.addWidget(self.layout_block)
         self.v.addStretch(1)
         self.fx.edited.connect(lambda v: self._set(x=v))

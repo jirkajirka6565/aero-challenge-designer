@@ -13,3 +13,6 @@ cfd_batches/
 
 # stary instalator (nahrazen instalaci v okne)
 instalace.bat
+
+# zdrojový model heatboxu (aplikace používá kopii v aero_designer/resources)
+/heatbox_full.stp

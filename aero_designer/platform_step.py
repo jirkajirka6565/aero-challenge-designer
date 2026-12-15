@@ -21,6 +21,12 @@ CATEGORIES = [
 CATEGORY_LABELS = {"podvozek": "Podvozek", "interier": "Interiér", "heatbox": "Heatbox",
                    "kola": "Kola", "drzaky": "Držáky", "ostatni": "Ostatní"}
 
+# Heatbox: vždy podrobný model (stěny s otvory, hotend, dráty, šroub) místo heatboxu z platformy.
+# Model je z Inventoru: dno se šroubem = −y, vršek = +y. Do auta: x → x, y → z (nahoru), z → −y;
+# krychle se postaví na místo krychle původního heatboxu (střed v x, y, stejné dno).
+HEATBOX_STEP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "resources", "heatbox_full.stp")
+HB_ROT = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]])
+
 OVERHANG = 20.0       # povolený přesah karoserie dopředu a dozadu [mm]
 WHEEL_GAP = 2.0       # minimální mezera kolo-karoserie [mm]
 
@@ -39,6 +45,8 @@ class Part:
     category: str
     points: np.ndarray   # (N,3)
     tris: np.ndarray     # (M,3) int
+    inner: bool = False  # vnitřek heatboxu (hotend, dráty, šroub) – ne stěny; do obalu ani otvorů se nepočítá
+    role: str = ""       # vnitřek heatboxu: "hotend" (blok 60 °C), "wires" (dráty, trubičky), "bolt" (šroub)
 
     @property
     def bbox(self):
@@ -81,7 +89,7 @@ class Platform:
         return [p for p in self.parts if p.category == cat]
 
     def bbox_of(self, cat):
-        ps = self.parts_of(cat)
+        ps = [p for p in self.parts_of(cat) if not p.inner]
         if not ps:
             return None
         lo = np.min([p.bbox[0] for p in ps], axis=0)
@@ -124,8 +132,10 @@ def _file_hash(path):
     return h.hexdigest()[:16]
 
 
-def _mesh_step(path):
-    """Načte STEP přes gmsh a vrátí [(název, body, trojúhelníky)] pro každé těleso."""
+def _mesh_step(path, faces=False):
+    """Načte STEP přes gmsh a vrátí [(název, body, trojúhelníky)] pro každé těleso.
+    faces=True: navíc pro každé těleso číslo plochy B-rep u každého trojúhelníku a popis ploch
+    {číslo: (typ, plocha mm², bbox)} – [(název, body, trojúhelníky, plocha_trojúhelníku, popis)]."""
     import gmsh
     gmsh.initialize(interruptible=False)
     try:
@@ -143,7 +153,7 @@ def _mesh_step(path):
         for dim, tag in gmsh.model.getEntities(3):
             name = gmsh.model.getEntityName(dim, tag) or "Těleso %d" % tag
             name = name.split("/")[-1].split(":")[0]
-            tags, coords, tris = [], [], []
+            tags, coords, tris, ftag, meta = [], [], [], [], {}
             for _, s in gmsh.model.getBoundary([(dim, tag)], oriented=False):
                 nt, xyz, _ = gmsh.model.mesh.getNodes(2, abs(s), includeBoundary=True)
                 tags.append(nt)
@@ -152,6 +162,13 @@ def _mesh_step(path):
                 for et, en in zip(etypes, enodes):
                     if et == 2:
                         tris.append(en.reshape(-1, 3))
+                        ftag.append(np.full(len(tris[-1]), abs(s), np.int32))
+                if faces:
+                    try:
+                        meta[abs(s)] = (gmsh.model.getType(2, abs(s)), float(gmsh.model.occ.getMass(2, abs(s))),
+                                        tuple(gmsh.model.getBoundingBox(2, abs(s))))
+                    except Exception:
+                        meta[abs(s)] = ("?", 0.0, (0, 0, 0, 0, 0, 0))
             if not tris:
                 continue
             tags = np.concatenate(tags)
@@ -159,7 +176,10 @@ def _mesh_step(path):
             uniq, idx = np.unique(tags, return_index=True)
             pts = coords[idx]
             local = np.searchsorted(uniq, np.vstack(tris))
-            out.append((name, pts.astype(np.float32), local.astype(np.int32)))
+            if faces:
+                out.append((name, pts.astype(np.float32), local.astype(np.int32), np.concatenate(ftag), meta))
+            else:
+                out.append((name, pts.astype(np.float32), local.astype(np.int32)))
         return out
     finally:
         gmsh.finalize()
@@ -182,25 +202,145 @@ def _detect_front_is_plus_x(parts):
     return slope_plus > slope_minus
 
 
-def load_platform(path, cache_dir):
+def _cached_mesh(path, cache_dir):
+    """Síť STEP souboru [(název, body, trojúhelníky)] – z cache podle obsahu souboru, jinak přes gmsh."""
     os.makedirs(cache_dir, exist_ok=True)
     key = _file_hash(path)
     cache = os.path.join(cache_dir, "platform_%s.npz" % key)
-    raw = None
     if os.path.exists(cache):
         try:
             data = np.load(cache, allow_pickle=False)
             names = [str(n) for n in data["names"]]
-            raw = [(n, data["p%d" % i], data["t%d" % i]) for i, n in enumerate(names)]
+            return [(n, data["p%d" % i], data["t%d" % i]) for i, n in enumerate(names)]
         except Exception:
-            raw = None
-    if raw is None:
-        raw = _mesh_step(path)
-        arrays = {"names": np.array([r[0] for r in raw])}
-        for i, (_, pts, tris) in enumerate(raw):
-            arrays["p%d" % i] = pts
-            arrays["t%d" % i] = tris
-        np.savez_compressed(cache, **arrays)
+            pass
+    raw = _mesh_step(path)
+    arrays = {"names": np.array([r[0] for r in raw])}
+    for i, (_, pts, tris) in enumerate(raw):
+        arrays["p%d" % i] = pts
+        arrays["t%d" % i] = tris
+    np.savez_compressed(cache, **arrays)
+    return raw
+
+
+def _cube_center(parts):
+    """Střed krychle heatboxu: obalový kvádr, krychle je jeho horní část (pod ní může být podstavec)."""
+    lo = np.min([p.points.min(axis=0) for p in parts], axis=0)
+    hi = np.max([p.points.max(axis=0) for p in parts], axis=0)
+    size = min(hi[0] - lo[0], hi[1] - lo[1])
+    return np.array([(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, hi[2] - size / 2])
+
+
+HB_ROLE_CODE = {"": 0, "hotend": 1, "wires": 2, "bolt": 3}
+HEATBOX_MESH_VERSION = "1"
+
+
+def _block_face_roles(meta):
+    """Plochy tělesa bloku hotendu (blok spojený s dráty do jednoho tělesa) -> {plocha: "hotend"|"wires"}.
+    Blok = jádro z velkých rovinných ploch (vč. děr a drobností na něm), z něj vyčnívající topná patrona a snímač
+    (válce r ≥ 1,9 mm a jejich čela); dráty = tažené plochy (anuloid, B-spline) a tenké válce mimo jádro."""
+    big = [bb for t, a, bb in meta.values() if t == "Plane" and a >= 50.0]
+    if not big:
+        return {f: "hotend" for f in meta}
+    lo = np.min([bb[:3] for bb in big], axis=0) - 0.3
+    hi = np.max([bb[3:] for bb in big], axis=0) + 0.3
+    roles = {}
+    for f, (t, a, bb) in meta.items():
+        c = (np.asarray(bb[:3]) + np.asarray(bb[3:])) / 2
+        dims = np.sort(np.asarray(bb[3:]) - np.asarray(bb[:3]))
+        if t in ("Torus", "BSpline surface", "SurfaceOfExtrusion", "SurfaceOfRevolution"):
+            roles[f] = "wires"
+        elif np.all(c >= lo) and np.all(c <= hi):
+            roles[f] = "hotend"
+        elif t == "Cylinder" and (dims[0] + dims[1]) / 4.0 >= 1.9:
+            roles[f] = "hotend"                # topná patrona, snímač teploty
+        elif t == "Plane" and a >= 10.0:
+            roles[f] = "hotend"                # čelo patrony
+        else:
+            roles[f] = "wires"
+    return roles
+
+
+def _inner_role(name):
+    up = name.upper()
+    if re.search(r"ISO|SROUB|ŠROUB|BOLT|SCREW|M\d", up):
+        return "bolt"
+    if re.search(r"TRUB|DRAT|DRÁT|WIRE|TUBE|KABEL|CABLE", up):
+        return "wires"
+    return "block"
+
+
+def _heatbox_mesh(cache_dir):
+    """Síť modelu heatboxu s rolemi trojúhelníků: [(název, body, trojúhelníky, role (n,))] – z cache."""
+    os.makedirs(cache_dir, exist_ok=True)
+    key = _file_hash(HEATBOX_STEP) + HEATBOX_MESH_VERSION
+    cache = os.path.join(cache_dir, "heatbox_%s.npz" % key)
+    if os.path.exists(cache):
+        try:
+            data = np.load(cache, allow_pickle=False)
+            names = [str(n) for n in data["names"]]
+            return [(n, data["p%d" % i], data["t%d" % i], data["r%d" % i]) for i, n in enumerate(names)]
+        except Exception:
+            pass
+    out = []
+    for name, pts, tris, ftag, meta in _mesh_step(HEATBOX_STEP, faces=True):
+        if categorize(name) == "heatbox":
+            role = np.zeros(len(tris), np.int8)
+        else:
+            r = _inner_role(name)
+            if r == "block":
+                fr = _block_face_roles(meta)
+                role = np.array([HB_ROLE_CODE[fr.get(int(f), "hotend")] for f in ftag], np.int8)
+            else:
+                role = np.full(len(tris), HB_ROLE_CODE[r], np.int8)
+        out.append((name, pts, tris, role))
+    arrays = {"names": np.array([r[0] for r in out])}
+    for i, (_, p, t, r) in enumerate(out):
+        arrays["p%d" % i], arrays["t%d" % i], arrays["r%d" % i] = p, t, r
+    np.savez_compressed(cache, **arrays)
+    return out
+
+
+def _sub_part(name, cat, P, T, inner, role):
+    """Díl z podmnožiny trojúhelníků (body přečíslované)."""
+    used, inv = np.unique(T.ravel(), return_inverse=True)
+    return Part(name, cat, P[used], inv.reshape(-1, 3).astype(np.int64), inner=inner, role=role)
+
+
+ROLE_LABELS = {"hotend": "hotend (blok 60 °C)", "wires": "dráty", "bolt": "šroub"}
+
+
+def _replace_heatbox(parts, cache_dir):
+    """Heatbox z platformy nahradí podrobným modelem HEATBOX_STEP na stejném místě (stejný střed krychle).
+    Bez heatboxu v platformě nebo bez souboru modelu nechá díly beze změny."""
+    old = [p for p in parts if p.category == "heatbox"]
+    if not old or not os.path.isfile(HEATBOX_STEP):
+        return parts
+    raw = _heatbox_mesh(cache_dir)
+    shells = [r for r in raw if categorize(r[0]) == "heatbox"]
+    if not shells:
+        return parts
+    S = np.vstack([np.asarray(r[1], float) for r in shells])
+    c_new = (S.min(axis=0) + S.max(axis=0)) / 2         # střed krychle modelu (stěny bez šroubu)
+    c_old = _cube_center(old)
+    new = []
+    codes = {v: k for k, v in HB_ROLE_CODE.items()}
+    for n, p, t, r in raw:
+        Q = (np.asarray(p, float) - c_new) @ HB_ROT.T + c_old
+        T = np.asarray(t, dtype=np.int64)
+        if categorize(n) == "heatbox":
+            new.append(Part(n, "heatbox", Q, T))
+            continue
+        for code in np.unique(r):
+            role = codes[int(code)]
+            sel = np.asarray(r) == code
+            new.append(_sub_part("Heatbox – %s (%s)" % (n, ROLE_LABELS.get(role, role)), "heatbox", Q, T[sel],
+                                 True, role))
+    return [p for p in parts if p.category != "heatbox"] + new
+
+
+def load_platform(path, cache_dir):
+    raw = _cached_mesh(path, cache_dir)
     parts = [Part(n, categorize(n), np.asarray(p, dtype=float), np.asarray(t, dtype=np.int64)) for n, p, t in raw]
     if not parts:
         raise ValueError("Ve STEP souboru nebyla nalezena žádná tělesa.")
@@ -208,6 +348,7 @@ def load_platform(path, cache_dir):
     if flipped:  # otočení o 180° kolem z, aby byl předek na -x
         for p in parts:
             p.points = p.points * np.array([-1.0, -1.0, 1.0])
+    parts = _replace_heatbox(parts, cache_dir)
     plat = Platform(path=path, parts=parts, flipped=flipped)
     plat.derive()
     return plat

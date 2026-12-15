@@ -58,6 +58,10 @@ class Controller(QObject):
     """Jediné místo, kde se mění data projektu. Widgety jen poslouchají signály."""
 
     designChanged = Signal()
+    notice = Signal(str)               # krátká zpráva do stavového řádku (např. díl se zastavil o jiný díl)
+    collisionBlocked = Signal()        # posun / otočení dílu omezila kolize (pole v panelech vrátit)
+    colliderReady = Signal()           # kolize dílů platformy jsou připravené (staví se na pozadí)
+    _colliderBuilt = Signal(object)
     historyChanged = Signal()
     modelsChanged = Signal()
     platformChanged = Signal()
@@ -69,6 +73,7 @@ class Controller(QObject):
         super().__init__()
         self.platform = None
         self.models = [new_model("Model A")]
+        self._fresh = {self.models[0]["id"]}      # nové modely: výchozí rozmístění bez kolizí, až bude platforma
         self.active = 0
         self.file_path = None
         self._undo, self._redo = [], []
@@ -80,6 +85,7 @@ class Controller(QObject):
         # cache musí být zneplatněna dřív, než změnu zpracují ostatní posluchači
         self._draft_only = False
         self.designChanged.connect(self._design_changed)
+        self._colliderBuilt.connect(self._on_collider)
         self.platformChanged.connect(self._cache.clear)
         self.modelsChanged.connect(self._cache.clear)
         self.historyChanged.connect(self._cache.clear)
@@ -244,13 +250,131 @@ class Controller(QObject):
         finally:
             self._draft_only = False
 
-    def move_part(self, cat, off, key=None):
-        """Posun dílu (Rozmístění). Je-li zapnutý zámek, jdou s heatboxem i kanály (volné konce a body trasy)."""
+    # ------------------------------------------------------------ kolize dílů (heatbox, interiér, podvozek)
+    def collider(self):
+        """Kolize dílů platformy (collision.Collider), nebo None bez platformy."""
+        from . import collision
+        return collision.get(self.platform)
+
+    def _prepare_collider(self):
+        """Postavit kolize dílů nové platformy na pozadí (pár sekund); pak dostanou nové modely rozmístění."""
+        import threading
+        import traceback
+        from . import collision
+        plat = self.platform
+        if plat is None:
+            return
+        if collision.get(plat, build=False) is not None:
+            self._on_collider(plat)
+            return
+
+        def work():
+            try:
+                collision.get(plat)
+            except Exception:  # noqa: BLE001 – bez kolizí aplikace funguje dál
+                traceback.print_exc()
+                return
+            self._colliderBuilt.emit(plat)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_collider(self, plat):
+        if plat is not self.platform:
+            return
+        if self._place_fresh():
+            self.designChanged.emit()
+        self.colliderReady.emit()
+
+    def default_layout(self):
+        """Výchozí rozmístění interiéru a heatboxu bez kolizí pro tuto platformu (nebo None bez platformy)."""
+        from . import collision
+        col = collision.get(self.platform) if self.platform is not None else None
+        return collision.default_layout(col) if col is not None else None
+
+    def _place_fresh(self):
+        """Nové, ještě neupravené modely dostanou výchozí rozmístění bez kolizí (v dodané platformě leží
+        interiér kousek v držáku nápravy). Vrací, zda se něco změnilo."""
+        from . import collision
+        col = collision.get(self.platform, build=False) if self.platform is not None else None
+        if col is None or not self._fresh:
+            return False
+        lay = collision.default_layout(col)
+        changed = False
+        for m in self.models:
+            root = m["nodes"].get("1") or {}
+            if (m["id"] in self._fresh and len(m["nodes"]) == 1 and not root.get("data")
+                    and not (m.get("draft") or {}).get("data")):
+                root["data"] = {"layout": copy.deepcopy(lay)}
+                changed = True
+        self._fresh.clear()
+        if changed:
+            self._cache.clear()
+        return changed
+
+    def collisions(self, d=None, points=False):
+        """Kolize v návrhu: [(díl, druhý díl, hloubka[, body])] (collision.summary)."""
+        from . import collision
+        col = self.collider()
+        if col is None:
+            return []
+        return collision.summary(col, collision.poses_of(d or self.design()), points=points)
+
+    def resolve_collisions(self):
+        """Odsune díly z kolize nejmenším posunem: interiér od podvozku, pak heatbox od všeho. Vrací zprávu."""
+        import numpy as np
+        from . import collision
+        from .collision import LABELS
+        col = self.collider()
+        if col is None:
+            return None
+        key = "resolve-%.3f" % time.time()
+        moved, failed = [], []
+        for cat, others in (("interier", [("interier", "podvozek")]), ("heatbox", None)):
+            if not self.platform.parts_of(cat):
+                continue
+            d = self.design()
+            off, _ = collision.resolve(col, collision.poses_of(d), cat, others)
+            if off is None:
+                failed.append(LABELS[cat])
+                continue
+            dv = np.asarray(off, float) - np.round(np.asarray(d.layout.get(cat, np.zeros(3)), float), 1)
+            if np.abs(dv).max() > 1e-9:
+                # interiér se odsouvá jen od podvozku – s heatboxem se může srazit, ten se odsune hned potom
+                self.move_part(cat, off, key=key, guard=False)
+                moved.append("%s o %s" % (LABELS[cat], ", ".join(
+                    "%s %+.1f mm" % ("xyz"[a], dv[a]) for a in range(3) if abs(dv[a]) > 1e-9).replace(".", ",")))
+        if failed:
+            return ("Nepodařilo se odsunout: %s – do 150 mm není volná poloha, posuňte díl ručně."
+                    % ", ".join(failed))
+        if moved:
+            txt = "; ".join(moved)
+            return "Posunuto: %s – díly se už neprotínají." % (txt[0].upper() + txt[1:])
+        return "Díly se neprotínají."
+
+    def _blocked(self, cat, hit):
+        from .collision import LABEL_ACC, LABELS
+        self.notice.emit("%s se zastavil o %s – heatbox, interiér a podvozek se nesmí protínat."
+                         % (LABELS[cat].capitalize(), LABEL_ACC.get(hit, "jiný díl")))
+        self.collisionBlocked.emit()
+
+    def move_part(self, cat, off, key=None, drag=False, guard=True):
+        """Posun dílu (Rozmístění). Je-li zapnutý zámek, jdou s heatboxem i kanály (volné konce a body trasy).
+        Díl nesmí protnout jiný díl (collision.move_limit): zastaví se v dotyku, při tažení (drag) po ploše
+        klouže; zadaná hodnota skočí na nejbližší volnou polohu směrem k ní. guard=False: bez hlídání
+        (odsunutí z kolize, kde je volná poloha už spočítaná)."""
         import numpy as np
         from .channels import shift_free
         off = [round(float(v), 1) for v in off]
         d = self.design()
         old = np.asarray(d.layout.get(cat, np.zeros(3)), float)
+        col = self.collider() if guard and self.platform is not None and self.platform.parts_of(cat) else None
+        if col is not None:
+            from . import collision
+            new, hit = collision.move_limit(col, collision.poses_of(d), cat, off, drag=drag)
+            if hit is not None:
+                self._blocked(cat, hit)
+            off = [round(float(v), 1) for v in new]
+            if np.abs(np.asarray(off) - old).max() < 1e-9:
+                return
         lock = cat == "heatbox" and bool((d.data.get("layout") or {}).get("hb_lock"))
         key = key or "move-%s-%.3f" % (cat, time.time())
         self.edit("layout", lambda data: data.__setitem__(cat, off), key=key)
@@ -265,21 +389,30 @@ class Controller(QObject):
         return {"rot": list(d.part_pose(cat).rot),
                 "items": copy.deepcopy((d.data.get("channels") or {}).get("items", []))}
 
-    def rotate_part(self, rot, key=None, cat="heatbox", start=None):
+    def rotate_part(self, rot, key=None, cat="heatbox", start=None, drag=False):
         """Otočení heatboxu [rx, ry, rz] ve stupních (kolem středu heatboxu, pevné osy auta). Se zámkem se
         kanály (volné konce a body trasy) otočí s ním; konce v otvorech jdou s otvory samy.
-        start: stav z rotate_start (při tažení)."""
+        start: stav z rotate_start (při tažení). Heatbox se při otáčení zastaví o jiný díl (kolize).
+        Vrací použité úhly."""
         import numpy as np
         from .channels import rotate_free
         from .pose import euler_deg, rot_matrix
         rot = euler_deg(rot_matrix(rot))           # jednoznačný zápis úhlů (−180..180)
         d = self.design()
         old = d.part_pose(cat)
+        col = self.collider() if self.platform is not None and self.platform.parts_of(cat) else None
+        if col is not None:
+            from . import collision
+            rot, hit = collision.rotate_limit(col, collision.poses_of(d), cat, rot, drag=drag)
+            if hit is not None:
+                self._blocked(cat, hit)
+            if np.abs(rot_matrix(rot) - old.R).max() < 1e-9:
+                return list(old.rot)
         lock = bool((d.data.get("layout") or {}).get("hb_lock"))
         key = key or "rot-%s-%.3f" % (cat, time.time())
         self.edit("layout", lambda data: data.__setitem__(cat + "_rot", [round(float(v), 3) for v in rot]), key=key)
         if not lock:
-            return
+            return rot
         if start is not None:
             M = rot_matrix(rot) @ rot_matrix(start["rot"]).T
 
@@ -287,10 +420,11 @@ class Controller(QObject):
                 data["items"] = copy.deepcopy(start["items"])
                 rotate_free(data["items"], M, old.center())
             self.edit("channels", fn, key=key)
-            return
+            return rot
         M = rot_matrix(rot) @ old.R.T                 # změna otočení oproti dosavadnímu
         if np.abs(M - np.eye(3)).max() > 1e-9:
             self.edit("channels", lambda data: rotate_free(data.get("items", []), M, old.center()), key=key)
+        return rot
 
     def set_hb_lock(self, on):
         self.edit("layout", lambda data: data.__setitem__("hb_lock", bool(on)))
@@ -352,6 +486,8 @@ class Controller(QObject):
         n = self.node(nid)
         if n is None or nid == self.model["current"]:
             return
+        if self.model.get("draft") and self.model["draft"]["base"] != nid and self.model["draft"].get("data"):
+            self.checkpoint()               # zahozené rozpracované změny jdou vrátit (Zpět)
         self.model["current"] = nid
         if self.model.get("draft") and self.model["draft"]["base"] != nid:
             self.model["draft"] = None
@@ -407,6 +543,9 @@ class Controller(QObject):
         m = model or new_model(name)
         m["name"] = self._unique_name(name)
         self.models.append(m)
+        if model is None:
+            self._fresh.add(m["id"])
+            self._place_fresh()
         self.active = len(self.models) - 1
         self.modelsChanged.emit()
         self.historyChanged.emit()
@@ -424,9 +563,16 @@ class Controller(QObject):
         self.designChanged.emit()
 
     def rename_model(self, i, name):
-        if name.strip():
+        name = name.strip()
+        if name and name != self.models[i]["name"]:
             self.checkpoint()
-            self.models[i]["name"] = name.strip()
+            # jména modelů musí být jedinečná (podle nich se párují návrhy v dávkách CFD a jejich nastavení)
+            others = {m["name"] for j, m in enumerate(self.models) if j != i}
+            k, base = 2, name
+            while name in others:
+                name = "%s (%d)" % (base, k)
+                k += 1
+            self.models[i]["name"] = name
             self.modelsChanged.emit()
 
     def delete_model(self, i):
@@ -446,6 +592,7 @@ class Controller(QObject):
         self.platformChanged.emit()
         self.historyChanged.emit()
         self.designChanged.emit()
+        self._prepare_collider()
 
     def blueprints_changed(self):
         self._set_dirty(True)
@@ -456,6 +603,8 @@ class Controller(QObject):
         self.cooling_cfd = {}
         self.blueprintsChanged.emit()
         self.models = [new_model("Model A")]
+        self._fresh = {self.models[0]["id"]}
+        self._place_fresh()
         self.active = 0
         self.file_path = None
         self._undo.clear()
@@ -482,10 +631,17 @@ class Controller(QObject):
             except ValueError:
                 pass
             bps[k] = bp
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump({"app": "Aero Challenge Designer", "version": FILE_VERSION, "platform": plat_path,
-                       "blueprints": bps, "models": self.models, "active": self.active,
-                       "cooling_cfd": self.cooling_cfd}, f, ensure_ascii=False, indent=1)
+        # nejdřív celý text (chyba serializace nesmí poškodit soubor), pak zápis do dočasného souboru a záměna –
+        # výpadek během zápisu nechá původní projekt celý
+        text = json.dumps({"app": "Aero Challenge Designer", "version": FILE_VERSION, "platform": plat_path,
+                           "blueprints": bps, "models": self.models, "active": self.active,
+                           "cooling_cfd": self.cooling_cfd}, ensure_ascii=False, indent=1)
+        tmp = path + ".ukladani"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
         self.file_path = path
         self._set_dirty(False)
 
@@ -508,6 +664,7 @@ class Controller(QObject):
         self.cooling_cfd = d.get("cooling_cfd") or {}
         self.blueprintsChanged.emit()
         self.models = d["models"]
+        self._fresh.clear()
         self.active = min(d.get("active", 0), len(self.models) - 1)
         self.file_path = path
         self._undo.clear()

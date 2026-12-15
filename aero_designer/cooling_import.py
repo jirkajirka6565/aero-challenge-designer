@@ -673,9 +673,11 @@ def auto_place(plat, res, log=None, interior_off=(0, 0, 0)):
     """Najde posun heatboxu (x, z; soustava jde s ním), při kterém soustava splní pravidla platformy.
 
     Ze všech poloh bez porušení vybere tu, která odpovídá záměru soustavy: otvory mířící dopředu (sání) co
-    nejblíž přídi, otvory mířící dozadu co nejblíž zádi, heatbox co nejníž. Vrací dict(offset, ok,
-    violations, msg)."""
+    nejblíž přídi, otvory mířící dozadu co nejblíž zádi, heatbox co nejníž. Heatbox se nesmí protnout
+    s podvozkem ani interiérem (collision). Vrací dict(offset, ok, violations, msg)."""
+    from . import collision
     from .platform_step import OVERHANG
+    from .pose import Pose
     fronts = [o["center"] for o in res["openings"] if o["normal"][0] < -0.7]
     rears = [o["center"] for o in res["openings"] if o["normal"][0] > 0.7]
     x_front = min((c[0] for c in fronts), default=None)
@@ -693,6 +695,14 @@ def auto_place(plat, res, log=None, interior_off=(0, 0, 0)):
     def total(v):
         return sum(v.values())
 
+    col = collision.get(plat) if hbp else None
+
+    def clash(off):
+        """Hloubka průniku heatboxu s podvozkem a interiérem nad dovolený dotyk [mm]."""
+        poses = {"interier": Pose(interior_off), "heatbox": Pose(off, (0, 0, 0), col.pivot)}
+        d = max((v[0] for v in col.depths(poses, "heatbox").values()), default=0.0)
+        return float(max(0.0, min(d, 50.0) - collision.TOL))
+
     def cost(off):
         c = 0.5 * max(off[2], 0.0) + 0.02 * abs(off[0])
         if x_front is not None:
@@ -707,7 +717,12 @@ def auto_place(plat, res, log=None, interior_off=(0, 0, 0)):
             for dx in xs:
                 off = (float(dx), 0.0, float(dz))
                 v = placement_violations(plat, duct_pts, hb_pts, off, sdf, interior_off)
-                key = (round(total(v), 2), cost(off))
+                v["kolize"] = 0.0
+                c = cost(off)
+                # kolize jen tam, kde by poloha mohla být nejlepší (přidává porušení, nikdy neubírá)
+                if col is not None and (best is None or (round(total(v), 2), c) < best[0]):
+                    v["kolize"] = clash(off)
+                key = (round(total(v), 2), c)
                 if best is None or key < best[0]:
                     best = (key, off, v)
         return best
@@ -724,7 +739,7 @@ def auto_place(plat, res, log=None, interior_off=(0, 0, 0)):
     ok = viol < 0.05
     names = {"interier": "koliduje s interiérem", "predek": "přesah vpředu", "zad": "přesah vzadu",
              "sirka": "přesah do strany", "spodek": "pod podvozkem", "heatbox": "heatbox mimo podvozek",
-             "kola": "koliduje s koly / podběhy"}
+             "kola": "koliduje s koly / podběhy", "kolize": "protíná podvozek nebo interiér"}
     if ok:
         msg = "Heatbox posunut o x %+.0f mm, z %+.0f mm – soustava splňuje pravidla platformy." % (off[0], off[2])
     else:

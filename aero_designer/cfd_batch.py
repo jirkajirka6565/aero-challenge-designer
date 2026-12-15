@@ -25,18 +25,34 @@ REMOTE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "remote")
 # Síť: "standard" je navržená pro porovnání soustav – stejná pravidla pro všechny návrhy, průměr kanálu
 # ~16 mm dostane po obvodu ~60-80 buněk, mezní vrstva y+ ~ 1-2 při 45 m/s (u_kanál ~ 40 m/s),
 # vypln poly-hexcore do 1.2 mm. Odhad 1.5-4 mil. buněk na soustavu.
+# size: celá soustava; hot: povrch hotendu (přenos tepla – jemně); obst: dráty a šroub (adiabatické překážky –
+# tvar stačí zachytit, bez mezní vrstvy: méně buněk a žádné srážky prizmat v úzkých koutech u stěn).
+# bl: mezní vrstva na stěnách kanálů, heatboxu a hotendu. Změřeno z 22 starších výpočtů (35 m/s, první vrstva
+# 0,015 mm): y+ v kanálech medián 0,3–0,6, p99 do 1,4, max 2,9; jádro proudu dopadá na hotend rychlostí ~33 m/s
+# (45 m/s: ~42 m/s), y+ při dopadu by s 0,015 mm vyšlo ~1,6–2. Pro přestup tepla (y+ ~ 1) standardní síť
+# 0,010 mm × 16 vrstev (stejná tloušťka ~0,87 mm, poslední vrstva 0,15 mm), jemná 0,006 mm × 19.
 MESH_PRESETS = {
     "coarse": {"label": "Hrubá – test nastavení", "size": {"min": 0.5, "max": 2.5, "growth": 1.2, "angle": 15.0, "gap": 2},
+               "hot": {"min": 0.3, "max": 1.0, "growth": 1.2, "angle": 12.0, "gap": 2},
+               "obst": {"min": 0.4, "max": 1.5, "growth": 1.25, "angle": 15.0, "gap": 2},
                "bl": {"layers": 6, "first": 0.04, "rate": 1.3}},
     "standard": {"label": "Standardní – porovnání soustav",
                  "size": {"min": 0.25, "max": 1.2, "growth": 1.2, "angle": 10.0, "gap": 3},
-                 "bl": {"layers": 14, "first": 0.015, "rate": 1.2}},
+                 "hot": {"min": 0.15, "max": 0.5, "growth": 1.15, "angle": 8.0, "gap": 3},
+                 "obst": {"min": 0.25, "max": 0.8, "growth": 1.2, "angle": 12.0, "gap": 2},
+                 "bl": {"layers": 16, "first": 0.010, "rate": 1.2}},
     "fine": {"label": "Jemná – ověření nejlepších", "size": {"min": 0.15, "max": 0.8, "growth": 1.15, "angle": 8.0, "gap": 4},
-             "bl": {"layers": 18, "first": 0.008, "rate": 1.18}},
+             "hot": {"min": 0.1, "max": 0.35, "growth": 1.12, "angle": 6.0, "gap": 4},
+             "obst": {"min": 0.2, "max": 0.6, "growth": 1.15, "angle": 10.0, "gap": 3},
+             "bl": {"layers": 19, "first": 0.006, "rate": 1.18}},
 }
+HOT_ZONE = "hotend"
+BOLT_ZONES = ("hb_bolt_top", "hb_bolt_bot")      # šroub nad / pod blokem (cfd_heatbox.BOLT_ZONES)
+OBSTACLE_ZONES = ("hb_wires", "hb_bolt")
 # ustaleni: rozptyl prutoku za poslednich 200 iteraci < 0.5 % a bilance vstup/vystup < 0.5 %;
 # kmitajici proudeni v heatboxu se vyhodnoti prumerem poslednich avg*check = 300 iteraci (mdot_avg, mdot_osc)
-ITER = {"max": 2000, "min": 400, "check": 50, "tol": 5e-3, "imbalance": 5e-3, "avg": 6}
+ITER = {"max": 2000, "min": 400, "check": 50, "tol": 5e-3, "imbalance": 5e-3, "avg": 6,
+        "tol_q": 5e-3, "energy_imbalance": 0.02}     # + ustálení odvedeného tepla a energetická bilance
 TURB = {"intensity": 0.02, "ratio": 10.0}
 # nestacionární dopočet (remote/solve.py): krok = tau / steps_per_tau (tau = doba průchodu soustavou), náběh spinup·tau,
 # průměr window·tau (z nastavení), nejvýš max_steps kroků po inner iteracích; nesouměrné = zrcadlené výstupy liší > asym
@@ -156,6 +172,8 @@ def write_stl(geo, path):
     blocks = []
     if geo.get("heatbox") is not None:
         blocks.append(("heatbox", "wall", geo["heatbox"]))
+    for zone, poly in geo.get("hb_parts") or []:      # hotend (60 °C), dráty a šroub (adiabatické)
+        blocks.append((zone, "wall", poly))
     for key, (_n, _m, w) in geo["walls"].items():
         blocks.append(("wall_%s" % key.lower(), "wall", w))
     for role, name, poly, _a in geo["bounds"]:
@@ -183,9 +201,14 @@ def write_stl(geo, path):
     return parts
 
 
-def material_point(design, geo):
-    """Bod uvnitř tekutiny: střed dutiny heatboxu, když do něj vede kanál, jinak střed osy kanálu."""
+def material_point(design, geo, platform=None):
+    """Bod uvnitř tekutiny: v dutině heatboxu co nejdál od hotendu, drátů a stěn (když do ní vede kanál),
+    jinak střed osy kanálu. Střed dutiny nestačí – leží v bloku hotendu."""
     if geo.get("hb_inner") is not None and geo.get("hb_holes", 0) > 0:
+        from . import cfd_heatbox
+        p = cfd_heatbox.fluid_point(design, platform) if platform is not None else None
+        if p is not None:
+            return [float(v) for v in p]
         lo, hi = geo["hb_inner"]
         return [float(v) for v in (lo + hi) / 2]
     for ch in design.channels:
@@ -213,11 +236,35 @@ def item_setup(setup, cand_key):
     return s
 
 
+def heatbox_tag(platform):
+    """S jakým heatboxem se návrh počítá (uloží se do case.json): {"model": "hotend"|"dutina", "sha": ...}.
+    Starší dávky tento údaj nemají – počítaly se s prázdnou dutinou starého heatboxu."""
+    from .platform_step import HEATBOX_STEP, _file_hash
+    inner = platform is not None and any(getattr(p, "inner", False) for p in platform.parts_of("heatbox"))
+    if not inner:
+        return {"model": "dutina"}
+    try:
+        sha = _file_hash(HEATBOX_STEP)
+    except OSError:
+        sha = None
+    return {"model": "hotend", "sha": sha}
+
+
 def prepare_item(design, platform, setup, cand, folder, mesh_preset="standard", geo=None, progress=None,
                  cancel=None):
     """Složka jednoho návrhu pro cluster. Vrací popis (dict) pro batch.json."""
     if geo is None:
         geo = cc.build_geometry(design, platform, progress, cancel)
+    inner = geo.get("hb_inner")
+    return write_item(geo, platform, setup, cand, folder, mesh_preset,
+                      material_point(design, geo, platform), cc.system_summary(design),
+                      None if inner is not None else material_point(design, geo))
+
+
+def write_item(geo, platform, setup, cand, folder, mesh_preset, mat_point, channels, hb_center=None):
+    """Zapíše složku návrhu z hotové geometrie (geo jako z cooling_cfd.build_geometry): system.stl, mesh.py,
+    solve.py, run_item.sh a case.json. mat_point: bod tekutiny pro síťovač; channels: přehled kanálů do case.json;
+    hb_center: střed heatboxu, když geometrie nemá dutinu. Vrací popis (dict) pro batch.json."""
     os.makedirs(os.path.join(folder, "geometry"), exist_ok=True)
     parts = write_stl(geo, os.path.join(folder, "geometry", "system.stl"))
     if not any(t == "pressure-inlet" for _, t in parts) or not any(t == "pressure-outlet" for _, t in parts):
@@ -226,19 +273,38 @@ def prepare_item(design, platform, setup, cand, folder, mesh_preset="standard", 
     zones = [b[1] for b in geo["bounds"] if b[0] == "outlet"]
     cases = cc.cases(s, zones)
     inner = geo.get("hb_inner")
-    hb_center = [float(v) for v in ((inner[0] + inner[1]) / 2)] if inner is not None else material_point(design, geo)
+    if inner is not None:
+        hb_center = [float(v) for v in ((np.asarray(inner[0], float) + np.asarray(inner[1], float)) / 2)]
     hb_frame = geo.get("hb_frame")
     preset = MESH_PRESETS[mesh_preset]
-    rho = cc.rho(float(s["air_T"]))
-    mu = cc.MU_AIR
+    air = cc.air_props(s)
+    rho, mu = air["density"], air["viscosity"]
+    # šroub: vodivý = povrch s teplotou bloku (přestup tepla – jemná síť a mezní vrstva jako hotend), vedení oceli
+    # se započítá rovnicí žebra ve vyhodnocení; adiabatický = překážka jako dráty
+    bolt_k = cc.BOLT_K.get(s.get("bolt", "ocel"), cc.BOLT_K["ocel"])
+    fins = [f for f in (geo.get("bolt_fins") or []) if any(n == f["zone"] for n, _t in parts)] if bolt_k > 0 else []
+    hot_names = [n for n, _t in parts if n == HOT_ZONE] + [f["zone"] for f in fins]
+    obst_names = [n for n, _t in parts if n in OBSTACLE_ZONES or (n in BOLT_ZONES and n not in hot_names)]
+    mesh_parts = []
+    for n, t in parts:
+        d = {"name": n, "type": t}
+        if n in hot_names:
+            d["size"] = preset["hot"]
+        elif n in obst_names:
+            d["size"] = preset["obst"]
+            d["bl"] = False
+        mesh_parts.append(d)
+    hot_area = sum(float(pp.area) for z, pp in (geo.get("hb_parts") or []) if z == HOT_ZONE)
     mesh_params = {"CASE": cand["slug"], "STL_FILE": "geometry/system.stl", "MESH_FILE": "mesh.msh.h5",
-                   "PARTS": [{"name": n, "type": t} for n, t in parts],
-                   "MATERIAL_POINT": material_point(design, geo), "SIZE": preset["size"], "BL": preset["bl"],
-                   "VOLUME_FILL": "poly-hexcore"}
+                   "PARTS": mesh_parts, "MATERIAL_POINT": [float(v) for v in mat_point],
+                   "SIZE": preset["size"], "BL": preset["bl"], "VOLUME_FILL": "poly-hexcore"}
     solve_cases = [{"name": c["name"], "v": c["v"], "q": round(c["q"], 4), "p0_in": round(c["p0_in"], 4),
                     "p_out": {z.lower(): round(p, 4) for z, p in c["p_out"].items()}} for c in cases]
     solve_params = {"CASE": cand["slug"], "MESH_FILE": "mesh.msh.h5",
-                    "AIR": {"density": rho, "viscosity": mu}, "TURB": TURB,
+                    "AIR": {"density": rho, "viscosity": mu, "cp": air["cp"], "k": air["k"]}, "TURB": TURB,
+                    # přenos tepla: vzduch na vstupu T∞, blok hotendu pevná teplota, ostatní stěny adiabatické
+                    "THERMAL": {"t_inf": air["t_inf"] + 273.15, "t_hot": air["t_hot"] + 273.15,
+                                "hot": hot_names if hot_area > 0 else [], "obstacles": obst_names},
                     "ITER": ITER if s["transient"]["mode"] == "off" else dict(ITER, max=ITER_BEFORE_TRANSIENT),
                     "TRANSIENT": dict(TRANSIENT, mode=s["transient"]["mode"], window=s["transient"]["window"]),
                     "A_REF": cc.A_REF * 1e-6,
@@ -265,8 +331,14 @@ def prepare_item(design, platform, setup, cand, folder, mesh_preset="standard", 
             "bounds": bounds, "cases": solve_cases, "hb_center": hb_center,
             "hb_inner": None if inner is None else [[float(v) for v in inner[0]], [float(v) for v in inner[1]]],
             "hb_frame": hb_frame,
-            "a_ref_mm2": cc.A_REF, "rho": rho, "mu": mu, "channels": cc.system_summary(design),
+            "heatbox": heatbox_tag(platform),
+            "thermal": {"t_inf_C": air["t_inf"], "t_hot_C": air["t_hot"], "t_film_C": air["t_film"],
+                        "cp": air["cp"], "k": air["k"], "hot_area_mm2": round(hot_area, 2),
+                        "bolt": s.get("bolt", "ocel"), "bolt_k": bolt_k, "fins": fins},
+            "a_ref_mm2": cc.A_REF, "rho": rho, "mu": mu, "channels": channels,
             "warnings": geo.get("warnings", [])}
+    if cand.get("source"):
+        info["source"] = cand["source"]
     with open(os.path.join(folder, "case.json"), "w", encoding="utf-8") as fh:
         json.dump(info, fh, ensure_ascii=False, indent=1)
     return info
@@ -368,6 +440,42 @@ def start_batch(cl, batch, nodes, np_per_node=12, license=None):
     batch["nodes"] = started
     batch["started"] = time.strftime("%Y-%m-%d %H:%M:%S")
     batch["np"] = int(np_per_node)
+    return started, errors
+
+
+def retry_items(status):
+    """Návrhy dávky, které je třeba spočítat znovu: skončily chybou nebo zastavením, nebo je zabral uzel, na kterém
+    už worker neběží (uzel spadl, restart) a nejsou hotové."""
+    alive = status.get("alive") or {}
+    out = []
+    for slug_, s in (status.get("items") or {}).items():
+        st = s.get("state") if isinstance(s.get("state"), dict) else {}
+        stage = st.get("stage")
+        node = s.get("claimed") or st.get("node")
+        if stage in ("failed", "stopped"):
+            out.append(slug_)
+        elif node and stage != "done" and alive.get(node) is False:
+            out.append(slug_)
+    return out
+
+
+def resume_batch(cl, batch, nodes, np_per_node=12, license=None, retry=()):
+    """Spustí existující dávku na dalších uzlech: chybí-li na clusteru (nahrání se dřív nepovedlo), nahraje ji,
+    smaže STOP, uvolní návrhy `retry` (spočítají se znovu, hotová síť se použije) a spustí workery. Každý návrh si
+    worker bere atomickým mkdir, takže rozběhnuté návrhy se nezdvojí. Skripty se znovu nenahrávají, když už na
+    clusteru jsou – bash čte běžící skript průběžně a přepsání by rozbilo běžící výpočet."""
+    have = {n for n, _s, _m in cl.listdir(batch["remote_dir"])}
+    if not {"items.txt", "worker.sh"} <= have:
+        upload_batch(cl, batch)
+    bd = cl.abspath(batch["remote_dir"])
+    cmd = "cd %s && rm -f STOP" % _q(bd) + "".join(" && rm -rf %s" % _q("claims/" + s) for s in retry
+                                                    if re.fullmatch(r"[A-Za-z0-9_.-]+", s))
+    code, _o, err = cl.run("bash -c %s" % _q(cmd), timeout=60)
+    if code not in (0, None):
+        raise RuntimeError("dávku nejde připravit ke spuštění: %s" % (err or "").strip()[:200])
+    before = list(batch.get("nodes") or [])
+    started, errors = start_batch(cl, batch, nodes, np_per_node, license)
+    batch["nodes"] = before + [n for n in started if n not in before]
     return started, errors
 
 

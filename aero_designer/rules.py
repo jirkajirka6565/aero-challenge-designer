@@ -25,6 +25,7 @@ class RuleResult:
     value: str
     detail: str
     points: np.ndarray = field(default_factory=lambda: np.zeros((0, 3)))
+    data: object = None          # doplňující údaje (uložení dílů: seznam kolizí pro panel Rozmístění)
 
 
 def mm(v):
@@ -204,33 +205,30 @@ def check(design, plat):
             pts = P[clear < WALL_MIN]
         res.append(RuleResult(cat, title, st, val, txt, _thin(pts)))
 
-    # ---- uložení dílů: na podvozku a bez vzájemného překryvu
-    boxes = {}
+    # ---- uložení dílů: heatbox, interiér a podvozek se neprotínají (přesné sítě), díly nad podvozkem
+    from . import collision
+    msgs, pts = [], []
+    col = collision.get(plat)
+    hits = collision.summary(col, collision.poses_of(d), points=True) if col is not None else []
+    for a, b, depth, P in hits:
+        how = ("o " + mm(depth)) if depth <= collision.BAND else ("o víc než " + mm(collision.BAND))
+        msgs.append("%s zasahuje do %s %s" % (collision.LABELS[a].capitalize(), collision.LABEL_GEN.get(b, b), how))
+        if len(P):
+            pts.append(_thin(P))
     for cat in ("interier", "heatbox"):
         if plat.parts_of(cat):
             V = d.part_pose(cat).apply(np.vstack([p.points for p in plat.parts_of(cat)]))
-            boxes[cat] = (V.min(axis=0), V.max(axis=0))
-    msgs, pts = [], []
-    for cat, (lo, hi) in boxes.items():
-        if lo[2] < plat.z_top - 0.5:
-            msgs.append("%s zasahuje do podvozku" % ("Interiér" if cat == "interier" else "Heatbox"))
-            pts.append(_box_pts(lo, hi))
-        if (lo[0] < plat.x_min - TOL or hi[0] > plat.x_max + TOL or lo[1] < -plat.half_width - TOL
-                or hi[1] > plat.half_width + TOL):
-            msgs.append("%s přečnívá podvozek" % ("Interiér" if cat == "interier" else "Heatbox"))
-            pts.append(_box_pts(lo, hi))
-    if len(boxes) == 2:
-        (a0, a1), (b0, b1) = boxes["interier"], boxes["heatbox"]
-        ov = np.minimum(a1, b1) - np.maximum(a0, b0)
-        if (ov > 0.5).all():
-            P = _overlap(plat, d.part_pose("interier"), d.part_pose("heatbox"))
-            if len(P):
-                msgs.append("Interiér a heatbox se překrývají")
-                pts.append(_thin(P))
+            lo, hi = V.min(axis=0), V.max(axis=0)
+            if (lo[0] < plat.x_min - TOL or hi[0] > plat.x_max + TOL or lo[1] < -plat.half_width - TOL
+                    or hi[1] > plat.half_width + TOL):
+                msgs.append("%s přečnívá podvozek" % ("Interiér" if cat == "interier" else "Heatbox"))
+                pts.append(_box_pts(lo, hi))
+    txt = (". ".join(msgs) + ".") if msgs else "Heatbox, interiér a podvozek se neprotínají, díly leží nad podvozkem."
+    if hits:
+        txt += " Díly odsunete tlačítkem Odsunout díly z kolize (Rozmístění dílů v panelu Bok / Půdorys)."
     res.append(RuleResult(
-        "ulozeni", "Uložení dílů", FAIL if msgs else OK, "kolize" if msgs else "v pořádku",
-        (". ".join(msgs) + ".") if msgs else "Interiér a heatbox leží na podvozku a nepřekrývají se.",
-        np.vstack(pts) if pts else np.zeros((0, 3))))
+        "ulozeni", "Uložení dílů", FAIL if msgs else OK, "kolize" if hits else "přesah" if msgs else "v pořádku",
+        txt, np.vstack(pts) if pts else np.zeros((0, 3)), data=[h[:3] for h in hits]))
 
     # ---- kanály: uvnitř karoserie, mimo interiér a heatbox
     chs = [c for c in d.channels if c is not None]
@@ -334,26 +332,6 @@ def _surface(plat, cat):
         _SURF[key] = pv.merge([pv.PolyData(p.points, np.column_stack([np.full(len(p.tris), 3), p.tris]).ravel())
                                for p in ps]).clean()
     return _SURF[key]
-
-
-def _overlap(plat, pose_i, pose_h):
-    """Body, kde se interiér a heatbox prolínají hlouběji než 0,5 mm (dotyk ploch nevadí)."""
-    import warnings
-    import pyvista as pv
-    A = pose_i.poly(_surface(plat, "interier"))
-    B = pose_h.poly(_surface(plat, "heatbox"))
-    out = []
-    for X, Y in ((B, A), (A, B)):
-        P = np.vstack([X.points, X.cell_centers().points])
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            sel = pv.PolyData(P).select_enclosed_points(Y, tolerance=1e-6, check_surface=False)
-        inside = np.asarray(sel["SelectedPoints"]).astype(bool)
-        if inside.any():
-            Pin = P[inside]
-            dist = np.abs(np.asarray(pv.PolyData(Pin).compute_implicit_distance(Y)["implicit_distance"]))
-            out.append(Pin[dist > 0.5])
-    return np.vstack(out) if out else np.zeros((0, 3))
 
 
 def _in_arches(d, P):

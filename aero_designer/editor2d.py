@@ -6,10 +6,10 @@ import math
 
 import numpy as np
 from PySide6.QtCore import QLineF, QObject, QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QPolygonF, QTransform
+from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QPolygonF
 from PySide6.QtWidgets import QMenu, QWidget
 
-from .channels import closed_dense, sec_full
+from .channels import sec_full
 from .geometry import ETA_MAX, ZETA_MAX
 from .theme import K, MONO, qcolor
 
@@ -1625,16 +1625,14 @@ class Editor2D(QWidget):
             off = list(map(float, off0))
             if self.mode == "side":
                 off[0] += da
-                if cat == "heatbox":
-                    off[2] += db
+                off[2] += db                         # interiér jde zvednout nad desku, dolů ho nepustí kolize
             elif self.mode == "plan":
                 off[0] += da
                 off[1] += db
             else:
                 off[1] += da
-                if cat == "heatbox":
-                    off[2] += db
-            self.ctrl.move_part(cat, off, key=key)
+                off[2] += db
+            self.ctrl.move_part(cat, off, key=key, drag=True)     # zastaví se o jiný díl, po ploše klouže
 
 
 # ---------------------------------------------------------------- funkce úprav dat (sdílené s panely)

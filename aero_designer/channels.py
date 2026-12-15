@@ -56,6 +56,9 @@ def _inside(pd, surface):
         return np.asarray(sel["SelectedPoints"]).astype(bool)
 
 
+PORT_MIN_AREA = 50.0      # otvor pro kanál má aspoň tuto plochu [mm²] (Ø16 = 201 mm², dráty Ø3,2 = 8 mm²)
+
+
 def heatbox_ports(plat):
     """Otvory ve stěnách heatboxu: [{key, label, c (3,), n (3,), r}] v souřadnicích platformy (bez posunu)."""
     if plat is None:
@@ -64,7 +67,7 @@ def heatbox_ports(plat):
     if cached is not None:
         return cached
     ports = []
-    parts = plat.parts_of("heatbox")
+    parts = [p for p in plat.parts_of("heatbox") if not getattr(p, "inner", False)]   # jen stěny (bez hotendu)
     if parts:
         import pyvista as pv
         V, F, off = [], [], 0
@@ -91,8 +94,8 @@ def heatbox_ports(plat):
                 if i.min() == 0 or j.min() == 0 or i.max() == A.shape[0] - 1 or j.max() == A.shape[1] - 1:
                     continue                      # okolí krabice, ne otvor ve stěně
                 area = len(comp) * step * step
-                if area < 6.0:
-                    continue
+                if area < PORT_MIN_AREA:
+                    continue                      # otvory pro dráty a šroub – utěsněné, kanál do nich nevede
                 c = np.zeros(3)
                 c[ax] = hi[ax] if sgn > 0 else lo[ax]
                 c[o[0]] = float(A[i, j].mean())

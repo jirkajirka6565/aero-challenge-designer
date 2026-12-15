@@ -6,7 +6,7 @@ import traceback
 
 import numpy as np
 
-from PySide6.QtCore import QEvent, QPoint, QSize, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QEvent, QPoint, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QAction, QFontMetrics, QKeySequence
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QFileDialog, QHBoxLayout, QInputDialog, QLabel, QMainWindow, QMenu,
                                QMessageBox, QPushButton, QScrollArea, QSizePolicy, QSplitter, QStackedWidget, QToolButton, QVBoxLayout, QWidget)
@@ -15,7 +15,7 @@ from .editor2d import Editor2D, ViewState
 from .model import EDITABLE, STAGE_LABEL, Controller
 from . import rules
 from .platform_step import load_platform
-from .theme import K, MONO, icon
+from .theme import K
 from .viewport3d import PAINTS, Viewport3D
 from .widgets import (FUTURE, ChannelsPanel, ChannelStrip, HistoryView, LayersPanel, PlaceholderPage, PlanPanel, RulesPopup,
                       SectionsPanel, SectionStrip, SidePanel, Toolbar, hline, icon_button, text_button, vsep)
@@ -64,6 +64,7 @@ def section_header(text):
 class MainWindow(QMainWindow):
     _rulesDone = Signal(object)
     _updateChecked = Signal(object, bool)      # výsledek kontroly aktualizací, tichá kontrola
+    _exportDone = Signal(object)               # (cesta, (síť, info) | výjimka | None = zrušeno)
 
     def __init__(self):
         super().__init__()
@@ -86,6 +87,8 @@ class MainWindow(QMainWindow):
         from . import updater
         self._skip_confirm = False
         self._updateChecked.connect(self._on_update_checked)
+        self._exportDone.connect(self._on_export_done)
+        self._export_dlg = None
         self._upd_timer = QTimer(self, interval=updater.CHECK_EVERY_MIN * 60 * 1000,
                                  timeout=lambda: self.check_updates(silent=True))
         if updater.available():
@@ -548,6 +551,7 @@ class MainWindow(QMainWindow):
         self.view3d.partContext.connect(self._part_context)
         self.view3d.rotateModeChanged.connect(lambda on: self.btn_rot.setChecked(bool(on)))
         self.layers.toggled.connect(self._layer_toggled)
+        self.view3d.bodyToggled.connect(lambda on: self.layers.set_visible("body", on))
         self.editor.cursorMoved.connect(self.cursor_label.setText)
         self.strip.selected.connect(lambda i: self.vs.set(station=i, sec_pt=None))
         self.strip.addRequested.connect(self.p_sec.add_station)
@@ -568,6 +572,9 @@ class MainWindow(QMainWindow):
         self.rules_popup.highlightToggled.connect(self.set_rule_highlight)
         c.designChanged.connect(self._rules_timer.start)
         c.platformChanged.connect(self._rules_timer.start)
+        c.colliderReady.connect(self._rules_timer.start)
+        c.notice.connect(self.flash)
+        c.collisionBlocked.connect(self._collision_blocked)
         self._models_changed()
         self._undo_state()
 
@@ -690,6 +697,8 @@ class MainWindow(QMainWindow):
     def _layer_toggled(self, key, on):
         self.vs.set_layer(key, on)
         self.view3d.set_layer_visible(key, on)
+        if key == "body":                          # zaškrtávátko v panelu 3D okna drží stejný stav
+            self.view3d.opts.set_body_checked(on)
 
     # ================================================================== reakce na změny
     def _models_changed(self):
@@ -725,6 +734,14 @@ class MainWindow(QMainWindow):
         if d.channels and self.vs.ch >= len(d.channels):
             self.vs.ch = len(d.channels) - 1
         self.p_chan.refresh(d)
+
+    def _collision_blocked(self):
+        """Kolize omezila posun / otočení dílu: pole v panelech ukážou skutečnou polohu."""
+        if self.ctrl.platform is None:
+            return
+        d = self.ctrl.design()
+        for p in (self.p_side, self.p_plan):
+            p.layout_block.refresh(d)
 
     def _undo_state(self):
         self.toolbar.undo_btn.setEnabled(self.ctrl.can_undo())
@@ -1038,6 +1055,14 @@ class MainWindow(QMainWindow):
         if self.rules_popup.isVisible():
             self.rules_popup.set_results(self.rule_results, self.rule_focus, self.rule_highlight)
         self._update_rule_marks()
+        self._show_collisions()
+
+    def _show_collisions(self):
+        """Kolize dílů z kontroly pravidel do panelů Rozmístění (upozornění a tlačítko k odsunutí)."""
+        r = next((r for r in self.rule_results if r.key == "ulozeni"), None)
+        items = (r.data or []) if r is not None else []
+        for p in (self.p_side, self.p_plan):
+            p.layout_block.set_collisions(items)
 
     def run_rules(self):
         if self.ctrl.platform is None or not self.ctrl.models:
@@ -1054,6 +1079,7 @@ class MainWindow(QMainWindow):
         if self.rules_popup.isVisible():
             self.rules_popup.set_results(self.rule_results, self.rule_focus, self.rule_highlight)
         self._update_rule_marks()
+        self._show_collisions()
 
     def show_rules(self):
         self._rules_timer.stop()
@@ -1183,31 +1209,36 @@ class MainWindow(QMainWindow):
         if plat and not os.path.exists(plat):
             QMessageBox.warning(self, APP_NAME, "Platforma projektu nebyla nalezena:\n%s\nVyberte ji prosím." % plat)
             plat, _ = QFileDialog.getOpenFileName(self, "Platforma (STEP)", APP_DIR, STEP_FILTER)
+        if not plat and self.ctrl.platform is None:
+            QMessageBox.warning(self, APP_NAME, "Projekt nejde otevřít bez platformy.")
+            return
         apply = lambda: (self.ctrl.apply_project(d, path), self.vs.set(side_sel=None, plan_sel=None), self._update_title())
         if plat and (self.ctrl.platform is None or os.path.abspath(plat) != os.path.abspath(self.ctrl.platform.path)):
             self.load_platform(plat, then=apply)
         else:
             apply()
 
-    def save_project(self):
-        if not self.ctrl.file_path:
+    def save_project(self, path=None):
+        path = (path if isinstance(path, str) else None) or self.ctrl.file_path      # z menu přijde bool
+        if not path:
             return self.save_project_as()
         try:
-            self.ctrl.save(self.ctrl.file_path)
-        except OSError as e:
-            QMessageBox.critical(self, APP_NAME, "Uložení se nezdařilo:\n%s" % e)
+            self.ctrl.save(path)
+        except Exception as e:  # noqa: BLE001
+            traceback.print_exc()
+            QMessageBox.critical(self, APP_NAME, "Uložení se nezdařilo (původní soubor zůstal beze změny):\n%s" % e)
             return False
         self._update_title()
         return True
 
     def save_project_as(self):
-        path, _ = QFileDialog.getSaveFileName(self, "Uložit projekt", os.path.join(APP_DIR, "projekt.acd"), PROJECT_FILTER)
+        start = self.ctrl.file_path or os.path.join(APP_DIR, "projekt.acd")
+        path, _ = QFileDialog.getSaveFileName(self, "Uložit projekt", start, PROJECT_FILTER)
         if not path:
             return False
         if not os.path.splitext(path)[1]:
             path += ".acd"
-        self.ctrl.file_path = path
-        return self.save_project()
+        return self.save_project(path)        # cesta projektu se změní až po úspěšném uložení
 
     def import_cooling(self, kind):
         """Import chladicí soustavy do nového modelu (kanály zamčené k heatboxu, karoserie beze změny)."""
@@ -1247,34 +1278,73 @@ class MainWindow(QMainWindow):
         dlg.exec()
 
     def export_stl(self):
-        if self.ctrl.platform is None:
+        """Karoserie (s vyříznutými kanály) jako uzavřená síť do STL. Řez a sešití běží na pozadí."""
+        if self.ctrl.platform is None or self._export_dlg is not None:
             return
         name = "%s_%s.stl" % (self.ctrl.model["name"].replace(" ", "_"), self.ctrl.current["title"].replace(" ", "_"))
         path, _ = QFileDialog.getSaveFileName(self, "Exportovat karoserii", os.path.join(APP_DIR, name), "STL (*.stl)")
         if not path:
             return
+        import threading
         import pyvista as pv
+        from PySide6.QtWidgets import QProgressDialog
+        from . import cut
         d = self.ctrl.design()
         pts, faces = d.body_mesh()
         body = pv.PolyData(pts, faces).triangulate()
-        msg = "Karoserie uložena do:\n%s" % path
-        if any(c is not None for c in d.channels):
-            from . import cut
+        n_ch = sum(c is not None for c in d.channels)
+        state = {"cancel": False}
+        dlg = QProgressDialog("Vyřezávám kanály a sešívám síť karoserie…" if n_ch else "Připravuji síť karoserie…",
+                              "Zrušit", 0, 0, self)
+        dlg.setWindowTitle("Export STL")
+        dlg.setWindowModality(Qt.WindowModal)
+        dlg.setMinimumDuration(0)
+        dlg.setAutoClose(False)
+        dlg.setAutoReset(False)
+        dlg.canceled.connect(lambda: state.update(cancel=True))
+        self._export_dlg = dlg
+
+        def work():
             try:
-                res = cut.cut(d, body, d.channels)
-            except Exception:  # noqa: BLE001
-                traceback.print_exc()
+                res = cut.closed_body(d, body, d.channels, cancel=lambda: state["cancel"])
+            except cut.Cancelled:
                 res = None
-            if res is not None:
-                bc, walls = res
-                parts = [bc.extract_surface(algorithm="dataset_surface")] + [
-                    w.extract_surface(algorithm="dataset_surface") for w in walls.values()]
-                body = parts[0].merge(parts[1:]) if len(parts) > 1 else parts[0]
-                msg += "\n\nKanály jsou z karoserie vyříznuté."
-        # sloučit splývající body (čelo/záď mají vlastní kopie) a zahodit zdegenerované buňky -> uzavřená síť
-        body = body.clean(tolerance=1e-4).extract_surface(algorithm="dataset_surface").triangulate()
-        body.save(path)
-        QMessageBox.information(self, APP_NAME, msg)
+            except Exception as e:  # noqa: BLE001
+                traceback.print_exc()
+                res = e
+            self._exportDone.emit((path, res))
+        threading.Thread(target=work, daemon=True).start()
+        dlg.show()
+
+    def _on_export_done(self, payload):
+        path, res = payload
+        if self._export_dlg is not None:
+            self._export_dlg.close()
+            self._export_dlg.deleteLater()
+            self._export_dlg = None
+        if res is None:
+            return
+        if isinstance(res, Exception):
+            QMessageBox.warning(self, APP_NAME, "Export se nepovedl: %s" % res)
+            return
+        mesh, info = res
+        try:
+            mesh.save(path)
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.warning(self, APP_NAME, "Soubor se nepodařilo uložit:\n%s\n\n%s" % (path, e))
+            return
+        msg = "Karoserie uložena do:\n%s" % path
+        if info.get("channels"):
+            msg += "\n\nKanály jsou z karoserie vyříznuté."
+        if info["open"] or info["nonmanifold"]:
+            QMessageBox.warning(self, APP_NAME, msg + (
+                "\n\nSíť se ale nepodařilo úplně uzavřít (%d volných hran, %d hran s víc než dvěma plochami). "
+                "Obvykle to způsobí kanál, který prochází sám sebou nebo se s jiným kanálem překrývá v dlouhém "
+                "úseku – zkontroluj trasu kanálů. Slicer nebo oprava sítě (např. v Prusa/Bambu Studiu) zbylé "
+                "díry obvykle zacelí." % (info["open"], info["nonmanifold"])))
+            return
+        QMessageBox.information(self, APP_NAME, msg + "\nSíť je uzavřená (vodotěsná, jednotně orientovaná) – "
+                                "připravená pro 3D tisk nebo import do CAD.")
 
     # ================================================================== nápověda
     def show_controls(self):

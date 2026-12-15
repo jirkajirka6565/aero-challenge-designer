@@ -3,11 +3,17 @@
 #  Vygenerovano programem Aero Challenge Designer
 #
 #  Spousti se z run_item.sh:  fluent 3ddp -g -tN -i solve.py
-#  Postup: sit (Fluent Meshing ji zapisuje v metrech; meritko se overi podle plochy vstupu) -> k-omega SST -> vzduch -> okrajove podminky (pressure-inlet: celkovy
-#  pretlak, pressure-outlet: staticky pretlak, kazdy vystup zvlast) -> coupled, 2. rad
-#  -> pro kazdou rychlost: iterace do ustaleni prutoku -> (nestacionarni dopocet s prumerovanim, kdyz proudeni
-#  neni ustalene nebo je nesoumerne) -> vysledky + rezy heatboxem + objemova data.
-#  Vystup ve slozce results/: summary.json, slice_<rez>_<pripad>.csv, volume_<pripad>.csv
+#  Postup: sit (Fluent Meshing ji zapisuje v metrech; meritko se overi podle plochy vstupu) -> k-omega SST
+#  + energeticka rovnice -> vzduch (konstantni vlastnosti) -> okrajove podminky (pressure-inlet: celkovy
+#  pretlak a teplota T_inf, pressure-outlet: staticky pretlak, kazdy vystup zvlast; hotend: stena s teplotou
+#  T_hot = 60 C, ostatni steny adiabaticke) -> coupled, 2. rad
+#  -> pro kazdou rychlost: iterace do ustaleni prutoku a odvedeneho tepla -> (nestacionarni dopocet
+#  s prumerovanim, kdyz proudeni neni ustalene nebo je nesoumerne) -> vysledky + rezy + objemova data.
+#  Hlavni vysledek: teplo odvedene z hotendu Q [W] = vykon topeni, ktery pravidla mereni pri udrzovani bloku na
+#  60 C (kontrola: energeticka bilance vzduchu sum(m_dot * cp * (T_out - T_inf))). Sroub M5 (zony hb_bolt_*) ma
+#  povrch s teplotou bloku; teplo kazde teple zony zvlast (q_zones) - vedeni oceli se zapocita rovnici zebra
+#  pri vyhodnoceni.
+#  Vystup ve slozce results/: summary.json, slice_<rez>_<pripad>.csv, volume_<pripad>.csv, hotend_<pripad>.csv
 #  Kazdy krok vypisuje ">> ...". Nastaveni, ktera se nepovedla, jsou oznacena "POZOR".
 # =====================================================================
 #@@PARAMS@@
@@ -20,7 +26,9 @@ import time
 T0 = time.time()
 PROBLEMS = []
 TRANSIENT = dict({"mode": "off"}, **(globals().get("TRANSIENT") or {}))
-SUMMARY = {"case": CASE, "params": {"air": AIR, "turb": TURB, "iter": ITER, "a_ref_m2": A_REF, "transient": TRANSIENT},
+THERMAL = dict({"t_inf": 293.15, "t_hot": 333.15, "hot": [], "obstacles": []}, **(globals().get("THERMAL") or {}))
+SUMMARY = {"case": CASE, "params": {"air": AIR, "turb": TURB, "iter": ITER, "a_ref_m2": A_REF, "transient": TRANSIENT,
+                                    "thermal": THERMAL},
            "cases": [], "warnings": PROBLEMS}
 os.makedirs("results", exist_ok=True)
 
@@ -216,6 +224,14 @@ for zs in OUT_Z.values():
         retype(z, "pressure-outlet")
 SUMMARY["inlets"] = IN_Z
 SUMMARY["outlets"] = OUT_Z
+HOT_Z = [z for n in THERMAL["hot"] for z in zones_for(n)]
+OBST_Z = [z for n in THERMAL["obstacles"] for z in zones_for(n)]
+ENERGY = bool(THERMAL["hot"])
+if THERMAL["hot"] and not HOT_Z:
+    stop("hotend nema v siti zonu (%s) - prenos tepla nejde spocitat" % THERMAL["hot"])
+SUMMARY["hot_zones"] = HOT_Z
+SUMMARY["obstacle_zones"] = OBST_Z
+log("Hotend: %s | prekazky: %s" % (HOT_Z, OBST_Z))
 
 # ======================= 2) MODEL A VZDUCH ===========================
 log("FAZE: Nastaveni solveru")
@@ -225,6 +241,20 @@ kw = child(viscous, "k_omega_model")
 if kw is not None:
     set_choice(kw, ["sst"], "k-omega varianta")
 log("Model: %s" % state(child(viscous, "model")))
+if ENERGY:
+    energy = path("setup", "models", "energy")
+    ok = False
+    for attempt in (lambda: setattr(energy, "enabled", True), lambda: child(energy, "enabled").set_state(True),
+                    lambda: energy.set_state({"enabled": True})):
+        try:
+            attempt()
+            ok = True
+            break
+        except Exception:
+            pass
+    if not ok:
+        stop("energeticka rovnice se nezapnula (%s)" % state(energy))
+    log("Energeticka rovnice: %s" % state(energy))
 air = None
 fluids = path("setup", "materials", "fluid")
 try:
@@ -232,7 +262,10 @@ try:
 except Exception:
     warn("material tekutiny nenalezen")
 if air is not None:
-    for prop, val in (("density", AIR["density"]), ("viscosity", AIR["viscosity"])):
+    props = [("density", AIR["density"]), ("viscosity", AIR["viscosity"])]
+    if ENERGY:
+        props += [("specific_heat", AIR.get("cp", 1006.43)), ("thermal_conductivity", AIR.get("k", 0.0262))]
+    for prop, val in props:
         obj = child(air, prop)
         try:
             obj.set_state({"option": "constant", "value": val})
@@ -297,6 +330,9 @@ def set_inlet(z, p0, p_init):
     if dsm is not None:
         set_choice(dsm, ["Normal to Boundary"], z + " smer")
     set_turb(child(pi, "turbulence"), z)
+    if ENERGY:
+        th = child(pi, "thermal") or pi
+        set_value(child(th, "total_temperature", "t0", "temperature"), THERMAL["t_inf"], z + " teplota vstupu")
 
 
 def set_outlet(z, p):
@@ -304,6 +340,28 @@ def set_outlet(z, p):
     mom = child(po, "momentum") or po
     set_value(child(mom, "gauge_pressure", "p"), p, z + " staticky pretlak")
     set_turb(child(po, "turbulence"), z)
+    if ENERGY:
+        th = child(po, "thermal") or po
+        set_value(child(th, "backflow_total_temperature", "t0", "total_temperature"), THERMAL["t_inf"],
+                  z + " teplota zpetneho proudu")
+
+
+def set_hot_walls():
+    """Hotend: stena s pevnou teplotou THERMAL["t_hot"] (ostatni steny zustavaji adiabaticke)."""
+    walls = child(bc, "wall")
+    for z in HOT_Z:
+        w = None
+        try:
+            w = walls[z]
+        except Exception as e:
+            stop("stena hotendu %s nenalezena (%s)" % (z, e))
+        th = child(w, "thermal") or w
+        ok = set_choice(child(th, "thermal_condition", "thermal_bc", "thermal_conditions"), ["Temperature"],
+                        z + " tepelna podminka")
+        ok = set_value(child(th, "temperature", "t"), THERMAL["t_hot"], z + " teplota steny") and ok
+        if not ok:
+            stop("teplota hotendu %s se nenastavila (%s)" % (z, str(state(th))[:300]))
+        log("Tepla stena %s: %.2f K" % (z, THERMAL["t_hot"]))
 
 
 # ======================= 5) VYHODNOCENI ============================
@@ -320,6 +378,13 @@ def _query(kind, zones, field=None):
         if kind == "area":
             res = SI.get_area(surface_names=list(zones))
             return float(sum(res.values()))
+        if kind == "mw":                           # hmotnostne vazeny prumer (teplota na hranici)
+            res = SI.get_mass_weighted_avg(surface_names=list(zones), report_of=field)
+            if len(res) == 1:
+                return float(list(res.values())[0])
+            mf = SI.get_mass_flow_rate(surface_names=list(zones))
+            tot = sum(abs(v) for v in mf.values())
+            return float(sum(res[z] * abs(mf[z]) for z in res) / tot) if tot else None
         res = SI.get_area_weighted_avg(surface_names=list(zones), report_of=field)
         if len(res) == 1:
             return float(list(res.values())[0])
@@ -368,6 +433,8 @@ def compute(names):
 
 KINDS = (("mdot", "surface-massflowrate", None), ("p0", "surface-areaavg", "total-pressure"),
          ("ps", "surface-areaavg", "pressure"), ("vel", "surface-areaavg", "velocity-magnitude"))
+if ENERGY:
+    KINDS = KINDS + (("t", "surface-massavg", "temperature"),)
 BOUNDS = list(IN_Z.items()) + list(OUT_Z.items())
 USE_QUERY = [None]
 REPORTS = {}
@@ -399,7 +466,7 @@ def flows(full=False):
             d = {"mdot": _query("mdot", zs)}
             if full:
                 for kind, _rt, field in KINDS[1:]:
-                    d[kind] = _query("avg", zs, field)
+                    d[kind] = _query("mw" if kind == "t" else "avg", zs, field)
             res[n] = {k: v for k, v in d.items() if v is not None}
         return res
     vals = compute([rn for (n, kind), rn in REPORTS.items() if full or kind == "mdot"])
@@ -407,6 +474,102 @@ def flows(full=False):
         if rn in vals:
             res.setdefault(n, {})[kind] = vals[rn]
     return res
+
+
+HEAT_MODE = [None]
+
+
+def heat():
+    """Teplo odvedene z hotendu do vzduchu [W] (kladne = blok chladi): integral celkoveho tepelneho toku stenou
+    hotendu. Nejde-li dotaz, report definice typu flux. None bez hotendu."""
+    if not HOT_Z:
+        return None
+    if HEAT_MODE[0] in (None, "query"):
+        try:
+            res = SI.get_area_weighted_avg(surface_names=list(HOT_Z), report_of="heat-flux")
+            ar = SI.get_area(surface_names=list(HOT_Z))
+            q = float(sum(res[z] * ar[z] for z in res))
+            HEAT_MODE[0] = "query"
+            return q
+        except Exception as e:
+            if HEAT_MODE[0] == "query":
+                warn("dotaz na teplo hotendu selhal (%s)" % e)
+            HEAT_MODE[0] = "report"
+    if "q-hot" not in REPORTS.values():
+        fx = child(RD, "flux")
+        try:
+            fx["q-hot"] = {"report_type": "flux-heattransfer", "boundaries": list(HOT_Z)}
+            REPORTS[("hotend", "q")] = "q-hot"
+        except Exception as e:
+            warn("report tepla hotendu nejde vytvorit (%s)" % e)
+            return None
+    return compute(["q-hot"]).get("q-hot")
+
+
+def hot_area():
+    a = _query("area", HOT_Z) if HOT_Z else None
+    return a
+
+
+def heat_zones():
+    """Teplo [W] a plocha [m2] kazde teple zony zvlast (hotend, casti sroubu): ({jmeno: Q}, {jmeno: A})."""
+    q, a = {}, {}
+    for n in THERMAL["hot"]:
+        zs = zones_for(n)
+        if not zs:
+            continue
+        try:
+            res = SI.get_area_weighted_avg(surface_names=list(zs), report_of="heat-flux")
+            ar = SI.get_area(surface_names=list(zs))
+            q[n] = abs(float(sum(res[z] * ar[z] for z in res)))
+            a[n] = float(sum(ar.values()))
+        except Exception as e:
+            if not q:
+                warn("teplo po zonach nejde zjistit (%s)" % e)
+            return {}, {}
+    return q, a
+
+
+def air_heat(fl):
+    """Teplo, ktere vzduch odnese hranicemi [W]: -sum(m_dot * cp * (T - T_inf)) (m_dot kladny dovnitr)."""
+    cp = AIR.get("cp", 1006.43)
+    q, ok = 0.0, False
+    for n, d in fl.items():
+        if "mdot" in d and "t" in d:
+            q -= d["mdot"] * cp * (d["t"] - THERMAL["t_inf"])
+            ok = True
+    return q if ok else None
+
+
+def wall_yplus():
+    """Kontrola mezni vrstvy: y+ prvni bunky (plosny prumer a maximum) po skupinach sten. Pro prestup tepla
+    z hotendu ma byt kolem 1 (do ~3), na prekazkach bez mezni vrstvy vychazi vic."""
+    walls = [z for z, t in zone_type.items() if t == "wall"]
+    groups = {"hotend": HOT_Z, "prekazky": OBST_Z,
+              "heatbox": [z for z in walls if z.startswith("heatbox")],
+              "kanaly": [z for z in walls if z.startswith("wall_")]}
+    out = {}
+    for g, zs in groups.items():
+        if not zs:
+            continue
+        d = {}
+        try:
+            res = SI.get_area_weighted_avg(surface_names=list(zs), report_of="y-plus")
+            ar = SI.get_area(surface_names=list(zs))
+            tot = sum(ar.values())
+            d["avg"] = float(sum(res[z] * ar[z] for z in res) / tot) if tot else None
+        except Exception as e:
+            d["err"] = str(e)[:120]
+        try:
+            res = SI.get_facet_max(surface_names=list(zs), report_of="y-plus")
+            d["max"] = float(max(res.values()))
+        except Exception as e:
+            d.setdefault("err", str(e)[:120])
+        out[g] = d
+    log("y+ steny: %s" % ", ".join("%s prumer %s max %s" % (g, "%.2f" % d["avg"] if d.get("avg") is not None else "-",
+                                                             "%.2f" % d["max"] if d.get("max") is not None else "-")
+                                    for g, d in out.items()))
+    return out
 
 
 def check_scale():
@@ -575,6 +738,11 @@ FIELDS = ["velocity-magnitude", "x-velocity", "y-velocity", "z-velocity", "press
 VOL_FIELDS = ["x-velocity", "y-velocity", "z-velocity"]
 FIELDS_MEAN = ["mean-velocity-magnitude", "mean-x-velocity", "mean-y-velocity", "mean-z-velocity", "mean-pressure",
                "total-pressure", "turb-kinetic-energy"]     # celkovy tlak se dopocte z prumeru (demean_csv)
+HOT_FIELDS = ["heat-flux", "y-plus"]                         # povrch hotendu: kde blok odevzdava teplo
+if ENERGY:
+    FIELDS = FIELDS + ["temperature"]
+    VOL_FIELDS = VOL_FIELDS + ["temperature"]
+    FIELDS_MEAN = FIELDS_MEAN + ["mean-temperature"]
 
 
 def export_ascii(fname, surfaces, fields=None, location="node"):
@@ -715,15 +883,26 @@ def run_transient(mdot):
         if k % every == 0:
             log("  nabeh %d/%d: t = %.4f s, prutok %.6g kg/s" % (k + 1, n_spin, t, hist[-1][1]))
     sampled = sampling(True)
-    acc, cnt, series = {}, 0, []
+    acc, cnt, series, qs, qa, qz, nz = {}, 0, [], [], [], {}, 0
     for k in range(n_win):
         if not time_steps(1, inner):
             return None
         t += dt
         fl = flows(full=True)
         mi = total_in(fl)
-        hist.append([round(t, 6), mi, total_out(fl)])
+        q = heat()
+        hist.append([round(t, 6), mi, total_out(fl)] + ([q] if q is not None else []))
         series.append(mi)
+        if q is not None:
+            qs.append(abs(q))
+            a = air_heat(fl)
+            if a is not None:
+                qa.append(a)
+            zq = heat_zones()[0] if len(THERMAL["hot"]) > 1 else {}
+            if zq:
+                nz += 1
+                for n, v in zq.items():
+                    qz[n] = qz.get(n, 0.0) + v
         for n, d in fl.items():
             for kk, v in d.items():
                 acc.setdefault(n, {}).setdefault(kk, 0.0)
@@ -740,7 +919,16 @@ def run_transient(mdot):
     drift = abs(sum(series[:half]) / max(half, 1) - sum(series[half:]) / max(len(series) - half, 1)) / m if m else None
     band = (srt[int(0.95 * (len(srt) - 1))] - srt[int(0.05 * (len(srt) - 1))]) / m if m else None
     step = max(1, len(hist) // 400)
-    return {"mdot_avg": m, "boundaries": mean, "osc": band, "drift": drift, "dt": dt, "tau": tau,
+    qd = None
+    if qs:
+        qm = sum(qs) / len(qs)
+        hq = len(qs) // 2
+        q_srt = sorted(qs)
+        qd = {"q_hot": qm, "q_air": (sum(qa) / len(qa)) if qa else None,
+              "q_osc": (q_srt[int(0.95 * (len(qs) - 1))] - q_srt[int(0.05 * (len(qs) - 1))]) / qm if qm else None,
+              "q_drift": abs(sum(qs[:hq]) / max(hq, 1) - sum(qs[hq:]) / max(len(qs) - hq, 1)) / qm if qm else None,
+              "q_zones": {n: v / nz for n, v in qz.items()} if nz else None}
+    return {"mdot_avg": m, "boundaries": mean, "osc": band, "drift": drift, "dt": dt, "tau": tau, "heat": qd,
             "volume_m3": vol, "steps": n_spin + n_win, "spinup_steps": n_spin, "window_steps": n_win,
             "inner": inner, "time": round(t, 6), "sampled": sampled, "history": hist[::step]}
 
@@ -788,26 +976,44 @@ for case in CASES:
         for z in zs:
             set_outlet(z, pout.get(n, 0.0))
     if first:
+        if ENERGY:
+            set_hot_walls()
         initialize()
         ensure_mode()
         if check_scale():
             initialize()
         make_slices()
         first = False
-    hist, it, conv = [], 0, False
+    hist, it, conv, flow_ok = [], 0, False, False
     while it < ITER["max"]:
         if not iterate(ITER["check"]):
             break
         it += ITER["check"]
         fl = flows()
         mi, mo = total_in(fl), total_out(fl)
-        hist.append([it, mi, mo])
-        log("  iterace %d: prutok vstup %.6g kg/s, vystup %.6g kg/s" % (it, mi, mo))
+        q = heat() if ENERGY else None
+        hist.append([it, mi, mo] + ([abs(q)] if q is not None else []))
+        log("  iterace %d: prutok vstup %.6g kg/s, vystup %.6g kg/s%s"
+            % (it, mi, mo, (", teplo hotendu %.4g W" % abs(q)) if q is not None else ""))
         if it >= ITER["min"] and len(hist) >= 4 and mi > 0:
             last = [h[1] for h in hist[-4:]]
             change = (max(last) - min(last)) / mi
             imb = abs(mi - mo) / mi
-            if change < ITER["tol"] and imb < ITER["imbalance"]:
+            flow_ok = change < ITER["tol"] and imb < ITER["imbalance"]
+            ok_q = True                  # bez dotazu na teplo (heat() hlasi POZOR) se ceka jen na prutok
+            if ENERGY and q is not None:
+                lq = [h[3] for h in hist[-4:] if len(h) > 3]
+                qq = abs(q)
+                ok_q = len(lq) == 4 and qq > 0 and (max(lq) - min(lq)) / qq < ITER.get("tol_q", 5e-3)
+                if ok_q and flow_ok:
+                    # energeticka bilance: teplo z hotendu = teplo, ktere vzduch odnese; po 2x min. iteraci uz jen
+                    # zapis (pri zpetnem proudeni ve vystupu je hmotnostne vazena teplota jen priblizna)
+                    qa = air_heat(flows(full=True))
+                    if qa is not None and abs(qa - qq) / qq >= ITER.get("energy_imbalance", 0.02) \
+                            and it < 2 * ITER["min"]:
+                        ok_q = False
+                        log("  energeticka bilance: hotend %.4g W, vzduch %.4g W - jeste ne" % (qq, qa))
+            if flow_ok and ok_q:
                 conv = True
                 break
     fl = flows(full=True)
@@ -815,10 +1021,24 @@ for case in CASES:
     mavg = sum(tail) / len(tail) if tail else None
     osc = (max(tail) - min(tail)) / mavg if tail and mavg else None
     res = {"name": case["name"], "mdot_avg": mavg, "mdot_osc": osc, "v": case["v"], "q": case["q"], "p0_in": case["p0_in"], "p_out": pout,
-           "iterations": it, "converged": conv, "boundaries": fl, "history": hist, "mode": "steady",
-           "seconds": round(time.time() - t_case, 1)}
+           "iterations": it, "converged": conv, "flow_converged": flow_ok, "boundaries": fl, "history": hist,
+           "mode": "steady", "seconds": round(time.time() - t_case, 1)}
+    if ENERGY:
+        tq = [h[3] for h in hist[-int(ITER.get("avg", 4)):] if len(h) > 3]
+        q_raw = heat()
+        qz, az = heat_zones()
+        res["thermal"] = {"q_hot": (sum(tq) / len(tq)) if tq else (abs(q_raw) if q_raw is not None else None),
+                          "q_hot_raw": q_raw, "q_air": air_heat(fl), "area_hot_m2": hot_area(),
+                          "q_zones": qz, "area_zones": az,
+                          "t_inf": THERMAL["t_inf"], "t_hot": THERMAL["t_hot"],
+                          "q_osc": ((max(tq) - min(tq)) / (sum(tq) / len(tq))) if tq and sum(tq) > 0 else None,
+                          "mode": "steady"}
+        log("Pripad %s: teplo teplych sten %.4g W (%s), ve vzduchu %s W"
+            % (case["name"], res["thermal"]["q_hot"] or 0.0,
+               ", ".join("%s %.4g" % kv for kv in sorted(qz.items())), res["thermal"]["q_air"]))
     log("Pripad %s: %s po %d iteracich" % (case["name"], "ustaleno" if conv else "NEUSTALENO", it))
-    why = transient_reasons(conv, fl)
+    # nestacionarni dopocet jen kvuli proudeni (ustalene proudeni s neustalenym teplem dopocet nespravi)
+    why = transient_reasons(conv or flow_ok, fl)
     tr = None
     if why:
         log("FAZE: Nestacionarni dopocet %s (%s)" % (case["name"], ", ".join(why)))
@@ -827,9 +1047,19 @@ for case in CASES:
             warn("%s: nestacionarni dopocet se nepovedl - vysledky jsou z ustaleneho vypoctu" % case["name"])
         else:
             res["steady"] = {"mdot_avg": mavg, "mdot_osc": osc, "converged": conv, "iterations": it, "boundaries": fl}
+            if res.get("thermal"):
+                res["steady"]["thermal"] = dict(res["thermal"])
             res.update({"mode": "transient", "reasons": why, "mdot_avg": tr["mdot_avg"], "mdot_osc": tr["osc"],
                         "boundaries": tr["boundaries"], "converged": tr["drift"] is not None and tr["drift"] < 0.02,
                         "transient": {k: v for k, v in tr.items() if k != "boundaries"}})
+            if res.get("thermal") and tr.get("heat"):
+                h = tr["heat"]
+                res["thermal"].update({"q_hot": h["q_hot"], "q_air": h["q_air"], "q_osc": h["q_osc"],
+                                       "q_drift": h["q_drift"], "mode": "transient"})
+                if h.get("q_zones"):
+                    res["thermal"]["q_zones"] = h["q_zones"]
+                log("Pripad %s: teplo hotendu prumer v case %.4g W (ustalene %.4g W)"
+                    % (case["name"], h["q_hot"], res["steady"]["thermal"].get("q_hot") or 0.0))
             log("Pripad %s: prumer v case %.6g kg/s (ustalene %.6g), drift %.2f %%, pasmo %.2f %%"
                 % (case["name"], tr["mdot_avg"], mavg or 0.0, 100 * (tr["drift"] or 0), 100 * (tr["osc"] or 0)))
         res["seconds"] = round(time.time() - t_case, 1)
@@ -843,6 +1073,10 @@ for case in CASES:
             files.append(os.path.basename(fn))
         elif export_ascii(fn, [s]):
             files.append(os.path.basename(fn))
+    if HOT_Z:                                # mapa tepelneho toku po povrchu hotendu (okamzita hodnota)
+        fn = os.path.abspath(os.path.join("results", "hotend_%s.csv" % case["name"]))
+        if export_ascii(fn, list(HOT_Z), HOT_FIELDS):
+            files.append(os.path.basename(fn))
     if EXPORT_VOLUME:
         iz = interior_zones()
         fn = os.path.abspath(os.path.join("results", "volume_%s.csv" % case["name"]))
@@ -853,6 +1087,10 @@ for case in CASES:
             files.append(os.path.basename(fn))
         elif not iz:
             warn("vnitrni zona site nenalezena - objemova data se neexportuji")
+    try:
+        res["yplus"] = wall_yplus()
+    except Exception as e:
+        warn("y+ sten nejde zjistit (%s)" % e)
     res["fields"] = "mean" if means else "instant"
     res["files"] = files
     if tr is not None:                       # dalsi rychlost zase ustalene (z tohoto pole)

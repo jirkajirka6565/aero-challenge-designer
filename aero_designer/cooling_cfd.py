@@ -5,7 +5,9 @@ outlet_* má vlastní statický přetlak (Cp · q∞, nebo pevná hodnota v Pa).
 Δp = p0 - p_out a závisí na odporu soustavy – to je to, co se porovnává. Případ = rychlost.
 
 Heatbox jde do CFD jako čistá uzavřená skořepina (cfd_heatbox): otvory jen tam, kam vede kanál,
-nepoužité otvory zavřené, dno rovné.
+nepoužité otvory a otvory pro dráty zavřené. Uvnitř je hotend (blok 60 °C) a dráty se šroubem (adiabatické
+překážky). Počítá se i energetická rovnice: hlavní výsledek je teplo odvedené z hotendu (výkon topení, který
+pravidla soutěže měří při udržování bloku na 60 °C).
 
 Souřadnice mm, x podélně (příď = -x), y příčně, z nahoru.
 """
@@ -20,6 +22,10 @@ SPEEDS = (25.0, 35.0, 45.0)
 P_ATM = 101325.0
 R_AIR = 287.05
 MU_AIR = 1.81e-5
+CP_AIR = 1006.43         # měrné teplo vzduchu [J/(kg·K)]
+T_HOT = 60.0             # teplota hliníkového bloku hotendu podle pravidel [°C]
+# tepelná vodivost šroubu M5 [W/(m·K)]: ocel (ISO 4017, třída 8.8) ~45, nerez A2 ~16, 0 = šroub nevede (adiabatický)
+BOLT_K = {"ocel": 45.0, "nerez": 16.0, "adiabaticky": 0.0}
 CAP_INSET = 0.6          # záslepka kanálu musí být celá aspoň takhle hluboko pod povrchem karoserie [mm]
 A_REF = np.pi * 8.0 ** 2  # referenční plocha pro součinitel ztrát: otvor heatboxu Ø16 [mm²]
 PORT_TOL = 0.3           # povolená odchylka průřezu kanálu od otvoru heatboxu [mm]
@@ -37,6 +43,8 @@ def default_setup():
     return {
         "speeds": list(SPEEDS),
         "air_T": 20.0,
+        "hot_T": T_HOT,           # teplota bloku hotendu (pravidla: regulace na 60 °C)
+        "bolt": "ocel",           # materiál šroubu M5 (vede teplo z bloku jako žebro), viz BOLT_K
         "inlet": {"type": "total", "cp0": 1.0},
         "outlets": {},            # zóna výstupu -> {"type": "cp"|"p", "value": float}
         # nestacionární dopočet s průměrováním: "off" | "auto" (neustálené, nesouměrné, výstup nasává) | "always";
@@ -48,7 +56,7 @@ def default_setup():
 def merged_setup(s):
     d = default_setup()
     if isinstance(s, dict):
-        for k in ("speeds", "air_T"):
+        for k in ("speeds", "air_T", "hot_T", "bolt"):
             if k in s:
                 d[k] = s[k]
         if isinstance(s.get("outlets"), dict):
@@ -64,6 +72,28 @@ def merged_setup(s):
 
 def rho(T):
     return P_ATM / (R_AIR * (T + 273.15))
+
+
+def air_mu(T):
+    """Dynamická viskozita vzduchu [Pa·s] při T [°C] (Sutherland)."""
+    Tk = T + 273.15
+    return 1.716e-5 * (Tk / 273.15) ** 1.5 * (273.15 + 110.4) / (Tk + 110.4)
+
+
+def air_k(T):
+    """Tepelná vodivost vzduchu [W/(m·K)] při T [°C] (Sutherlandův tvar, 0 °C: 0,0241)."""
+    Tk = T + 273.15
+    return 0.0241 * (Tk / 273.15) ** 1.5 * (273.15 + 194.0) / (Tk + 194.0)
+
+
+def air_props(setup):
+    """Konstantní vlastnosti vzduchu pro výpočet s přenosem tepla: hustota při teplotě nabíhajícího vzduchu
+    (tlaky, průtok), viskozita a vodivost při teplotě filmu (T∞ + T_bloku) / 2 (přestup tepla u hotendu)."""
+    s = merged_setup(setup)
+    t_inf, t_hot = float(s["air_T"]), float(s["hot_T"])
+    t_film = 0.5 * (t_inf + t_hot)
+    return {"density": rho(t_inf), "viscosity": air_mu(t_film), "cp": CP_AIR, "k": air_k(t_film),
+            "t_inf": t_inf, "t_hot": t_hot, "t_film": t_film}
 
 
 def outlet_bc(setup, zone):
@@ -639,6 +669,12 @@ def build_geometry(design, platform, progress=None, cancel=None):
         geo["hb_inner"] = None if inner is None else hpose.aabb(np.asarray(inner[0], float),
                                                                 np.asarray(inner[1], float))
         geo["hb_holes"] = nh
+        geo["hb_parts"] = cfd_heatbox.inner_parts(design, platform)
+        geo["bolt_fins"] = cfd_heatbox.bolt_fins(design, platform)
+        if not any(z == "hotend" for z, _ in geo["hb_parts"]):
+            geo["warnings"].append("Heatbox nemá hotend – tepelný výpočet nemá zdroj tepla.")
+        elif nh == 0:
+            geo["warnings"].append("Do heatboxu nevede žádný kanál – hotend se neochladí.")
         if inner is not None:               # vlastní osy dutiny (řezy a jejich zobrazení u otočeného heatboxu)
             lo, hi = np.asarray(inner[0], float), np.asarray(inner[1], float)
             geo["hb_frame"] = {"center": [float(v) for v in hpose.apply((lo + hi) / 2)],
@@ -697,7 +733,14 @@ def export_package(design, platform, setup, folder, title="soustava", progress=N
         files[fn] = ("vstup" if role == "inlet" else "výstup") + " kanálu, %.1f mm²" % area
     if geo.get("heatbox") is not None:
         _save(geo["heatbox"], os.path.join(gdir, "heatbox.stl"))
-        files["heatbox.stl"] = "heatbox – uzavřená skořepina, otvory jen u kanálů (wall)"
+        files["heatbox.stl"] = "heatbox – uzavřená skořepina, otvory jen u kanálů (wall, adiabatická)"
+    for zone, poly in geo.get("hb_parts") or []:
+        _save(poly, os.path.join(gdir, zone + ".stl"))
+        files[zone + ".stl"] = {"hotend": "hotend – blok s patronou a snímačem (wall, %g °C)" % s["hot_T"],
+                                "hb_wires": "dráty a trubičky v heatboxu (wall, adiabatická)",
+                                "hb_bolt_top": "šroub M5 nad blokem (wall, teplota bloku; vedení oceli rovnicí žebra)",
+                                "hb_bolt_bot": "šroub M5 pod blokem (wall, teplota bloku; vedení oceli rovnicí žebra)",
+                                "hb_bolt": "šroub M5 v heatboxu (wall)"}.get(zone, zone)
 
     zones = [b["zone"] for b in bounds if b["role"] == "outlet"]
     cs = cases(s, zones)
@@ -710,7 +753,7 @@ def export_package(design, platform, setup, folder, title="soustava", progress=N
                         + ["%.1f" % c["p_out"][z] for z in zones]
                         + ["%.1f" % c["dp"][z] for z in zones])
     meta = {"title": title, "units": "mm (STL) – při importu měřítko 0.001", "setup": s,
-            "air": {"T_C": s["air_T"], "rho": rho(float(s["air_T"])), "mu": MU_AIR},
+            "air": air_props(s),
             "boundaries": bounds, "files": files, "cases": cs, "warnings": geo.get("warnings", []),
             "channels": system_summary(design)}
     with open(os.path.join(folder, "setup.json"), "w", encoding="utf-8") as f:
@@ -723,15 +766,26 @@ def export_package(design, platform, setup, folder, title="soustava", progress=N
 
 def readme(title, s, cs, files, bounds, warnings=()):
     L = ["CFD chladicí soustavy – %s" % title, "=" * 60, "",
-         "Vnitřní proudění: kanály + heatbox. Jednotky geometrie mm (při importu měřítko 0.001).",
-         "Vzduch: %.1f °C, rho = %.4f kg/m3, mu = %.3g Pa·s, nestlačitelně, k-omega SST." % (
-             s["air_T"], rho(float(s["air_T"])), MU_AIR), "",
+         "Vnitřní proudění s přenosem tepla: kanály + heatbox s hotendem. Jednotky geometrie mm (při importu "
+         "měřítko 0.001).",
+         "Vzduch: %.1f °C, rho = %.4f kg/m3 (při T∞), mu = %.3g Pa·s, lambda = %.4f W/(m·K) (při teplotě filmu "
+         "%.0f °C), cp = %.1f J/(kg·K), nestlačitelně, k-omega SST + energetická rovnice." % (
+             s["air_T"], air_props(s)["density"], air_props(s)["viscosity"], air_props(s)["k"],
+             air_props(s)["t_film"], CP_AIR), "",
          "Okrajové podmínky:",
          "- inlet_*.stl:  pressure-inlet, celkový přetlak p0_vstup = Cp0 · q∞ (náporový tlak), Cp0 = %g"
          % float(s["inlet"].get("cp0", 1.0)),
-         "- outlet_*.stl: pressure-outlet, statický přetlak podle tabulky níže (každý výstup zvlášť)",
-         "- wall_*.stl, heatbox.stl: wall; materiálový bod uvnitř kanálu (Fault-tolerant meshing)",
-         "- heatbox.stl je uzavřená skořepina: otvory jen tam, kam vede kanál, nepoužité otvory zavřené, dno rovné",
+         "  a celková teplota T∞",
+         "- outlet_*.stl: pressure-outlet, statický přetlak podle tabulky níže (každý výstup zvlášť), zpětný proud T∞",
+         "- hotend.stl: wall s pevnou teplotou %g °C (blok s patronou a snímačem; jemná síť a mezní vrstva y+ ~ 1)"
+         % float(s["hot_T"]),
+         "- hb_wires.stl: adiabatické překážky (dráty, trubičky; bez mezní vrstvy)",
+         "- hb_bolt_top.stl, hb_bolt_bot.stl: šroub M5 nad / pod blokem, wall s teplotou bloku; vedení tepla ocelí",
+         "  (žebro) se započítá z výsledku: Q_šroub = η · Q_izoterm., η = tanh(m·Lc) / (m·Lc), m = sqrt(h·P / (k·A_c))",
+         "- wall_*.stl, heatbox.stl: wall, adiabatická; materiálový bod v dutině heatboxu mimo hotend (Fault-tolerant "
+         "meshing)",
+         "- heatbox.stl je uzavřená skořepina: otvory jen tam, kam vede kanál, nepoužité otvory i otvory pro dráty "
+         "zavřené, dno rovné",
          "- konce typu výřez končí přesně na ploše karoserie (vstup/výstup je šikmý řez jako na autě),",
          "  hrdlo a NACA kolmou záslepkou v otvoru", ""]
     L += ["Okraje kanálů:"]
@@ -752,6 +806,7 @@ def readme(title, s, cs, files, bounds, warnings=()):
           "- součinitel ztrát soustavy K = Δp / (½·rho·u²), u = ṁ / (rho·A_ref), A_ref = %.1f mm² (otvor Ø16)" % A_REF,
           "  – K závisí na rychlosti jen málo (Reynoldsovo číslo); srovnává tvar soustavy nezávisle na tom,",
           "  z jakého místa karoserie bere a kam vypouští vzduch: ṁ = rho·A_ref·sqrt(2·Δp / (rho·K))",
-          "- průtok heatboxem, rychlost a rozložení proudu kolem ohřívače / bodu měření (řez středem heatboxu)",
-          "- s ohřívačem 60 °C: tepelný tok [W]"]
+          "- teplo odvedené z hotendu Q [W] (integrál tepelného toku stěnou hotend) = výkon topení, který pravidla",
+          "  měří při udržování bloku na teplotě; kontrola: ṁ·cp·(T_výstup − T∞) ≈ Q",
+          "- G = Q / (T_bloku − T∞) [W/K], účinnost ε = Q / (ṁ·cp·(T_bloku − T∞)), rozložení tepelného toku po hotendu"]
     return "\n".join(L) + "\n"

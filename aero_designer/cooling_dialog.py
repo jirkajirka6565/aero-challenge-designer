@@ -152,8 +152,9 @@ class CoolingPreview(QWidget):
         h = QHBoxLayout(bar)
         h.setContentsMargins(10, 6, 10, 6)
         h.setSpacing(12)
-        for col, lab in ((K["acc"], "vstup"), (K["amber"], "výstup"), (SEL_COLOR, "vybraný výstup"),
-                         (K["chan"], "stěna kanálu"), (K["heat"], "heatbox")):
+        for col, lab in ((K["acc"], "vstup"), (K["amber"], "výstup"), (SEL_COLOR, "vybraný"),
+                         (K["chan"], "kanál"), (K["heat"], "heatbox"),
+                         ("#E0532F", "hotend"), ("#4F78B0", "dráty"), ("#A3ABA6", "šroub")):
             d = QLabel()
             d.setStyleSheet("color: %s; background: transparent;" % K["muted"])
             d.setTextFormat(Qt.RichText)
@@ -195,7 +196,9 @@ class CoolingPreview(QWidget):
         p.clear_actors()
         kw = dict(smooth_shading=True, specular=0.25, specular_power=25, pickable=False)
         if geo.get("heatbox") is not None:
-            p.add_mesh(geo["heatbox"], color=K["heat"], opacity=0.7, **kw)
+            p.add_mesh(geo["heatbox"], color=K["heat"], opacity=0.45, **kw)
+        for zone, poly in geo.get("hb_parts") or []:     # hotend (60 °C) a adiabatické překážky uvnitř
+            p.add_mesh(poly, color={"hotend": "#E0532F", "hb_wires": "#4F78B0"}.get(zone, "#A3ABA6"), **kw)
         for _name, _mirror, w in geo["walls"].values():
             p.add_mesh(w, color=K["chan"], opacity=1.0, **kw)
         self.out_actors, self.out_centers = {}, {}
@@ -292,6 +295,7 @@ class SetupTab(QWidget):
     """Nastavení dávky: seznam návrhů s kanály (zaškrtnuté jdou do dávky), 3D náhled vybraného návrhu,
     společné podmínky (rychlosti, vzduch, Cp0 vstupu) a tlaky výstupů vybraného návrhu."""
     changed = Signal()
+    rerunRequested = Signal()          # přepočítat stažené výsledky s novým heatboxem (řeší záložka Odeslání)
     _geoReady = Signal(str, object)
 
     def __init__(self, ctrl, parent=None):
@@ -348,6 +352,16 @@ class SetupTab(QWidget):
         ib.addWidget(self.import_btn)
         ib.addStretch(1)
         lv.addLayout(ib)
+        rb = QHBoxLayout()
+        rb.setContentsMargins(12, 2, 12, 0)
+        self.rerun_btn = QPushButton("Přepočítat s novým heatboxem…")
+        self.rerun_btn.setToolTip("Ze stažených výsledků starších dávek vezme uloženou geometrii kanálů, starý "
+                                  "heatbox nahradí novým (hotend, dráty, šroub) a spustí tepelný výpočet jako novou "
+                                  "dávku – stačí vybrat návrhy, rychlosti, síť a uzly.")
+        self.rerun_btn.clicked.connect(self.rerunRequested.emit)
+        rb.addWidget(self.rerun_btn)
+        rb.addStretch(1)
+        lv.addLayout(rb)
         root.addWidget(left)
         root.addWidget(_vline())
 
@@ -418,6 +432,40 @@ class SetupTab(QWidget):
         self.q_label.setFont(mono_font(8.5))
         self.q_label.setStyleSheet("color: %s;" % K["muted"])
         lcol.addWidget(self.q_label)
+        lcol.addWidget(_section("Hotend – přenos tepla"))
+        hh = QHBoxLayout()
+        self.hot_T = QDoubleSpinBox()
+        self.hot_T.setRange(30.0, 150.0)
+        self.hot_T.setDecimals(1)
+        self.hot_T.setSuffix(" °C")
+        self.hot_T.setFixedWidth(96)
+        self.hot_T.setValue(float(s["hot_T"]))
+        self.hot_T.setToolTip("Teplota hliníkového bloku hotendu. Pravidla měří výkon topení potřebný k udržení "
+                              "bloku na 60 °C – výsledkem výpočtu je právě tento výkon (odvedené teplo).")
+        self.hot_label = QLabel()
+        self.hot_label.setFont(mono_font(8.5))
+        self.hot_label.setStyleSheet("color: %s;" % K["muted"])
+        hh.addWidget(QLabel("blok"))
+        hh.addWidget(self.hot_T)
+        hh.addWidget(self.hot_label, 1)
+        lcol.addLayout(hh)
+        bh = QHBoxLayout()
+        self.bolt = QComboBox()
+        for key, lab in (("ocel", "ocelový – vede teplo (λ 45 W/m·K)"), ("nerez", "nerezový A2 – vede teplo (λ 16)"),
+                         ("adiabaticky", "nevede teplo (adiabatický)")):
+            self.bolt.addItem(lab, key)
+        self.bolt.setCurrentIndex(max(0, self.bolt.findData(s.get("bolt", "ocel"))))
+        self.bolt.setToolTip("Šroub M5 (ISO 4017) je zašroubovaný v bloku a odvádí teplo jako žebro. Jeho povrch má "
+                             "ve výpočtu teplotu bloku, vedení oceli se započítá účinností žebra. Ocel třídy 8.8 "
+                             "vede ~45 W/(m·K), nerez A2 ~16.")
+        bh.addWidget(QLabel("šroub"))
+        bh.addWidget(self.bolt, 1)
+        lcol.addLayout(bh)
+        hn = QLabel("Blok s topnou patronou a snímačem má pevnou teplotu, šroub M5 odvádí teplo jako žebro, dráty a "
+                    "stěny heatboxu jsou adiabatické. Otvory pro dráty jsou utěsněné.")
+        hn.setWordWrap(True)
+        hn.setStyleSheet("color: %s;" % K["dim"])
+        lcol.addWidget(hn)
         lcol.addWidget(_section("Nestacionární dopočet"))
         th = QHBoxLayout()
         self.tr_mode = QComboBox()
@@ -495,6 +543,8 @@ class SetupTab(QWidget):
         self.list.itemChanged.connect(self._checked)
         self.all_box.toggled.connect(self._check_all)
         self.air_T.valueChanged.connect(self._global_changed)
+        self.hot_T.valueChanged.connect(self._global_changed)
+        self.bolt.currentIndexChanged.connect(self._global_changed)
         self.cp0.valueChanged.connect(self._global_changed)
         self.tr_mode.currentIndexChanged.connect(self._global_changed)
         self.tr_window.valueChanged.connect(self._global_changed)
@@ -692,6 +742,8 @@ class SetupTab(QWidget):
     def _global_changed(self, *_):
         self.settings["speeds"] = [sv for sv, b in self.speed_boxes if b.isChecked()]
         self.settings["air_T"] = round(self.air_T.value(), 2)
+        self.settings["hot_T"] = round(self.hot_T.value(), 2)
+        self.settings["bolt"] = self.bolt.currentData()
         self.settings["inlet"] = {"type": "total", "cp0": round(self.cp0.value(), 3)}
         self.settings["transient"] = {"mode": self.tr_mode.currentData(), "window": round(self.tr_window.value(), 2)}
         self.tr_window.setEnabled(self.tr_mode.currentData() != "off")
@@ -707,6 +759,8 @@ class SetupTab(QWidget):
     def _refresh(self):
         s = self.item_setup()
         self.rho_label.setText("ρ = %.4f kg/m³" % cc.rho(s["air_T"]))
+        a = cc.air_props(s)
+        self.hot_label.setText("film %.0f °C: λ = %.4f W/(m·K), μ = %.3g Pa·s" % (a["t_film"], a["k"], a["viscosity"]))
         self.q_label.setText("q∞ = %s Pa" % " / ".join("%.0f" % (0.5 * cc.rho(s["air_T"]) * v * v)
                                                        for v in sorted(s["speeds"])))
         if self.current is None:
@@ -833,7 +887,12 @@ class CoolingCfdDialog(QDialog):
         self.setup_tab.changed.connect(lambda: ctrl._set_dirty(True))
         self.send_tab.changed.connect(lambda: ctrl._set_dirty(True))
         self.send_tab.batchStarted.connect(self.results_tab.reload)
+        self.setup_tab.rerunRequested.connect(self._rerun)
         self.tabs.currentChanged.connect(self._tab)
+
+    def _rerun(self):
+        self.tabs.setCurrentWidget(self.send_tab)        # průběh a stav nové dávky jsou v Odeslání
+        self.send_tab.rerun_old()
 
     def toggle_fullscreen(self):
         if self.isFullScreen():

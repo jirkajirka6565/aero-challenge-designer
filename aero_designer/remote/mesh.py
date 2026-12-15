@@ -4,7 +4,9 @@
 #
 #  Spousti se z run_item.sh:  fluent 3d -meshing -g -tN -i mesh.py
 #  Vnitrni proudeni: kanaly + heatbox, vstupy/vystupy jsou zaslepky (pressure-inlet/outlet),
-#  bod tekutiny = stred dutiny heatboxu. Vystup: mesh.msh.h5 + mesh_info.json.
+#  bod tekutiny = misto v dutine heatboxu mimo hotend a drate. Vystup: mesh.msh.h5 + mesh_info.json.
+#  Hotend (zona 'hotend') ma jemnejsi povrch a mezni vrstvu y+ ~ 1 (prestup tepla); drate a sroub
+#  (hb_wires, hb_bolt) jsou adiabaticke prekazky bez mezni vrstvy (bl=False) - mene bunek, zadne srazky prizmat.
 #  Kazdy krok vypisuje ">> ...". Pri chybe skript skonci ">> CHYBA".
 # =====================================================================
 #@@PARAMS@@
@@ -289,8 +291,10 @@ for p in PARTS:
                  % (p["name"], s["min"], s["max"], s["growth"], s["angle"], s["gap"], p["name"]))
     lines.append('("%s-prox" "proximity" %g %g %g %g %d 12 "Object Edges" "%s" #t #t)'
                  % (p["name"], s["min"], s["max"], s["growth"], s["angle"], s["gap"], p["name"]))
+# globalni minimum = nejmensi mistni (jinak by globalni min. velikost oriznula jemnejsi sit hotendu)
+G_MIN = min([SIZE["min"]] + [p["size"]["min"] for p in PARTS if p.get("size")])
 lines += [")", ";; Global Parameters", ";; Min Max Growth Ref",
-          "(%g %g %g 2)" % (SIZE["min"], SIZE["max"], SIZE["growth"])]
+          "(%g %g %g 2)" % (G_MIN, SIZE["max"], SIZE["growth"])]
 with open(sz_file, "w") as fh:
     fh.write("\n".join(lines) + "\n")
 sz = meshing.tui.scoped_sizing
@@ -307,6 +311,9 @@ sz.write(chk)
 if ("%s-curv" % PARTS[0]["name"]) not in open(chk).read():
     stop("vlastni velikosti se nenacetly - viz " + chk)
 log("Velikosti nacteny (%d dilu)" % len(PARTS))
+for p in PARTS:
+    if p.get("size"):
+        log("  vlastni velikost %s: %s" % (p["name"], p["size"]))
 
 # ======================= 5) POVRCHOVA SIT ============================
 run("Generate the Surface Mesh")
@@ -353,8 +360,58 @@ except Exception:
     pass
 
 # ======================= 7) MEZNI VRSTVA =============================
-bl_walls = [z for p in PARTS if p["type"] == "wall" for z in ZONES.get(p["name"], [])]
-bl_labels = [p["name"] for p in PARTS if p["type"] == "wall"]
+BL_PARTS = [p for p in PARTS if p["type"] == "wall" and p.get("bl", True)]
+NO_BL = [p["name"] for p in PARTS if p["type"] == "wall" and not p.get("bl", True)]
+bl_walls = [z for p in BL_PARTS for z in ZONES.get(p["name"], [])]
+bl_labels = [p["name"] for p in BL_PARTS]
+
+
+def scope_bl(task, keep, drop):
+    """Omezi mezni vrstvu na zony 'keep'. Ve FTM ma uloha seznam sten (BLZoneList) az po prvnim Execute -
+    predtim v argumentech neni a vrstva roste na vsech stenach. Vyradi zony 'drop' (prekazky bez mezni vrstvy),
+    prepne GrowOn na vybrane zony a ulohu spusti znovu. Vraci seznam zon, na kterych vrstva roste."""
+    try:
+        inst = getattr(meshing, T(task).CommandName()).create_instance()
+        log("Mezni vrstva - GrowOn povoleno: %s" % list(inst.FaceScope.GrowOn.get_attr("allowedValues") or []))
+    except Exception as e:
+        log("  GrowOn nelze zjistit (%s)" % e)
+    try:
+        a = dict(T(task).Arguments.get_state() or {})
+    except Exception as e:
+        warn("mezni vrstva - argumenty po spusteni (%s)" % e)
+        return None
+    have = list(a.get("BLZoneList") or [])
+    log("Mezni vrstva - zony po prvnim spusteni: %s" % have)
+    want = [z for z in have if z not in drop]        # jen vyradit prekazky - nic jineho neubrat
+    if not have or not want:
+        warn("mezni vrstva - seznam zon nelze omezit (%s) - poroste na vsech stenach" % have)
+        return have
+    if len(want) == len(have):
+        return have
+    a["BLZoneList"] = want
+    if "CompleteBLZoneList" in a:
+        a["CompleteBLZoneList"] = want
+    fs = dict(a.get("FaceScope") or {})
+    fs["GrowOn"] = "selected-zones"
+    a["FaceScope"] = fs
+    if not set_args(task, a):
+        a.pop("FaceScope", None)
+        set_args(task, a)
+    try:
+        T(task).Execute()
+    except Exception as e:
+        warn("mezni vrstva - omezeni na zony (%s)" % e)
+    try:
+        got = list((T(task).Arguments.get_state() or {}).get("BLZoneList") or [])
+    except Exception:
+        got = []
+    bad = [z for z in got if z in drop]
+    log("Mezni vrstva na zonach: %s" % got)
+    if bad or not got:
+        warn("mezni vrstva zustala i na prekazkach %s - vic bunek, jinak bez vlivu na vysledek" % (bad or drop))
+    return got
+log("Mezni vrstva na: %s | bez mezni vrstvy: %s" % (bl_labels, [p["name"] for p in PARTS
+                                                              if p["type"] == "wall" and not p.get("bl", True)]))
 if BL["layers"] > 0:
     bl_args = {"NumberOfLayers": BL["layers"], "Rate": BL["rate"], "BLControlName": "walls"}
     child = new_child("Add Boundary Layers", ["walls", "uniform_1", "aspect-ratio_1", "smooth-transition_1",
@@ -393,6 +450,8 @@ if BL["layers"] > 0:
         warn("mezni vrstva: %s" % e)
     if ok is False:
         warn("mezni vrstva se nenastavila - sit bude bez prizmat")
+    elif NO_BL:
+        INFO["bl_zones"] = scope_bl(child, bl_walls, [z for n in NO_BL for z in ZONES.get(n, [])])
 
 # ======================= 8) OBJEMOVA SIT =============================
 vol = {}

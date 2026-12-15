@@ -9,9 +9,10 @@ import traceback
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QFont
-from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QGridLayout, QHBoxLayout, QHeaderView,
-                               QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QPushButton, QSpinBox, QTableWidget,
-                               QTableWidgetItem, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog, QGridLayout, QHBoxLayout,
+                               QHeaderView, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox,
+                               QPlainTextEdit, QPushButton, QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout,
+                               QWidget)
 
 from . import cfd_batch as cb
 from . import cluster as clmod
@@ -205,8 +206,14 @@ class SendTab(QWidget):
         self.batch_combo = QComboBox()
         br.addWidget(self.batch_combo, 1)
         self.status_btn = QPushButton("Obnovit stav")
+        self.resume_btn = QPushButton("Spustit / dopočítat")
+        self.resume_btn.setToolTip("Spustí vybranou dávku na zaškrtnutých volných uzlech (vlevo): vezme si návrhy, "
+                                   "které ještě nikdo nepočítal, a znovu spočítá ty, které skončily chybou nebo "
+                                   "zastavením, nebo jejichž uzel přestal běžet. Běžící návrhy se nezdvojí. Hodí se, "
+                                   "když byly při odeslání všechny uzly obsazené nebo se uvolnil další uzel.")
         self.stop_btn = QPushButton("Zastavit dávku")
         br.addWidget(self.status_btn)
+        br.addWidget(self.resume_btn)
         br.addWidget(self.stop_btn)
         col3.addLayout(br)
         self.batch_info = QLabel()
@@ -228,6 +235,7 @@ class SendTab(QWidget):
         self.send_btn.clicked.connect(self.send)
         self.status_btn.clicked.connect(self.refresh_status)
         self.stop_btn.clicked.connect(self.stop_batch)
+        self.resume_btn.clicked.connect(self.resume_batch)
         self.batch_combo.currentIndexChanged.connect(self._batch_selected)
         self.mesh.currentIndexChanged.connect(self._opts_changed)
         self.np.valueChanged.connect(self._opts_changed)
@@ -297,7 +305,7 @@ class SendTab(QWidget):
         on = c is not None
         self.conn_btn.setEnabled(not on)
         self.disc_btn.setEnabled(on)
-        for b in (self.node_btn, self.status_btn, self.stop_btn):
+        for b in (self.node_btn, self.status_btn, self.stop_btn, self.resume_btn):
             b.setEnabled(on)
         self._update_summary()
 
@@ -439,7 +447,8 @@ class SendTab(QWidget):
             if skipped:
                 progress("Mezitím obsazené uzly vynechány: %s" % ", ".join(skipped))
             if not use:
-                raise clmod.ClusterError("Žádný ze zvolených uzlů už není volný – dávka je nahraná, spusť ji později.")
+                raise clmod.ClusterError("Žádný ze zvolených uzlů už není volný – dávka je nahraná. Spusť ji později "
+                                         "tlačítkem Spustit / dopočítat (vpravo), až se uzel uvolní.")
             started, errors = cb.start_batch(c, batch, use, npn, license=lic)
             for e in errors:
                 progress("Uzel nespuštěn: %s" % e)
@@ -467,7 +476,9 @@ class SendTab(QWidget):
         self.batch_combo.blockSignals(True)
         self.batch_combo.clear()
         for b in self.batches:
-            self.batch_combo.addItem("%s · %d návrhů · síť %s" % (b["id"], len(b["items"]), b.get("mesh", "")), b["id"])
+            self.batch_combo.addItem("%s · %d návrhů · síť %s%s" % (
+                b["id"], len(b["items"]), b.get("mesh", ""),
+                " · nový heatbox do starých" if (b.get("source") or {}).get("kind") == "novy_heatbox" else ""), b["id"])
         i = self.batch_combo.findData(cur) if cur else 0
         self.batch_combo.setCurrentIndex(max(0, i))
         self.batch_combo.blockSignals(False)
@@ -551,6 +562,54 @@ class SendTab(QWidget):
         if connection() is not None and self.isVisible():
             self.refresh_status()
 
+    def resume_batch(self):
+        c, b = connection(), self.batch()
+        if c is None or b is None:
+            return
+        nodes = self.checked_nodes()
+        if not nodes:
+            QMessageBox.information(self, "Chronos", "Zaškrtni vlevo aspoň jeden volný uzel.")
+            return
+        npn, lic = self.np.value(), self.lic.text().strip()
+        if QMessageBox.question(
+                self, "Spustit dávku",
+                "Spustit dávku %s na uzlech %s (%d jader na uzel)?\n\nNávrhy, které skončily chybou nebo zastavením "
+                "nebo jejichž uzel přestal běžet, se spočítají znovu (hotová síť se použije)."
+                % (b["id"], ", ".join(nodes), npn)) != QMessageBox.Yes:
+            return
+        self.resume_btn.setEnabled(False)
+
+        def work(progress):
+            progress("Zjišťuji stav dávky %s…" % b["id"])
+            st = cb.batch_status(c, b)
+            retry = []
+            if "error" not in st:
+                st["alive"] = cb.alive_workers(c, b, st)
+                retry = cb.retry_items(st)
+            fresh, _, _ = c.node_status()
+            free = {n["node"] for n in fresh if n["state"] == "free"}
+            use = [n for n in nodes if n in free]
+            if not use:
+                raise clmod.ClusterError("Žádný ze zvolených uzlů není volný.")
+            started, errors = cb.resume_batch(c, b, use, npn, license=lic, retry=retry)
+            for e in errors:
+                progress("Uzel nespuštěn: %s" % e)
+            cb.save_batch(b)
+            return started, retry
+
+        def done(res, err):
+            self.resume_btn.setEnabled(connection() is not None)
+            if err is not None:
+                self.say("CHYBA: %s" % err)
+                QMessageBox.warning(self, "Spuštění dávky", str(err))
+                return
+            started, retry = res
+            self.say("Dávka %s běží na uzlech: %s%s" % (b["id"], ", ".join(started) or "žádný",
+                                                        (" · znovu se počítá: %s" % ", ".join(retry)) if retry else ""))
+            self._batch_selected()
+            self.refresh_status()
+        self.run_job(work, done)
+
     def stop_batch(self):
         c, b = connection(), self.batch()
         if c is None or b is None:
@@ -565,6 +624,262 @@ class SendTab(QWidget):
             self.refresh_status()
         self.run_job(lambda p: cb.stop_batch(c, b), done)
 
+    # ------------------------------------------------------------ přepočet starých výsledků s novým heatboxem
+    def rerun_old(self):
+        """Dialog: stažené výsledky -> nová tepelná dávka se stejnou geometrií kanálů a novým heatboxem."""
+        from . import cfd_rerun
+        if self.ctrl.platform is None:
+            return
+        srcs = cfd_rerun.sources()
+        if not srcs:
+            QMessageBox.information(self, "Přepočet s novým heatboxem",
+                                    "Žádná dávka zatím nemá stažené výsledky (stáhni je v záložce Výsledky).")
+            return
+        if connection() is None:
+            QMessageBox.information(self, "Přepočet s novým heatboxem",
+                                    "Nejdřív se připoj na Chronos (nahoře v této záložce) – nová dávka se hned "
+                                    "nahraje a spustí.")
+            return
+        dlg = RerunDialog(self, srcs, self.window())
+        if dlg.exec() != QDialog.Accepted:
+            return
+        sel, speeds, mesh, nodes, npn = dlg.values()
+        c, ctrl, setup = connection(), self.ctrl, self.settings
+        if c is None:
+            return
+        lic = self.lic.text().strip()
+        self.say("Přepočet s novým heatboxem: %d návrhů, rychlosti %s, síť %s, uzly %s"
+                 % (len(sel), ", ".join("%g" % v for v in speeds), cb.MESH_PRESETS[mesh]["label"], ", ".join(nodes)))
+
+        def work(progress):
+            from . import cfd_rerun
+            batch, skipped = cfd_rerun.prepare(sel, ctrl.platform, setup, speeds, mesh, progress=progress)
+            for lab, why in skipped:
+                progress("Vynecháno: %s – %s" % (lab, why))
+            progress("Dávka %s připravena lokálně (%d návrhů)" % (batch["id"], len(batch["items"])))
+            cb.upload_batch(c, batch, progress=progress)
+            progress("Nahráno do %s a %s/<model>/%s" % (batch["remote_dir"], cb.REMOTE_ROOT, batch["id"]))
+            fresh, _, _ = c.node_status()
+            free = {n["node"] for n in fresh if n["state"] == "free"}
+            use = [n for n in nodes if n in free]
+            if [n for n in nodes if n not in free]:
+                progress("Mezitím obsazené uzly vynechány: %s" % ", ".join(n for n in nodes if n not in free))
+            if not use:
+                cb.save_batch(batch)
+                raise clmod.ClusterError("Žádný ze zvolených uzlů už není volný – dávka %s je nahraná. Spusť ji "
+                                         "později tlačítkem Spustit / dopočítat, až se uzel uvolní." % batch["id"])
+            started, errors = cb.start_batch(c, batch, use, npn, license=lic)
+            for e in errors:
+                progress("Uzel nespuštěn: %s" % e)
+            cb.save_batch(batch)
+            return batch, started, skipped
+
+        def done(res, err):
+            self.reload_batches()
+            if err is not None:
+                self.say("CHYBA: %s" % err)
+                QMessageBox.warning(self, "Přepočet s novým heatboxem", str(err))
+                return
+            batch, started, skipped = res
+            self.say("Dávka %s (nový heatbox) běží na uzlech: %s" % (batch["id"], ", ".join(started) or "žádný"))
+            if skipped:
+                QMessageBox.warning(self, "Přepočet s novým heatboxem",
+                                    "Některé návrhy nešly připravit a v dávce nejsou:\n\n"
+                                    + "\n".join("• %s – %s" % x for x in skipped))
+            self.reload_batches(select=batch["id"])
+            self.batchStarted.emit(batch["id"])
+            self.refresh_status()
+        self.run_job(work, done)
+
     def shutdown(self):
         self._closing = True
         self.timer.stop()
+
+
+class RerunDialog(QDialog):
+    """Přepočet stažených výsledků s novým heatboxem: které geometrie a jen nejnutnější nastavení (rychlosti, síť,
+    uzly). Ostatní podmínky (vzduch, blok, šroub, vstup, dopočet) jsou z Nastavení, výstupy jako v původním výpočtu."""
+
+    def __init__(self, send_tab, srcs, parent=None):
+        super().__init__(parent)
+        from .cfd_results import short_batch
+        from .cooling_dialog import LIST_CSS
+        self.tab, self.srcs = send_tab, srcs
+        self.setWindowTitle("Přepočítat stažené výsledky s novým heatboxem")
+        self.resize(800, 760)
+        v = QVBoxLayout(self)
+        v.setSpacing(6)
+        v.addWidget(hint("Z vybraných výsledků se vezme uložená geometrie kanálů (vstupy, výstupy a stěny přesně jako "
+                         "tehdy, bez ohledu na pozdější změny návrhu), starý heatbox se nahradí současným (hotend 60 °C, "
+                         "dráty, šroub) na stejném místě a spustí se tepelný výpočet jako nová dávka. Původní výsledky "
+                         "zůstanou."))
+        v.addWidget(section("Geometrie ze stažených výsledků"))
+        self.list = QListWidget()
+        self.list.setStyleSheet(LIST_CSS)
+        self.items = []
+        seen = set()
+        last = None
+        for i, src in enumerate(srcs):
+            if src["batch"] != last:
+                last = src["batch"]
+                head = QListWidgetItem("Dávka %s" % short_batch(src["batch"]))
+                head.setFlags(Qt.NoItemFlags)
+                head.setFont(ui_font(8.5, QFont.DemiBold))
+                self.list.addItem(head)
+            old = src["kind"] != "hotend"
+            it = QListWidgetItem("    %s   ·  %s  ·  %s" % (src["label"], ", ".join("%g" % x for x in src["speeds"])
+                                                         + " m/s", "starý heatbox" if old else "nový heatbox"))
+            it.setFlags(Qt.ItemIsEnabled | Qt.ItemIsUserCheckable)
+            # výchozí výběr: starý heatbox, každý návrh jen jednou (z nejnovější dávky)
+            on = old and src["key"] not in seen
+            seen.add(src["key"])
+            it.setCheckState(Qt.Checked if on else Qt.Unchecked)
+            it.setToolTip("%s\ndávka %s" % (src["id"], src["batch"]))
+            it.setData(Qt.UserRole, i)
+            self.list.addItem(it)
+            self.items.append(it)
+        v.addWidget(self.list, 1)
+        qb = QHBoxLayout()
+        for lab, fn in (("Vše", lambda: self._check(lambda s: True)), ("Nic", lambda: self._check(lambda s: False)),
+                        ("Starý heatbox, každý návrh jednou", self._check_default)):
+            b = QPushButton(lab)
+            b.clicked.connect(fn)
+            qb.addWidget(b)
+        qb.addStretch(1)
+        self.count = QLabel()
+        qb.addWidget(self.count)
+        v.addLayout(qb)
+        self.list.itemChanged.connect(self._update)
+
+        g = QGridLayout()
+        g.setHorizontalSpacing(16)
+        g.addWidget(QLabel("Rychlosti"), 0, 0)
+        rv = QHBoxLayout()
+        s = cb.cc.merged_setup(send_tab.settings)
+        self.speeds = []
+        for sv in cb.cc.SPEEDS:
+            b = QCheckBox("%g m/s" % sv)
+            b.setChecked(any(abs(float(x) - sv) < 1e-6 for x in s["speeds"]))
+            b.toggled.connect(self._update)
+            rv.addWidget(b)
+            self.speeds.append((sv, b))
+        rv.addStretch(1)
+        g.addLayout(rv, 0, 1)
+        g.addWidget(QLabel("Síť"), 1, 0)
+        self.mesh = QComboBox()
+        for k, p in cb.MESH_PRESETS.items():
+            self.mesh.addItem(p["label"], k)
+        self.mesh.setCurrentIndex(max(0, self.mesh.findData(send_tab.mesh.currentData())))
+        g.addWidget(self.mesh, 1, 1)
+        g.addWidget(QLabel("Uzly"), 2, 0, Qt.AlignTop)
+        nv = QVBoxLayout()
+        self.node_box = QWidget()
+        self.node_grid = QGridLayout(self.node_box)
+        self.node_grid.setContentsMargins(0, 0, 0, 0)
+        self.node_grid.setHorizontalSpacing(14)
+        self.node_grid.setColumnStretch(8, 1)          # uzly zarovnané vlevo
+        self.node_checks = []
+        nv.addWidget(self.node_box)
+        nr = QHBoxLayout()
+        self.node_btn = QPushButton("Obnovit stav uzlů")
+        self.node_btn.clicked.connect(self._refresh_nodes)
+        nr.addWidget(self.node_btn)
+        nr.addSpacing(12)
+        nr.addWidget(QLabel("Jader na uzel"))
+        self.np = QSpinBox()
+        self.np.setRange(1, 64)
+        self.np.setValue(send_tab.np.value())
+        nr.addWidget(self.np)
+        nr.addStretch(1)
+        nv.addLayout(nr)
+        g.addLayout(nv, 2, 1)
+        g.setColumnStretch(1, 1)
+        v.addLayout(g)
+        bolt = {"ocel": "ocelový šroub", "nerez": "nerezový šroub", "adiabaticky": "šroub nevede teplo"}
+        v.addWidget(hint(("Ostatní podle Nastavení: vzduch %.1f °C, blok %.1f °C, %s, vstup Cp0 %.2f, nestacionární "
+                          "dopočet %s. Výstupy mají stejný tlak jako v původním výpočtu."
+                          % (s["air_T"], s["hot_T"], bolt.get(s.get("bolt"), s.get("bolt")), s["inlet"]["cp0"],
+                             cb.cc.TRANSIENT_MODES.get(s["transient"]["mode"], s["transient"]["mode"])))
+                         .replace(".0 °C", ",0 °C").replace("Cp0 1.", "Cp0 1,").replace("Cp0 0.", "Cp0 0,")))
+        br = QHBoxLayout()
+        br.addStretch(1)
+        self.ok = QPushButton("Připravit, nahrát a spustit")
+        self.ok.setProperty("primary", True)
+        self.ok.clicked.connect(self.accept)
+        cancel = QPushButton("Zrušit")
+        cancel.clicked.connect(self.reject)
+        br.addWidget(self.ok)
+        br.addWidget(cancel)
+        v.addLayout(br)
+        self._fill_nodes(send_tab.nodes)
+        if not send_tab.nodes:
+            self._refresh_nodes()
+        self._update()
+
+    def _check(self, pred):
+        self.list.blockSignals(True)
+        for it in self.items:
+            it.setCheckState(Qt.Checked if pred(self.srcs[it.data(Qt.UserRole)]) else Qt.Unchecked)
+        self.list.blockSignals(False)
+        self._update()
+
+    def _check_default(self):
+        seen = set()
+
+        def pred(src):
+            on = src["kind"] != "hotend" and src["key"] not in seen
+            seen.add(src["key"])
+            return on
+        self._check(pred)
+
+    def _fill_nodes(self, nodes):
+        want = set(self.tab.checked_nodes() or self.tab.settings.get("nodes") or [])
+        while self.node_grid.count():
+            w = self.node_grid.takeAt(0).widget()
+            if w is not None:
+                w.deleteLater()
+        self.node_checks = []
+        free = [n for n in nodes if n["state"] == "free"]
+        for i, n in enumerate(free):
+            b = QCheckBox(n["node"])
+            b.setChecked(n["node"] in want)
+            b.setToolTip("zátěž %s" % ("?" if n.get("load") is None else "%.2f" % n["load"]))
+            b.toggled.connect(self._update)
+            self.node_grid.addWidget(b, i // 8, i % 8)
+            self.node_checks.append(b)
+        if not free:
+            lab = QLabel("žádný volný uzel" if nodes else "načítám…")
+            lab.setStyleSheet("color: %s;" % K["dim"])
+            self.node_grid.addWidget(lab, 0, 0)
+        self._update()
+
+    def _refresh_nodes(self):
+        c = connection()
+        if c is None:
+            return
+        self.node_btn.setEnabled(False)
+
+        def done(res, err):
+            if err is not None:
+                self.tab.say("Stav uzlů nejde načíst: %s" % err)
+            else:
+                self.tab.nodes = res[0]
+                self.tab._fill_nodes()
+            try:                                   # dialog mezitím mohl být zavřený
+                self.node_btn.setEnabled(True)
+                if err is None:
+                    self._fill_nodes(res[0])
+            except RuntimeError:
+                pass
+        self.tab.run_job(lambda p: c.node_status(), done)
+
+    def values(self):
+        sel = [self.srcs[it.data(Qt.UserRole)] for it in self.items if it.checkState() == Qt.Checked]
+        speeds = [sv for sv, b in self.speeds if b.isChecked()]
+        nodes = [b.text() for b in self.node_checks if b.isChecked()]
+        return sel, speeds, self.mesh.currentData(), nodes, self.np.value()
+
+    def _update(self, *_):
+        sel, speeds, _m, nodes, _np = self.values()
+        self.count.setText("vybráno %d" % len(sel))
+        self.ok.setEnabled(bool(sel and speeds and nodes) and connection() is not None)

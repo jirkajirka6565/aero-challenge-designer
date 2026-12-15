@@ -171,14 +171,26 @@ class CoolingImportDialog(QDialog):
         if self.place.isChecked():
             from .cooling_import import auto_place
             self.say("Hledám polohu heatboxu podle pravidel…")
-            self._run(lambda log: auto_place(self.ctrl.platform, self.res, log), self._create_with)
+            lay = self.ctrl.default_layout() or {"interier": [0.0, 0.0, 0.0]}
+            self._run(lambda log: auto_place(self.ctrl.platform, self.res, log, interior_off=lay["interier"]),
+                      self._create_with)
         else:
             self._create_with(None)
 
     def _create_with(self, placed):
         from .channels import shift_free
         from .model import new_model
-        off = [0.0, 0.0, 0.0] if placed is None else [float(v) for v in placed["offset"]]
+        lay = self.ctrl.default_layout() or {"interier": [0.0, 0.0, 0.0], "heatbox": [0.0, 0.0, 0.0]}
+        off = list(lay["heatbox"]) if placed is None else [float(v) for v in placed["offset"]]
+        col = self.ctrl.collider()
+        if col is not None and self.ctrl.platform.parts_of("heatbox"):
+            # heatbox se nesmí protnout s podvozkem ani interiérem – odsunout nejmenším posunem (soustava s ním)
+            from . import collision
+            from .pose import Pose
+            poses = {"interier": Pose(lay["interier"]), "heatbox": Pose(off, (0, 0, 0), col.pivot)}
+            new, _ = collision.resolve(col, poses, "heatbox")
+            if new is not None:
+                off = [float(v) for v in new]
         self.place_msg = None if placed is None else placed["msg"]
         items = copy.deepcopy(self.res["items"])
         shift_free(items, off)
@@ -187,7 +199,8 @@ class CoolingImportDialog(QDialog):
         m["nodes"]["2"] = {"id": 2, "parent": 1, "type": "step",
                            "title": "Import soustavy (%s)" % os.path.basename(self.path),
                            "data": {"channels": {"items": items},
-                                    "layout": {"interier": [0.0, 0.0, 0.0], "heatbox": off, "hb_lock": True}},
+                                    "layout": {"interier": list(lay["interier"]), "heatbox": off,
+                                               "hb_lock": True}},
                            "created": time.time(), "changed": False}
         m["next_id"] = 3
         m["current"] = 2

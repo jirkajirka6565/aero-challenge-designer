@@ -1,6 +1,5 @@
 """Parametrická geometrie karoserie: boční obrys, půdorys a volné průřezy opřené o obrysy."""
 import copy
-import math
 
 import numpy as np
 

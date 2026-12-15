@@ -25,8 +25,11 @@ from .theme import K
 
 SPEED_COLORS = {25.0: K["teal"], 35.0: K["acc"], 45.0: K["amber"]}
 SERIES = [K["acc"], K["chan"], K["amber"], K["teal"], "#C77DDB", K["lime"], K["red"], "#E8E8E8", "#7FB7A8", "#D68A4A"]
-FIELDS = {"velocity-magnitude": ("Rychlost |u|", "m/s"), "pressure": ("Statický tlak", "Pa"),
-          "total-pressure": ("Celkový tlak", "Pa"), "turb-kinetic-energy": ("Turbulentní energie k", "m²/s²")}
+FIELDS = {"velocity-magnitude": ("Rychlost |u|", "m/s"), "temperature": ("Teplota", "°C"),
+          "pressure": ("Statický tlak", "Pa"), "total-pressure": ("Celkový tlak", "Pa"),
+          "turb-kinetic-energy": ("Turbulentní energie k", "m²/s²")}
+FIELD_SHIFT = {"temperature": -273.15}      # Fluent exportuje kelviny
+HOT_FIELDS = {"heat-flux": ("Tepelný tok z povrchu", "W/m²"), "y-plus": ("y+ první buňky", "–")}
 
 
 # ------------------------------------------------------------------ data
@@ -45,6 +48,14 @@ def load_item(batch, slug_):
     return out
 
 
+HB_KIND_LABEL = {"hotend": "s hotendem (nový heatbox)", "dutina": "prázdná dutina (starý heatbox)"}
+
+
+def heatbox_kind(item):
+    """S jakým heatboxem se návrh počítal: "hotend" nebo "dutina" (dávky bez údaje = starý heatbox)."""
+    return ((item.get("info") or {}).get("heatbox") or {}).get("model", "dutina")
+
+
 def download_state(batch):
     """(staženo, celkem, hotovo na clusteru a nestaženo) podle summary.json a posledního stavu dávky."""
     st = (batch.get("last_status") or {}).get("items") or {}
@@ -58,11 +69,87 @@ def download_state(batch):
     return have, len(batch["items"]), ready
 
 
+def fin_heat(fin, q_iso, area_m2, k, dT):
+    """Teplo, které odvede šroub jako žebro. CFD drží jeho povrch na teplotě bloku (Q_iso); vedení ocelí sníží
+    teplotu ke konci: h = Q_iso / (A·ΔT), m = sqrt(h·P / (k·A_c)), Lc = L (+ A_c/P u volného konce),
+    η = tanh(m·Lc) / (m·Lc), Q = η·Q_iso. Šroub je tenký a ocelový (Bi = h·r/k ~ 0,01), takže teplota napříč
+    průřezem je stejná a rovnice žebra platí. Vrací (Q, η, h)."""
+    A = area_m2 or fin.get("A_s_mm2", 0.0) * 1e-6
+    if not (A > 0 and dT > 0 and q_iso > 0):
+        return 0.0, None, None
+    h = q_iso / (A * dT)
+    if k <= 0:
+        return 0.0, 0.0, h
+    P, Ac, L = fin["P_mm"] * 1e-3, fin["A_c_mm2"] * 1e-6, fin["L_mm"] * 1e-3
+    m = np.sqrt(h * P / (k * Ac))
+    Lc = L + (Ac / P if fin.get("tip") == "free" else 0.0)
+    eta = float(np.tanh(m * Lc) / (m * Lc)) if m * Lc > 1e-9 else 1.0
+    return eta * q_iso, eta, h
+
+
+def thermal_metrics(info, c, m_in, m_out, rho):
+    """Přenos tepla z hotendu pro jeden případ (None u výpočtu bez energie – starší dávky průtoku).
+    Q   teplo odvedené z bloku [W] = výkon topení potřebný k udržení 60 °C (to měří pravidla soutěže): povrch
+        hotendu + šroub M5 jako žebro (fin_heat),
+    G   tepelná vodivost soustavy Q / (T_bloku − T∞) [W/K] – nezávislá na teplotním rozdílu,
+    h   střední součinitel přestupu tepla na povrchu hotendu [W/(m²·K)],
+    eps účinnost využití vzduchu Q / (ṁ·cp·(T_bloku − T∞)) – 1 = vzduch odchází ohřátý na teplotu bloku,
+    D   odhad odporu od vnitřního proudění [N] (hybnostní ztráta ṁ·v∞ − Σ(ṁ·u + p·A) na výstupech, výstupy
+        ve směru proudu; bez vlivu na vnější obtékání), Q/D [W/N] – teplo na jednotku přidaného odporu."""
+    th = c.get("thermal") or {}
+    if th.get("q_hot") is None:
+        return None
+    ti = info.get("thermal") or {}
+    Q_iso = abs(float(th["q_hot"]))                  # všechny teplé stěny v CFD (hotend + šroub na teplotě bloku)
+    t_inf, t_hot = float(th.get("t_inf", 293.15)), float(th.get("t_hot", 333.15))
+    dT = t_hot - t_inf
+    qz = th.get("q_zones") or {}
+    Q_hotend, Q_bolt, etas = Q_iso, None, []
+    if qz.get("hotend"):
+        f = Q_iso / sum(qz.values())                 # po zónách poslední hodnota, celek průměr posledních kontrol
+        Q_hotend = qz["hotend"] * f
+        Q_bolt = 0.0
+        for fin in ti.get("fins") or []:
+            qi = qz.get(fin["zone"])
+            if qi:
+                qf, eta, _h = fin_heat(fin, qi * f, (th.get("area_zones") or {}).get(fin["zone"]),
+                                       float(ti.get("bolt_k") or 0.0), dT)
+                Q_bolt += qf
+                etas.append(eta)
+    Q = Q_hotend + (Q_bolt or 0.0)
+    cp = float(ti.get("cp") or 1006.43)
+    A = float(th.get("area_hot_m2") or 0.0) or float(ti.get("hot_area_mm2") or 0.0) * 1e-6
+    b = c.get("boundaries") or {}
+    pos = {n: v for n, v in m_out.items() if v > 0}
+    mp = sum(pos.values())
+    t_out = (sum(v * b.get(n, {}).get("t", np.nan) for n, v in pos.items()) / mp) if mp > 0 else np.nan
+    q_air = th.get("q_air")
+    areas = {bb["zone"]: float(bb.get("area_mm2") or 0.0) * 1e-6 for bb in info.get("bounds") or []}
+    D = float(c["v"]) * m_in
+    for n, me in m_out.items():
+        Ae = areas.get(n, 0.0)
+        if Ae <= 0:
+            D = np.nan
+            break
+        pe = b.get(n, {}).get("ps", (c.get("p_out") or {}).get(n, 0.0))
+        D -= me * abs(me) / (rho * Ae) + pe * Ae
+    return {"Q": Q, "G": Q / dT if dT else np.nan, "h": Q_hotend / (A * dT) if A > 0 and dT else np.nan,
+            "Q_hotend": Q_hotend, "Q_bolt": Q_bolt, "eta_bolt": [e for e in etas if e is not None],
+            "eps": Q / (m_in * cp * dT) if m_in > 0 and dT else np.nan,
+            "T_out": t_out - 273.15 if np.isfinite(t_out) else np.nan, "dT": dT,
+            # bilance proti teplu, které v CFD skutečně dostal vzduch (šroub tam má teplotu bloku)
+            "bal": abs(float(q_air) - Q_iso) / Q_iso if q_air is not None and Q_iso > 0 else None, "q_air": q_air,
+            "D": D, "QD": Q / D if np.isfinite(D) and D > 0 else np.nan, "A_hot": A,
+            "q_osc": th.get("q_osc"), "q_drift": th.get("q_drift"), "t_inf": t_inf - 273.15, "t_hot": t_hot - 273.15,
+            "Q_steady": ((c.get("steady") or {}).get("thermal") or {}).get("q_hot")}
+
+
 def metrics(item):
     """Odvozené veličiny pro každý případ: [dict]."""
     info, summ = item["info"], item["summary"]
     if not info or not summ:
         return []
+    hot = heatbox_kind(item) == "hotend"
     rho = float(info.get("rho", 1.204))
     a_ref = float(info.get("a_ref_mm2", np.pi * 64)) * 1e-6
     inlets = list((summ.get("inlets") or {}).keys())
@@ -94,6 +181,17 @@ def metrics(item):
             tot = abs(v) + abs(z)
             if tot > 0 and abs(v - z) / tot > ASYM_TOL:
                 warn.append("%s / zrc. nesouměrně %.0f : %.0f %%" % (_zone_short(n), 100 * v / tot, 100 * z / tot))
+        th = thermal_metrics(info, c, m_in, m_out, rho)
+        if th is not None:
+            if th["bal"] is not None and th["bal"] > 0.03:
+                warn.append("energetická bilance nesedí o %.0f %%" % (100 * th["bal"]))
+            if c.get("mode") == "transient" and th.get("q_drift") is not None and th["q_drift"] >= 0.02:
+                warn.append("teplo ještě driftuje o %.1f %%" % (100 * th["q_drift"]))
+        elif hot:
+            warn.append("výsledek bez přenosu tepla")
+        yp_hot = ((c.get("yplus") or {}).get("hotend") or {}).get("max")
+        if yp_hot is not None and yp_hot > 3.0:          # přestup tepla chce první buňku v podvrstvě (y+ ~ 1)
+            warn.append("y+ na hotendu až %.1f – zjemni mezní vrstvu" % yp_hot)
         dp = float(c["p0_in"]) - p_mw
         u = m_in / (rho * a_ref) if m_in > 0 else 0.0
         K_ = dp / (0.5 * rho * u * u) if u > 0 else float("nan")
@@ -107,8 +205,10 @@ def metrics(item):
                     "iterations": c.get("iterations"), "dp0_loss": p0_in_avg - p0_out_avg,
                     "warn": warn, "files": c.get("files") or [], "mode": c.get("mode", "steady"),
                     "drift": (c.get("transient") or {}).get("drift"), "reasons": c.get("reasons") or [],
-                    "mdot_steady": (c.get("steady") or {}).get("mdot_avg"),
-                    "u_hb": hb_point_velocity(item, c["name"])})
+                    "mdot_steady": (c.get("steady") or {}).get("mdot_avg"), "thermal": th,
+                    "flow_conv": c.get("flow_converged"),
+                    # rychlost ve středu dutiny jen u prázdné dutiny (s hotendem je střed v bloku)
+                    "u_hb": None if hot else hb_point_velocity(item, c["name"])})
     return out
 
 
@@ -394,6 +494,32 @@ class Job(QObject):
         return self
 
 
+FLOW_HEAD = ["Návrh", "v∞", "ṁ [g/s]", "u střed HB", "φ", "K", "Δp [Pa]", "Ztráta p0 [Pa]", "Výstupy [g/s]",
+             "Iterace", "Kolísání ṁ", "Výsledek", "Upozornění"]
+THERM_HEAD = ["Návrh", "v∞", "Q [W]", "šroub [W]", "G [W/K]", "h̄ [W/m²K]", "ε", "T výst. [°C]", "ṁ [g/s]", "K", "D chl. [mN]",
+              "Q/D [W/N]", "Bilance", "Iterace", "Kolísání Q", "Výsledek", "Upozornění"]
+THERM_TIPS = {
+    "Q [W]": "Teplo odvedené z bloku hotendu = výkon topení potřebný k udržení bloku na teplotě (pravidla měří "
+             "právě tento výkon, víc = víc bodů za chlazení). Povrch hotendu + šroub M5. U dopočtu v čase časový "
+             "průměr.",
+    "šroub [W]": "Část Q, kterou odvede šroub M5 zašroubovaný v bloku jako žebro: CFD drží jeho povrch na teplotě "
+                 "bloku, vedení oceli se započítá účinností žebra η = tanh(m·L)/(m·L) (v závorce). Materiál šroubu "
+                 "se volí v Nastavení.",
+    "h̄ [W/m²K]": "Střední součinitel přestupu tepla na povrchu hotendu (blok, patrona, snímač; bez šroubu).",
+    "G [W/K]": "Tepelná vodivost soustavy Q / (T bloku − T vzduchu). Nezávisí na zvoleném teplotním rozdílu – "
+               "Q při jiné teplotě okolí ≈ G · (60 °C − T okolí).",
+    "ε": "Účinnost využití vzduchu Q / (ṁ · cp · ΔT). 1 = vzduch odchází ohřátý na teplotu bloku; malá hodnota "
+         "= vzduch hotend z velké části obtéká – stojí za to proud víc nasměrovat na blok.",
+    "T výst. [°C]": "Hmotnostně vážená střední teplota vzduchu na výstupech.",
+    "D chl. [mN]": "Odhad odporu, který přidá vnitřní proudění: hybnostní ztráta ṁ·v∞ − Σ(ṁ·u + p·A) na výstupech "
+                   "(výstupy ve směru proudu, bez vlivu na vnější obtékání karoserie).",
+    "Q/D [W/N]": "Odvedené teplo na jednotku přidaného odporu – kompromis mezi body za chlazení a za odpor.",
+    "Bilance": "Rozdíl tepla z hotendu a tepla, které odnese vzduch výstupy (kontrola výpočtu, má být do ~2 %).",
+    "Kolísání Q": "Kolísání odvedeného tepla během posledních kontrol (ustálený výpočet) nebo pásmo 5–95 % "
+                  "v čase (dopočet v čase).",
+}
+
+
 class ResultsTab(QWidget):
     def __init__(self, ctrl, parent=None):
         super().__init__(parent)
@@ -506,20 +632,13 @@ class ResultsTab(QWidget):
         top.addWidget(self.plot_phi, 4)
         top.addWidget(self.plot_m, 3)
         cv.addLayout(top, 3)
-        self.cmp_table = _table(["Návrh", "v∞", "ṁ [g/s]", "u střed HB", "φ", "K", "Δp [Pa]", "Ztráta p0 [Pa]",
-                                 "Výstupy [g/s]", "Iterace", "Kolísání ṁ", "Výsledek", "Upozornění"], stretch=12)
-        self.cmp_table.horizontalHeaderItem(3).setToolTip(
-            "Rychlost |u| [m/s] ve středu dutiny heatboxu (průměr uzlů řezu do %.1f mm od středu; u dopočtu v čase "
-            "časový průměr). Proud ze vstupního otvoru jde obvykle středem – hodnota je rychlost jádra proudu."
-            % HB_POINT_R)
+        self.cmp_table = _table(FLOW_HEAD, stretch=len(FLOW_HEAD) - 1)
+        self.cmp_mode = None
         cv.addWidget(self.cmp_table, 2)
-        note = QLabel("K = Δp / (½ρu²) se vztahuje k otvoru heatboxu Ø16 a hnacímu rozdílu tlaků Δp = p0 vstupu − p "
-                      "výstupu. Nižší K = propustnější soustava; φ = u_ref / v∞ je podíl rychlosti volného proudu, "
-                      "který projde otvorem. Pro porovnání tvarů rozhoduje K (při stejném Cp0 a Cp výstupu i φ). "
-                      "Výstupy: kladně = vzduch odchází, záporně = výstup vzduch nasává.")
-        note.setWordWrap(True)
-        note.setStyleSheet("color: %s;" % K["dim"])
-        cv.addWidget(note)
+        self.cmp_note = QLabel()
+        self.cmp_note.setWordWrap(True)
+        self.cmp_note.setStyleSheet("color: %s;" % K["dim"])
+        cv.addWidget(self.cmp_note)
         self.sub.addTab(cmp_w, "Srovnání")
 
         # řezy
@@ -542,10 +661,41 @@ class ResultsTab(QWidget):
         self.plot_sl = Plot(size=(12, 4.2))
         sv.addWidget(self.plot_sl, 1)
         self.sl_note = QLabel("Řezy středem dutiny heatboxu: rovina x (pohled zepředu), y (z boku), z (shora). "
-                              "Kroužek = bod, ve kterém se měří rychlost ve středu heatboxu (sloupec „u střed HB“).")
+                              "Prázdná místa jsou hotend, dráty a šroub. U starého heatboxu (prázdná dutina) kroužek "
+                              "= bod, ve kterém se měří rychlost ve středu heatboxu.")
+        self.sl_note.setWordWrap(True)
         self.sl_note.setStyleSheet("color: %s;" % K["dim"])
         sv.addWidget(self.sl_note)
         self.sub.addTab(sl_w, "Řezy heatboxem")
+
+        # povrch hotendu: kde blok odevzdává teplo
+        ht_w = QWidget()
+        htv = QVBoxLayout(ht_w)
+        htv.setContentsMargins(0, 0, 0, 0)
+        htv.setSpacing(0)
+        hbar = QWidget()
+        hh = QHBoxLayout(hbar)
+        hh.setContentsMargins(14, 6, 14, 6)
+        self.ht_item = QComboBox()
+        self.ht_case = QComboBox()
+        self.ht_field = QComboBox()
+        for k, (lab, unit) in HOT_FIELDS.items():
+            self.ht_field.addItem("%s [%s]" % (lab, unit), k)
+        self.ht_field.setToolTip("Tepelný tok: kudy blok odevzdává teplo (kam míří proud). y+: kontrola mezní "
+                                 "vrstvy na hotendu – pro přestup tepla má být kolem 1 (do ~5).")
+        for w, lab in ((self.ht_item, "Návrh"), (self.ht_case, "Případ"), (self.ht_field, "Veličina")):
+            hh.addWidget(QLabel(lab))
+            hh.addWidget(w, 1 if w is self.ht_item else 0)
+        htv.addWidget(hbar)
+        self.ht_info = QLabel()
+        self.ht_info.setStyleSheet("color: %s; padding: 0 14px 4px 14px;" % K["muted"])
+        self.ht_info.setWordWrap(True)
+        htv.addWidget(self.ht_info)
+        self.ht_holder = QVBoxLayout()
+        htv.addLayout(self.ht_holder, 1)
+        self.ht_view = None
+        self._ht_shown = None
+        self.sub.addTab(ht_w, "Hotend")
 
         # proudnice
         st_w = QWidget()
@@ -561,12 +711,18 @@ class ResultsTab(QWidget):
         for n in (150, 300, 600):
             self.st_n.addItem("%d proudnic" % n, n)
         self.st_n.setCurrentIndex(1)
+        self.st_color = QComboBox()
+        self.st_color.addItem("barva: rychlost", "|u|")
+        self.st_color.addItem("barva: teplota", "T")
+        self.st_color.setToolTip("Teplota jen u výpočtů s přenosem tepla (objemová data stažená po 13. 12. 2026)")
+        self._st_last = None
         self.st_btn = QPushButton("Spočítat proudnice")
         self.st_btn.setProperty("primary", True)
         for w, lab in ((self.st_item, "Návrh"), (self.st_case, "Případ")):
             bh.addWidget(QLabel(lab))
             bh.addWidget(w, 1 if w is self.st_item else 0)
         bh.addWidget(self.st_n)
+        bh.addWidget(self.st_color)
         bh.addWidget(self.st_btn)
         self.st_info = QLabel()
         self.st_info.setStyleSheet("color: %s;" % K["muted"])
@@ -587,6 +743,10 @@ class ResultsTab(QWidget):
         self.sl_item.currentIndexChanged.connect(lambda *_: self._fill_cases(self.sl_item, self.sl_case))
         self.st_item.currentIndexChanged.connect(lambda *_: self._fill_cases(self.st_item, self.st_case, volume=True))
         self.st_btn.clicked.connect(self.compute_streamlines)
+        self.st_color.currentIndexChanged.connect(lambda *_: self._st_last and self.show_streamlines(*self._st_last))
+        for w in (self.ht_case, self.ht_field):
+            w.currentIndexChanged.connect(self.update_hotend)
+        self.ht_item.currentIndexChanged.connect(lambda *_: self._fill_cases(self.ht_item, self.ht_case))
         self.sub.currentChanged.connect(self._sub_changed)
         self.reload()
 
@@ -616,6 +776,11 @@ class ResultsTab(QWidget):
                 txt, col, tip = "nestaženo", K["dim"], "Výsledky zatím nejsou stažené."
             if ready:
                 tip += " Na clusteru je podle posledního stavu hotových dalších %d – stáhni výsledky." % ready
+            src = b.get("source") or {}
+            if src.get("kind") == "novy_heatbox":
+                txt += " · přepočet"
+                tip += ("\nPřepočet s novým heatboxem – geometrie kanálů z dávek %s."
+                        % ", ".join(short_batch(x) for x in src.get("from", [])))
             li = QListWidgetItem("%s · %d návrhů · %s" % (short_batch(b["id"]), n, txt))
             li.setData(Qt.UserRole, b["id"])
             li.setForeground(QColor(col))
@@ -653,10 +818,22 @@ class ResultsTab(QWidget):
             b["id"], b.get("created", ""), cb.MESH_PRESETS.get(b.get("mesh"), {}).get("label", b.get("mesh")),
             ", ".join("%g" % v for v in (b.get("setup") or {}).get("speeds", [])),
             ((b.get("setup") or {}).get("inlet") or {}).get("cp0", "–"), b.get("last_status_time", "neznámý"))
+            + ("\nHeatbox: %s" % self._batch_hb_label(b))
+            + (("\nPřenos tepla: vzduch %g °C, blok hotendu %g °C%s" % (
+                (b.get("setup") or {}).get("air_T", 20), (b.get("setup") or {}).get("hot_T"),
+                {"ocel": ", šroub ocelový (žebro)", "nerez": ", šroub nerezový (žebro)",
+                 "adiabaticky": ", šroub adiabatický"}.get((b.get("setup") or {}).get("bolt"), "")))
+               if (b.get("setup") or {}).get("hot_T") is not None else "\nBez přenosu tepla (jen průtok)")
             + ("\nNestacionární dopočet: %s, průměr %g τ" % (
                 {"auto": "jen nestabilní", "always": "vždy"}.get(((b.get("setup") or {}).get("transient") or {}).get("mode")),
                 ((b.get("setup") or {}).get("transient") or {}).get("window", 3))
                if ((b.get("setup") or {}).get("transient") or {}).get("mode") in ("auto", "always") else ""))
+
+    def _batch_hb_label(self, b):
+        kinds = {heatbox_kind(d) for d in self.items.values() if d.get("batch") is b and d.get("info")}
+        if not kinds:
+            kinds = {heatbox_kind(load_item(b, it["slug"])) for it in b["items"][:1]}
+        return ", ".join(HB_KIND_LABEL.get(k, k) for k in sorted(kinds))
 
     def label_of(self, d):
         """Popisek návrhu; u víc načtených dávek s časem dávky na začátku."""
@@ -728,7 +905,7 @@ class ResultsTab(QWidget):
 
     def _refresh_all(self):
         have = [(s, d) for s, d in self.items.items() if d["summary"]]
-        for combo in (self.sl_item, self.st_item):
+        for combo in (self.sl_item, self.st_item, self.ht_item):
             cur = combo.currentData()
             combo.blockSignals(True)
             combo.clear()
@@ -739,6 +916,7 @@ class ResultsTab(QWidget):
             combo.blockSignals(False)
         self._fill_cases(self.sl_item, self.sl_case)
         self._fill_cases(self.st_item, self.st_case, volume=True)
+        self._fill_cases(self.ht_item, self.ht_case)
         self.update_compare()
         self.update_slices()
 
@@ -761,18 +939,29 @@ class ResultsTab(QWidget):
         case_combo.blockSignals(False)
         if case_combo is self.sl_case:
             self.update_slices()
+        elif case_combo is self.ht_case:
+            self.update_hotend()
+
+    def _view3d(self, holder):
+        from pyvistaqt import QtInteractor
+        v = QtInteractor(self, auto_update=False)
+        v.set_background(K["vp"])
+        try:
+            v.enable_depth_peeling(number_of_peels=6)
+            v.add_camera_orientation_widget()
+        except Exception:  # noqa: BLE001
+            pass
+        holder.addWidget(v.interactor)
+        return v
 
     def _sub_changed(self, i):
-        if self.sub.widget(i) is not None and self.sub.tabText(i) == "3D proudnice" and self.st_view is None:
-            from pyvistaqt import QtInteractor
-            self.st_view = QtInteractor(self, auto_update=False)
-            self.st_view.set_background(K["vp"])
-            try:
-                self.st_view.enable_depth_peeling(number_of_peels=6)
-                self.st_view.add_camera_orientation_widget()
-            except Exception:  # noqa: BLE001
-                pass
-            self.st_holder.addWidget(self.st_view.interactor)
+        tab = self.sub.tabText(i) if self.sub.widget(i) is not None else ""
+        if tab == "3D proudnice" and self.st_view is None:
+            self.st_view = self._view3d(self.st_holder)
+        elif tab == "Hotend":
+            if self.ht_view is None:
+                self.ht_view = self._view3d(self.ht_holder)
+            self.update_hotend()
 
     # ------------------------------------------------------------ stažení
     def download(self):
@@ -806,7 +995,10 @@ class ResultsTab(QWidget):
                         skipped.append(it["label"])
                         continue
                     try:
-                        for rem, dst, size in cb.results_plan(c, b, it["slug"], with_volume=vol):
+                        # objemová data až u hotového návrhu (během výpočtu jsou to rozepsaná CSV o stovkách MB,
+                        # na konci se zabalí do .npz)
+                        vol_it = vol if s_.get("stage") == "done" else "none"
+                        for rem, dst, size in cb.results_plan(c, b, it["slug"], with_volume=vol_it):
                             plan.append((b, it, rem, dst, size))
                         got.add((b["id"], it["slug"]))
                     except FileNotFoundError:
@@ -918,19 +1110,85 @@ class ResultsTab(QWidget):
                 out.append((s, d))
         return out
 
+    def _set_cmp_mode(self, mode):
+        """Sloupce srovnání: "flow" (starší výpočty průtoku) nebo "thermal" (přenos tepla z hotendu)."""
+        if mode == self.cmp_mode:
+            return
+        from PySide6.QtWidgets import QHeaderView
+        self.cmp_mode = mode
+        head = THERM_HEAD if mode == "thermal" else FLOW_HEAD
+        t = self.cmp_table
+        t.setRowCount(0)
+        t.setColumnCount(len(head))
+        t.setHorizontalHeaderLabels(head)
+        hh = t.horizontalHeader()
+        hh.setSectionResizeMode(len(head) - 1, QHeaderView.Stretch)
+        for i, h in enumerate(head):
+            tip = THERM_TIPS.get(h) if mode == "thermal" else None
+            if h == "u střed HB":
+                tip = ("Rychlost |u| [m/s] ve středu dutiny heatboxu (průměr uzlů řezu do %.1f mm od středu; u dopočtu "
+                       "v čase časový průměr). Proud ze vstupního otvoru jde obvykle středem – hodnota je rychlost "
+                       "jádra proudu." % HB_POINT_R)
+            if tip:
+                t.horizontalHeaderItem(i).setToolTip(tip)
+        if mode == "thermal":
+            self.cmp_note.setText(
+                "Hlavní výsledek je Q – výkon topení, který blok hotendu potřebuje k udržení teploty (blok má pevnou "
+                "teplotu, dráty, šroub a stěny heatboxu jsou adiabatické). Pravidla rychlost měření chlazení "
+                "neuvádějí, proto se počítají všechny rychlosti. Body za chlazení i za odpor jsou poměrné k nejlepšímu "
+                "týmu – Q/D ukazuje, kolik tepla soustava odvede na jednotku odporu, který přidá. K = Δp / (½ρu²) "
+                "k otvoru Ø16. Výstupy: kladně = vzduch odchází, záporně = nasává.")
+        else:
+            self.cmp_note.setText(
+                "K = Δp / (½ρu²) se vztahuje k otvoru heatboxu Ø16 a hnacímu rozdílu tlaků Δp = p0 vstupu − p "
+                "výstupu. Nižší K = propustnější soustava; φ = u_ref / v∞ je podíl rychlosti volného proudu, "
+                "který projde otvorem. Pro porovnání tvarů rozhoduje K (při stejném Cp0 a Cp výstupu i φ). "
+                "Výstupy: kladně = vzduch odchází, záporně = výstup vzduch nasává. Starší výpočet průtoku se "
+                "starým heatboxem (prázdná dutina) – bez přenosu tepla.")
+
+    @staticmethod
+    def _f(v, fmt):
+        return "–" if v is None or not np.isfinite(v) else fmt % v
+
     def update_compare(self):
         rows, mrows = [], []
         data = []
-        for s, d in self.compared():
-            ms = metrics(d)
+        comp = self.compared()
+        kinds = {heatbox_kind(d) for _s, d in comp}
+        if len(kinds) > 1:
+            self.status.setText("Pozor: ve srovnání jsou návrhy se starým heatboxem (prázdná dutina) i s novým "
+                                "(hotend uvnitř) – výsledky nejsou přímo srovnatelné.")
+        all_ms = [(s, d, metrics(d)) for s, d in comp]
+        thermal = any(m["thermal"] is not None for _s, _d, ms in all_ms for m in ms) or (
+            not comp and self.cmp_mode == "thermal")
+        self._set_cmp_mode("thermal" if thermal else "flow")
+        f = self._f
+        for s, d, ms in all_ms:
             lab = self.label_of(d)
             data.append((self.chart_label(d), ms))
             for m in ms:
-                rows.append((lab, "%g" % m["v"], "%.2f" % (m["mdot"] * 1000),
-                             "–" if m["u_hb"] is None else "%.1f" % m["u_hb"], "%.3f" % m["phi"], "%.2f" % m["K"], "%.0f" % m["dp"], "%.0f" % m["dp0_loss"],
-                             " / ".join("%.2f" % (v * 1000) for v in m["mdot_out"].values()),
-                             str(m["iterations"]) + (" + čas" if m["mode"] == "transient" else ""), "–" if m["osc"] is None else "%.2f %%" % (100 * m["osc"]),
-                             self._conv_text(m), "; ".join(m["warn"]) or "–"))
+                it_txt = str(m["iterations"]) + (" + čas" if m["mode"] == "transient" else "")
+                if thermal:
+                    th = m["thermal"] or {}
+                    osc = th.get("q_osc")
+                    qb = th.get("Q_bolt")
+                    eb = th.get("eta_bolt") or []
+                    rows.append((lab, "%g" % m["v"], f(th.get("Q"), "%.3f"),
+                                 "–" if qb is None else ("%.3f" % qb + (" (η %.2f)" % (sum(eb) / len(eb)) if eb else "")),
+                                 f(th.get("G"), "%.4f"),
+                                 f(th.get("h"), "%.0f"), f(th.get("eps"), "%.3f"), f(th.get("T_out"), "%.1f"),
+                                 "%.2f" % (m["mdot"] * 1000), "%.2f" % m["K"],
+                                 f(None if th.get("D") is None else th["D"] * 1000, "%.1f"), f(th.get("QD"), "%.1f"),
+                                 "–" if th.get("bal") is None else "%.1f %%" % (100 * th["bal"]), it_txt,
+                                 "–" if osc is None else "%.2f %%" % (100 * osc),
+                                 self._conv_text(m), "; ".join(m["warn"]) or "–"))
+                else:
+                    rows.append((lab, "%g" % m["v"], "%.2f" % (m["mdot"] * 1000),
+                                 "–" if m["u_hb"] is None else "%.1f" % m["u_hb"], "%.3f" % m["phi"],
+                                 "%.2f" % m["K"], "%.0f" % m["dp"], "%.0f" % m["dp0_loss"],
+                                 " / ".join("%.2f" % (v * 1000) for v in m["mdot_out"].values()), it_txt,
+                                 "–" if m["osc"] is None else "%.2f %%" % (100 * m["osc"]),
+                                 self._conv_text(m), "; ".join(m["warn"]) or "–"))
                 mrows.append(m)
         from .cooling_dialog import _fill
         _fill(self.cmp_table, rows, align_from=1, max_rows=10)
@@ -939,11 +1197,14 @@ class ResultsTab(QWidget):
         for col in range(self.cmp_table.columnCount() - 1):
             hh.setSectionResizeMode(col, QHeaderView.Interactive)
             hh.resizeSection(col, max(hh.sectionSizeHint(col), self.cmp_table.sizeHintForColumn(col)) + 6)
+        res_col = self.cmp_table.columnCount() - 2
         for r, m in enumerate(mrows):
-            it = self.cmp_table.item(r, 11)
+            it = self.cmp_table.item(r, res_col)
             if it is not None and m["mode"] == "transient":
-                it.setToolTip("Ustálený výpočet: %s (%s).\nVýsledky jsou časové průměry nestacionárního dopočtu%s." % (
-                    "%.2f g/s" % (m["mdot_steady"] * 1000) if m["mdot_steady"] else "–", ", ".join(m["reasons"]),
+                q_st = (m["thermal"] or {}).get("Q_steady")
+                it.setToolTip("Ustálený výpočet: %s%s (%s).\nVýsledky jsou časové průměry nestacionárního dopočtu%s." % (
+                    "%.2f g/s" % (m["mdot_steady"] * 1000) if m["mdot_steady"] else "–",
+                    "" if q_st is None else ", Q %.3f W" % abs(q_st), ", ".join(m["reasons"]),
                     "" if m["drift"] is None else ", rozdíl průměrů 1. a 2. poloviny %.1f %%" % (100 * m["drift"])))
         for r, row in enumerate(rows):                   # upozornění zarovnat vlevo a zvýraznit
             it = self.cmp_table.item(r, len(row) - 1)
@@ -952,14 +1213,22 @@ class ResultsTab(QWidget):
                 if row[-1] != "–":
                     it.setForeground(QColor(K["amber"]))
                     it.setToolTip(row[-1].replace("; ", "\n"))
-        self._plot_bars(self.plot_K, data, "K", "Součinitel ztrát K (nižší = lepší)")
-        self._plot_bars(self.plot_phi, data, "phi", "Průtokový součinitel φ = u_ref / v∞ (vyšší = víc vzduchu)")
-        self._plot_bars(self.plot_m, data, "u_hb", "Rychlost ve středu heatboxu [m/s]", fmt="%.1f")
+        if thermal:
+            self._plot_bars(self.plot_K, data, "Q", "Odvedené teplo Q [W] (vyšší = lepší)", fmt="%.2f")
+            self._plot_bars(self.plot_phi, data, "QD", "Teplo na odpor chlazení Q/D [W/N] (vyšší = lepší)",
+                            fmt="%.0f")
+            self._plot_bars(self.plot_m, data, "eps", "Účinnost využití vzduchu ε", fmt="%.3f")
+        else:
+            self._plot_bars(self.plot_K, data, "K", "Součinitel ztrát K (nižší = lepší)")
+            self._plot_bars(self.plot_phi, data, "phi", "Průtokový součinitel φ = u_ref / v∞ (vyšší = víc vzduchu)")
+            self._plot_bars(self.plot_m, data, "u_hb", "Rychlost ve středu heatboxu [m/s]", fmt="%.1f")
 
     @staticmethod
     def _conv_text(m):
         if m["mode"] == "transient":
             return "průměr v čase"
+        if not m["converged"] and m.get("flow_conv") and m.get("thermal") is not None:
+            return "průtok ano, teplo NE"
         return "ano" if m["converged"] else "NE"
 
     def _plot_bars(self, plot, data, key, title, fmt="%.2f"):
@@ -974,9 +1243,10 @@ class ResultsTab(QWidget):
             xs, ys, conv = [], [], []
             for i, (_lab, ms) in enumerate(data):
                 m = next((m for m in ms if m["v"] == v), None)
-                if m is not None and m.get(key) is not None and np.isfinite(m[key]):
+                val = None if m is None else m.get(key, (m.get("thermal") or {}).get(key))
+                if val is not None and np.isfinite(val):
                     xs.append(i - 0.4 + w * (j + 0.5))
-                    ys.append(m[key])
+                    ys.append(val)
                     conv.append(m["converged"])
             bars = ax.bar(xs, ys, w * 0.92, color=SPEED_COLORS.get(v, SERIES[j % len(SERIES)]), label="%g m/s" % v)
             for bar, ok, y in zip(bars, conv, ys):
@@ -1001,7 +1271,7 @@ class ResultsTab(QWidget):
         """Data tří řezů: [{"X", "Y", "F", "U", "V" (složky rychlosti v rovině), "title", "xl", "yl", "mark"}
         nebo None], poznámka pod grafy. U otočeného heatboxu v jeho osách (souřadnice od středu dutiny)."""
         info = d["info"] or {}
-        hc = info.get("hb_center")
+        hc = None if heatbox_kind(d) == "hotend" else info.get("hb_center")    # s hotendem je střed v bloku
         fr = hb_frame(d)
         rot = fr is not None and fr["rotated"]
         views = ("zepředu", "z boku", "shora")
@@ -1016,7 +1286,7 @@ class ResultsTab(QWidget):
                 except Exception:  # noqa: BLE001
                     traceback.print_exc()
             try:
-                f = field_of(dat, field) if dat is not None else None
+                f = field_of(dat, field) + FIELD_SHIFT.get(field, 0.0) if dat is not None else None
                 P = _xyz(dat) if dat is not None else None
             except (KeyError, ValueError):
                 f = P = None
@@ -1113,7 +1383,7 @@ class ResultsTab(QWidget):
         if not vmax > vmin:
             vmax = vmin + 1e-6
         import matplotlib.tri as mtri
-        cmap = "viridis" if field == "velocity-magnitude" else "coolwarm"
+        cmap = {"velocity-magnitude": "viridis", "temperature": "inferno"}.get(field, "coolwarm")
         last = None
         for k, pn in enumerate(panels):
             ax = fig.add_subplot(1, 3, k + 1)
@@ -1157,6 +1427,79 @@ class ResultsTab(QWidget):
             cb_.ax.tick_params(colors=K["muted"], labelsize=7)
         self.plot_sl.canvas.draw_idle()
 
+    # ------------------------------------------------------------ hotend
+    def update_hotend(self, *_):
+        if self.ht_view is None:            # 3D pohled vzniká až při otevření záložky
+            return
+        p = self.ht_view
+        d = self.items.get(self.ht_item.currentData())
+        case = self.ht_case.currentData()
+        field = self.ht_field.currentData()
+        key = (self.ht_item.currentData(), case, field)
+        if key == self._ht_shown:
+            return
+        p.clear_actors()                    # odstraní i stupnici
+        res = None
+        if d and case:
+            try:
+                res = hotend_map(d, case)
+            except Exception as e:  # noqa: BLE001
+                traceback.print_exc()
+                self.ht_info.setText("Mapu hotendu nejde načíst: %s" % e)
+        if res is None:
+            if d and case and heatbox_kind(d) != "hotend":
+                self.ht_info.setText("Tento výpočet je starší výpočet průtoku se starým heatboxem – bez hotendu.")
+            elif d and case:
+                self.ht_info.setText("Mapa povrchu hotendu pro tento případ není ve výsledcích.")
+            else:
+                self.ht_info.setText("Stáhni výsledky dávky s přenosem tepla.")
+            self._ht_shown = None
+            p.render()
+            return
+        surf, others = res
+        if field not in surf.point_data:
+            self.ht_info.setText("Veličina %s není v exportu hotendu." % HOT_FIELDS[field][0])
+            self._ht_shown = None
+            p.render()
+            return
+        vals = np.asarray(surf[field], float)
+        lab, unit = HOT_FIELDS[field]
+        hi = float(np.nanpercentile(vals, 99)) if np.isfinite(vals).any() else 1.0
+        p.add_mesh(surf, scalars=field, cmap="inferno" if field == "heat-flux" else "viridis",
+                   clim=(0.0, max(hi, 1e-6)), smooth_shading=True, show_edges=False,
+                   scalar_bar_args={"title": "q [W/m²]" if field == "heat-flux" else "y+", "color": K["muted"],
+                                    "vertical": True, "position_x": 0.87, "position_y": 0.2, "height": 0.6,
+                                    "width": 0.04})
+        for name, poly in others.items():
+            if name == "heatbox":
+                p.add_mesh(poly, color=K["heat"], opacity=0.07)
+            else:
+                p.add_mesh(poly, color="#4F78B0" if name == "hb_wires" else "#A3ABA6", smooth_shading=True)
+        first = self._ht_shown is None or self._ht_shown[0] != key[0]
+        self._ht_shown = key
+        if first:
+            p.camera_position = "iso"
+            p.reset_camera()
+            p.camera.zoom(1.3)
+        p.render()
+        summ = next((c for c in (d["summary"] or {}).get("cases", []) if c["name"] == case), {})
+        th = summ.get("thermal") or {}
+        A = float(surf.area) * 1e-6
+        mt = next((m_ for m_ in metrics(d) if m_["name"] == case), {}).get("thermal") or {}
+        txt = "Q = %s W" % ("–" if mt.get("Q") is None else "%.3f" % mt["Q"])
+        if mt.get("Q_bolt") is not None:
+            txt += " (hotend %.3f + šroub %.3f)" % (mt["Q_hotend"], mt["Q_bolt"])
+        txt += " · plocha hotendu %.0f mm²" % (A * 1e6)
+        if field == "heat-flux":
+            txt += " · střední tok %.0f W/m², max %.0f W/m² (99 %%: %.0f)" % (
+                np.nanmean(vals), np.nanmax(vals), hi)
+        else:
+            txt += " · y+ střední %.2f, 95 %% bodů pod %.2f, max %.2f" % (
+                np.nanmean(vals), np.nanpercentile(vals, 95), np.nanmax(vals))
+        if summ.get("mode") == "transient":
+            txt += " · mapa je okamžitá hodnota na konci dopočtu v čase, Q je časový průměr"
+        self.ht_info.setText(txt)
+
     # ------------------------------------------------------------ proudnice
     def compute_streamlines(self):
         s, case = self.st_item.currentData(), self.st_case.currentData()
@@ -1185,6 +1528,7 @@ class ResultsTab(QWidget):
             if err is not None:
                 self.st_info.setText("Proudnice selhaly: %s" % err)
                 return
+            self._st_last = res
             self.show_streamlines(*res)
         j = Job(work, self)
         self.jobs.append(j)
@@ -1203,25 +1547,81 @@ class ResultsTab(QWidget):
                 p.add_mesh(poly, color=K["amber"])
             elif name == "heatbox":
                 p.add_mesh(poly, color=K["heat"], opacity=0.18)
+            elif name == "hotend":
+                p.add_mesh(poly, color="#E0532F", smooth_shading=True)
+            elif name in ("hb_wires", "hb_bolt", "hb_bolt_top", "hb_bolt_bot"):
+                p.add_mesh(poly, color="#4F78B0" if name == "hb_wires" else "#A3ABA6", smooth_shading=True)
             else:
                 p.add_mesh(poly, color=K["chan"], opacity=0.15)
         if lines is not None and lines.n_points:
-            p.add_mesh(lines, scalars="|u|", cmap="viridis", clim=(0, vmax), line_width=1.6,
-                       scalar_bar_args={"title": "|u| [m/s]", "color": K["muted"], "vertical": True,
-                                        "position_x": 0.88, "position_y": 0.2, "height": 0.6, "width": 0.05})
+            want = self.st_color.currentData()
+            if want == "T" and "T" in lines.point_data:
+                T = np.asarray(lines["T"], float)
+                lo, hi = float(np.nanpercentile(T, 1)), float(np.nanpercentile(T, 99.5))
+                p.add_mesh(lines, scalars="T", cmap="inferno", clim=(lo, max(hi, lo + 0.1)), line_width=1.6,
+                           scalar_bar_args={"title": "T [°C]", "color": K["muted"], "vertical": True,
+                                            "position_x": 0.88, "position_y": 0.2, "height": 0.6, "width": 0.05})
+            else:
+                if want == "T":
+                    self.st_info.setText("Teplota v objemových datech není (výpočet bez přenosu tepla).")
+                p.add_mesh(lines, scalars="|u|", cmap="viridis", clim=(0, vmax), line_width=1.6,
+                           scalar_bar_args={"title": "|u| [m/s]", "color": K["muted"], "vertical": True,
+                                            "position_x": 0.88, "position_y": 0.2, "height": 0.6, "width": 0.05})
         p.camera_position = "iso"
         p.reset_camera()
         p.camera.zoom(1.5)
         p.render()
-        self.st_info.setText("%d bodů proudnic" % (0 if lines is None else lines.n_points))
+        if not (self.st_color.currentData() == "T" and (lines is None or "T" not in lines.point_data)):
+            self.st_info.setText("%d bodů proudnic" % (0 if lines is None else lines.n_points))
 
     def shutdown(self):
         self._closing = True
-        if self.st_view is not None:
-            try:
-                self.st_view.close()
-            except Exception:  # noqa: BLE001
-                pass
+        for v in (self.st_view, self.ht_view):
+            if v is not None:
+                try:
+                    v.close()
+                except Exception:  # noqa: BLE001
+                    pass
+
+
+_HOT_CACHE = {}
+
+
+def hotend_map(item, case):
+    """Povrch hotendu z geometrie dávky (geometry/system.stl, blok 'hotend') s hodnotami z exportu
+    hotend_<případ>.csv (nejbližší uzel sítě). Tepelný tok otočený tak, aby teplo z bloku bylo kladné.
+    Vrací (PolyData, {jméno: PolyData okolních těles}) nebo None. Pamatuje se podle souboru a času změny."""
+    import pyvista as pv
+    from vtkmodules.vtkCommonDataModel import vtkStaticPointLocator
+    path = os.path.join(item["dir"], "hotend_%s.csv" % case)
+    stl = os.path.join(cb.item_dir(item["batch"], item["slug"]), "geometry", "system.stl")
+    if not (os.path.isfile(path) and os.path.isfile(stl)):
+        return None
+    key = (path, os.path.getmtime(path))
+    if key in _HOT_CACHE:
+        return _HOT_CACHE[key]
+    solids = read_solids(stl)
+    surf = solids.pop("hotend", None)
+    if surf is None or not surf.n_points:
+        return None
+    d = read_fluent_ascii(path)
+    P = _xyz(d)
+    cloud = pv.PolyData(P)
+    loc = vtkStaticPointLocator()
+    loc.SetDataSet(cloud)
+    loc.BuildLocator()
+    idx = np.fromiter((loc.FindClosestPoint(q) for q in np.asarray(surf.points, float)), int, surf.n_points)
+    for k in HOT_FIELDS:
+        try:
+            v = np.asarray(field_of(d, k), float)
+        except KeyError:
+            continue
+        if k == "heat-flux" and np.nansum(v) < 0:
+            v = -v
+        surf[k] = v[idx]
+    others = {n: p for n, p in solids.items() if n in ("hb_wires", "hb_bolt", "hb_bolt_top", "hb_bolt_bot", "heatbox")}
+    _HOT_CACHE[key] = (surf, others)
+    return _HOT_CACHE[key]
 
 
 def read_solids(stl_path):
@@ -1258,13 +1658,19 @@ def streamlines(volume_path, stl_path, n_lines=300, progress=None):
     say("Interpoluji pole (%d bodů)…" % len(P))
     cloud = pv.PolyData(P)
     cloud["U"] = U
+    try:                                        # výpočty s přenosem tepla mají i teplotu
+        T = field_of(d, "temperature")[ok] - 273.15
+        cloud["T"] = T
+    except KeyError:
+        T = None
     lo, hi = P.min(axis=0), P.max(axis=0)
     # rozteč mřížky: ~0.6 mm, max ~3 mil. bodů
     vol = np.prod(np.maximum(hi - lo, 1.0))
     h = max(0.6, (vol / 3.0e6) ** (1.0 / 3.0))
     dims = np.maximum((np.ceil((hi - lo) / h)).astype(int) + 1, 2)
     grid = pv.ImageData(dimensions=dims, spacing=(h, h, h), origin=lo)
-    gi = grid.interpolate(cloud, radius=1.2 * h, sharpness=2.0, strategy="null_value", null_value=0.0)
+    gi = grid.interpolate(cloud, radius=1.2 * h, sharpness=2.0, strategy="null_value",
+                          null_value=0.0 if T is None else float(np.nanmin(T)))
     gi.set_active_vectors("U")
     solids = read_solids(stl_path) if os.path.isfile(stl_path) else {}
     seeds = []

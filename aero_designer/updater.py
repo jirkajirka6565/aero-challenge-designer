@@ -1,4 +1,4 @@
-"""Aktualizace aplikace z GitHubu (soukromý repozitář, přes git).
+"""Aktualizace aplikace z GitHubu (veřejný repozitář, přes git).
 
 Složka aplikace je klon repozitáře. Při spuštění se stáhne stav větve `main`; když je na GitHubu novější verze,
 nahraje se ještě před otevřením okna (případně se doinstalují knihovny z requirements.txt) a aplikace se spustí

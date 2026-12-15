@@ -13,9 +13,10 @@ os.environ.setdefault("QT_API", "pyside6")
 import numpy as np
 import pyvista as pv
 from pyvistaqt import QtInteractor
-from PySide6.QtCore import QTimer, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QCursor
-from PySide6.QtWidgets import QVBoxLayout, QWidget
+from PySide6.QtWidgets import (QCheckBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QSlider, QToolButton,
+                               QVBoxLayout, QWidget)
 
 from .theme import K
 
@@ -57,11 +58,91 @@ def _luma(hexcol):
     return 0.299 * r + 0.587 * g + 0.114 * b
 
 
+HB_ROLE_COLOR = {"hotend": "#E0532F", "wires": "#4F78B0", "bolt": "#A3ABA6"}   # vnitřek heatboxu – vždy plný
+OPACITY_DEFAULT = {"body": 0.5, "interier": 0.35, "heatbox": 0.6}
+
+
+class ViewOptions(QFrame):
+    """Panel v levém horním rohu 3D okna: zobrazení karoserie a viditelnost karoserie, interiéru a heatboxu."""
+    bodyToggled = Signal(bool)
+    opacityChanged = Signal(str, float)
+    ROWS = (("body", "Karoserie"), ("interier", "Interiér"), ("heatbox", "Heatbox"))
+
+    def __init__(self, op, parent=None):
+        super().__init__(parent)
+        self.setObjectName("ViewOpts")
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setStyleSheet("#ViewOpts { background: %s; border: 1px solid %s; border-radius: 6px; }"
+                           "QLabel { color: %s; background: transparent; } QCheckBox { background: transparent; }"
+                           % (K["panel"], K["line"], K["muted"]))
+        v = QVBoxLayout(self)
+        v.setContentsMargins(10, 6, 10, 8)
+        v.setSpacing(4)
+        head = QHBoxLayout()
+        head.setSpacing(6)
+        self.body = QCheckBox("Karoserie")
+        self.body.setChecked(True)
+        self.body.setToolTip("Zobrazit / skrýt karoserii (kanály a díly uvnitř zůstanou)")
+        self.body.toggled.connect(self.bodyToggled)
+        self.fold = QToolButton()
+        self.fold.setText("▾")
+        self.fold.setToolTip("Sbalit / rozbalit viditelnost dílů")
+        self.fold.setStyleSheet("QToolButton { border: none; background: transparent; color: %s; padding: 0 2px; }"
+                                % K["dim"])
+        self.fold.clicked.connect(self._toggle_fold)
+        head.addWidget(self.body)
+        head.addStretch(1)
+        head.addWidget(self.fold)
+        v.addLayout(head)
+        self.box = QWidget()
+        self.box.setStyleSheet("background: transparent;")
+        g = QGridLayout(self.box)
+        g.setContentsMargins(0, 2, 0, 0)
+        g.setHorizontalSpacing(8)
+        g.setVerticalSpacing(2)
+        cap = QLabel("Viditelnost")
+        cap.setStyleSheet("color: %s; font-size: 10px;" % K["dim"])
+        g.addWidget(cap, 0, 0, 1, 3)
+        self.sliders, self.values = {}, {}
+        for r, (key, name) in enumerate(self.ROWS, start=1):
+            sl = QSlider(Qt.Horizontal)
+            sl.setRange(5, 100)
+            sl.setFixedWidth(110)
+            sl.setValue(int(round(op[key] * 100)))
+            val = QLabel("%d %%" % sl.value())
+            val.setFixedWidth(34)
+            sl.valueChanged.connect(lambda x, k=key, lab=val: (lab.setText("%d %%" % x),
+                                                              self.opacityChanged.emit(k, x / 100.0)))
+            g.addWidget(QLabel(name), r, 0)
+            g.addWidget(sl, r, 1)
+            g.addWidget(val, r, 2)
+            self.sliders[key], self.values[key] = sl, val
+        v.addWidget(self.box)
+        self.adjustSize()
+
+    def _toggle_fold(self):
+        on = not self.box.isVisible()
+        self.box.setVisible(on)
+        self.fold.setText("▾" if on else "▸")
+        self.adjustSize()
+
+    def set_body_checked(self, on):
+        self.body.blockSignals(True)
+        self.body.setChecked(bool(on))
+        self.body.blockSignals(False)
+
+    def set_body_slider(self, enabled, why=""):
+        sl = self.sliders["body"]
+        sl.setEnabled(enabled)
+        sl.setToolTip("" if enabled else why)
+
+
 class Viewport3D(QWidget):
     picked = Signal(object)        # výběr bodu kanálu: {"kind": "point"|"port", "p": (3,), "key": ...} nebo None
     _cutDone = Signal(object)      # výsledek řezu kanálů z vlákna
     partContext = Signal(str, object)   # pravé tlačítko na dílu (kategorie, globální poloha kurzoru)
     rotateModeChanged = Signal(bool)    # otáčení heatboxu vypnuté z pohledu (Esc)
+    bodyToggled = Signal(bool)          # zaškrtávátko Karoserie v panelu vlevo nahoře
 
     def __init__(self, ctrl=None, vs=None, parent=None):
         super().__init__(parent)
@@ -129,11 +210,53 @@ class Viewport3D(QWidget):
         iren = self.plotter.iren.interactor
         iren.AddObserver("RightButtonPressEvent", self._on_rpress, 10.0)
         iren.AddObserver("RightButtonReleaseEvent", self._on_rrelease, 10.0)
+        # panel viditelnosti vlevo nahoře (vlastní nativní okno – leží nad OpenGL plochou VTK)
+        from . import local_settings as ls
+        self.op = {}
+        for k, dv in OPACITY_DEFAULT.items():
+            try:
+                self.op[k] = min(max(float(ls.get("view/opacity_" + k, dv)), 0.05), 1.0)
+            except (TypeError, ValueError):
+                self.op[k] = dv
+        self.inner_actors = []
+        self.opts = ViewOptions(self.op, self)
+        self.opts.setAttribute(Qt.WA_NativeWindow, True)
+        self.opts.bodyToggled.connect(self.bodyToggled)
+        self.opts.opacityChanged.connect(self.set_opacity)
+        self.opts.move(10, 10)
+        self.opts.show()
+        self.opts.raise_()
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        if getattr(self, "opts", None) is not None:
+            self.opts.show()
+            self.opts.raise_()
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        if getattr(self, "opts", None) is not None:
+            self.opts.move(10, 10)
+            self.opts.raise_()
+
+    def set_opacity(self, key, val):
+        """Viditelnost (neprůhlednost) karoserie, interiéru nebo stěn heatboxu; pamatuje se v tomto počítači."""
+        from . import local_settings as ls
+        self.op[key] = float(val)
+        ls.put("view/opacity_" + key, round(float(val), 2))
+        if key == "body":
+            self._style_body()
+        else:
+            for a in self.part_actors.get(key, []):
+                if a not in self.inner_actors:
+                    a.GetProperty().SetOpacity(self.op[key])
+        self.plotter.render()
 
     # ------------------------------------------------------------ platforma
     def set_platform(self, plat):
         self.plotter.clear_actors()
         self.layers, self.meshes, self.part_actors = {}, {}, {}
+        self.inner_actors = []
         self.body_actor = None
         self.wire_actor = None
         self.grid_actors = []
@@ -142,8 +265,13 @@ class Viewport3D(QWidget):
             faces = np.column_stack([np.full(len(part.tris), 3), part.tris]).ravel()
             mesh = pv.PolyData(part.points, faces).compute_normals(split_vertices=True, feature_angle=35, auto_orient_normals=False)
             st = PART_STYLE.get(part.category, PART_STYLE["ostatni"])
-            a = self.plotter.add_mesh(mesh, color=st["color"], opacity=st["opacity"], smooth_shading=True,
+            inner = bool(getattr(part, "inner", False))
+            color = HB_ROLE_COLOR.get(getattr(part, "role", ""), "#C0563F") if inner else st["color"]
+            opacity = 1.0 if inner else self.op.get(part.category, st["opacity"])
+            a = self.plotter.add_mesh(mesh, color=color, opacity=opacity, smooth_shading=True,
                                       specular=0.25, specular_power=25, name="part_%d" % k)
+            if inner:
+                self.inner_actors.append(a)
             if part.category == "podvozek":
                 m = a.GetMapper()
                 m.SetResolveCoincidentTopologyToPolygonOffset()
@@ -626,6 +754,11 @@ class Viewport3D(QWidget):
         self.plotter.render()
 
     def _style_body(self):
+        if getattr(self, "opts", None) is not None:
+            why = ("Vizualizace je vždy neprůhledná" if self.render_mode else
+                   "Vypni Neprůhledný" if self.opaque else "Při úpravě sítě je karoserie skoro plná" if self.edit_mode
+                   else "")
+            self.opts.set_body_slider(not why, why)
         if self.body_actor is None:
             return
         prop = self.body_actor.GetProperty()
@@ -652,7 +785,7 @@ class Viewport3D(QWidget):
             prop.SetSpecularPower(20)
         else:
             prop.SetColor(pv.Color(K["secc"]).float_rgb)
-            prop.SetOpacity(0.5)
+            prop.SetOpacity(self.op.get("body", 0.5))
             prop.SetAmbient(0.0)
             prop.SetDiffuse(1.0)
             prop.SetSpecular(0.35)
@@ -1202,7 +1335,13 @@ class Viewport3D(QWidget):
         ang = total if free else snap(total, self.rot_snap)
         self._drag = ("rot", ax, a0, m0, tan, start, total, R0, last, key)
         self._rot_shown = ang                               # úhel po přichycení (popisek)
-        self.ctrl.rotate_part(euler_deg(axis_matrix(ax, ang) @ R0), key=key, start=start)
+        rot = self.ctrl.rotate_part(euler_deg(axis_matrix(ax, ang) @ R0), key=key, start=start, drag=True)
+        if rot is not None:                                 # o jiný díl se otočení zastaví – ukázat skutečný úhel
+            from .pose import rot_matrix
+            M = rot_matrix(rot) @ R0.T
+            u, v = self._ring_basis(ax)
+            self._rot_shown = float(np.degrees(np.arctan2(float(v @ M @ u), float(u @ M @ u))))
+            self._update_rot_gizmo()
 
     # ------------------------------------------------------------ pravé tlačítko na dílu
     def _on_rpress(self, obj, ev):
