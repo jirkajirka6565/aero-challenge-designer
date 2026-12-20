@@ -57,29 +57,58 @@ def _is_hb_solid(name):
 
 
 # ------------------------------------------------------------------ zdroje
+def _source(b, it, root=None, need_results=True):
+    """Návrh dávky jako zdroj přepočtu, nebo None (chybí geometrie, case.json, případně stažené výsledky)."""
+    d = cb.item_dir(b, it["slug"], root)
+    if not (os.path.isfile(os.path.join(d, "geometry", "system.stl")) and os.path.isfile(os.path.join(d, "case.json"))):
+        return None
+    if need_results and not os.path.isfile(os.path.join(d, "results", "summary.json")):
+        return None
+    try:
+        with open(os.path.join(d, "case.json"), encoding="utf-8") as fh:
+            case = json.load(fh)
+    except Exception:  # noqa: BLE001
+        return None
+    return {"id": "%s/%s" % (b["id"], it["slug"]), "batch": b["id"], "slug": it["slug"],
+            "label": case.get("label", it.get("label", it["slug"])), "model": case.get("model", ""),
+            "title": case.get("title", ""), "key": case.get("key", it.get("key", it["slug"])),
+            "nid": case.get("nid", ""), "dir": d, "case": case,
+            "kind": (case.get("heatbox") or {}).get("model", "dutina"),
+            "speeds": [float(c["v"]) for c in case.get("cases", [])], "created": b.get("created", "")}
+
+
 def sources(root=None):
     """Návrhy ze všech dávek se staženými výsledky a uloženou geometrií:
     [{id, batch, slug, label, model, title, key, dir, case, kind, speeds, created}] (nejnovější dávky první)."""
     out = []
     for b in cb.list_batches(root):
         for it in b.get("items", []):
-            d = cb.item_dir(b, it["slug"], root)
-            stl = os.path.join(d, "geometry", "system.stl")
-            if not (os.path.isfile(stl) and os.path.isfile(os.path.join(d, "results", "summary.json"))
-                    and os.path.isfile(os.path.join(d, "case.json"))):
-                continue
-            try:
-                with open(os.path.join(d, "case.json"), encoding="utf-8") as fh:
-                    case = json.load(fh)
-            except Exception:  # noqa: BLE001
-                continue
-            out.append({"id": "%s/%s" % (b["id"], it["slug"]), "batch": b["id"], "slug": it["slug"],
-                        "label": case.get("label", it.get("label", it["slug"])), "model": case.get("model", ""),
-                        "title": case.get("title", ""), "key": case.get("key", it.get("key", it["slug"])),
-                        "nid": case.get("nid", ""), "dir": d, "case": case,
-                        "kind": (case.get("heatbox") or {}).get("model", "dutina"),
-                        "speeds": [float(c["v"]) for c in case.get("cases", [])], "created": b.get("created", "")})
+            src = _source(b, it, root)
+            if src is not None:
+                out.append(src)
     return out
+
+
+def batch_sources(batch, root=None):
+    """Všechny návrhy jedné dávky s uloženou geometrií (výsledky nemusí být stažené)."""
+    return [s for s in (_source(batch, it, root, need_results=False) for it in batch.get("items", [])) if s]
+
+
+def batch_compatible(batch, root=None):
+    """Dávka počítaná s novým heatboxem (hotend) – jde přepočítat s aktuálními skripty (recompute). Dávky se
+    starým heatboxem (prázdná dutina) mají Přepočítat s novým heatboxem."""
+    srcs = batch_sources(batch, root)
+    return bool(srcs) and len(srcs) == len(batch.get("items", [])) and all(s["kind"] == "hotend" for s in srcs)
+
+
+def recompute(batch, platform, progress=None, root=None):
+    """Stejná dávka znovu jako nová dávka: stejné návrhy (geometrie kanálů ze system.stl), rychlosti, nastavení
+    a síť, ale heatbox, síťovací a výpočetní skripty i jejich parametry z aktuální verze aplikace. Původní
+    výsledky zůstanou. Vrací (batch, přeskočené)."""
+    setup = copy.deepcopy(batch.get("setup") or {})
+    speeds = setup.get("speeds") or sorted({v for s in batch_sources(batch, root) for v in s["speeds"]}) or [35.0]
+    return prepare(batch_sources(batch, root), platform, setup, speeds, batch.get("mesh", "standard"), progress,
+                   root, kind="prepocet")
 
 
 # ------------------------------------------------------------------ poloha heatboxu
@@ -240,9 +269,11 @@ def item_outlets(case):
 
 
 # ------------------------------------------------------------------ nová dávka
-def prepare(srcs, platform, setup, speeds, mesh_preset="standard", progress=None, root=None):
+def prepare(srcs, platform, setup, speeds, mesh_preset="standard", progress=None, root=None, kind="novy_heatbox"):
     """Připraví lokálně novou dávku ze starých geometrií s novým heatboxem. setup: nastavení z dialogu (vzduch,
-    blok, šroub, vstup, dopočet), speeds: rychlosti [m/s]. Vrací (batch, [(návrh, chyba)] přeskočené)."""
+    blok, šroub, vstup, dopočet), speeds: rychlosti [m/s]; kind: druh dávky do batch["source"] ("novy_heatbox" =
+    starší výsledky s novým heatboxem, "prepocet" = stejná dávka s aktuálními skripty). Vrací (batch,
+    [(návrh, chyba)] přeskočené)."""
     root = root or cb.LOCAL_ROOT
     bid = cb.new_batch_id()
     bdir = os.path.join(root, bid)
@@ -276,7 +307,7 @@ def prepare(srcs, platform, setup, speeds, mesh_preset="standard", progress=None
     batch = {"id": bid, "created": time.strftime("%Y-%m-%d %H:%M:%S"), "mesh": mesh_preset,
              "setup": {k: v for k, v in cc.merged_setup(base).items() if k != "outlets"},
              "remote_dir": "%s/_batch/%s" % (cb.REMOTE_ROOT, bid),
-             "source": {"kind": "novy_heatbox", "from": sorted({s["batch"] for s in srcs})},
+             "source": {"kind": kind, "from": sorted({s["batch"] for s in srcs})},
              "items": [{k: it[k] for k in ("slug", "key", "label", "model", "title", "remote_dir")} for it in items]}
     cb.save_batch(batch, root)
     return batch, skipped

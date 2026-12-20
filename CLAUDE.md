@@ -16,7 +16,7 @@ mm; x podélně (**předek auta = −x**), y příčně (levý bok −y, pravý 
 ## Struktura (`aero_designer/`)
 | Modul | Co dělá |
 |---|---|
-| `platform_step.py` | Načtení platformy ze STEP (gmsh), kategorie dílů, odvozené rozměry. **Heatbox se vždy nahradí** podrobným modelem `resources/heatbox_full.stp` (hotend, dráty, šroub; vnitřní díly mají `Part.inner=True`). |
+| `platform_step.py` | Načtení platformy ze STEP (gmsh), kategorie dílů, odvozené rozměry. **Heatbox se vždy nahradí** podrobným modelem `resources/heatbox_full.stp` (hotend, dráty, šroub; vnitřní díly mají `Part.inner=True`). **Interiér se vždy nahradí** aktuálním modelem `resources/interier.stp` (KOPYTO_FINAL z 20. 12. 2026, `_replace_interior`: střed v x, y a dno jako interiér platformy). |
 | `geometry.py` | Parametrická karoserie: boční obrys, půdorys, průřezy, podběhy; `Design` (návrh), `body_key()` pro paměť odvozených tvarů. |
 | `channels.py` | Kanály (trubice): osa, rámce, průřezy, NACA sání, zrcadlení, napojení na otvory heatboxu (`heatbox_ports`). Sestavené kanály se pamatují (`_BUILT`). |
 | `model.py` | Projekt `.acd` (JSON), modely, historie kroků se odbočkami, rozpracované změny, undo/redo. |
@@ -27,7 +27,7 @@ mm; x podélně (**předek auta = −x**), y příčně (levý bok −y, pravý 
 | `collision.py` | Kolize heatboxu, interiéru a podvozku (deska, držáky, kola s nápravami): přesná znaménková vzdálenost od sítí (mřížka trojúhelníků + pseudonormály, vnitřek z paprsků), heatbox = plná krychle + šroub. Posun / otočení dílu se zastaví v dotyku (přesah `TOL` 0,1 mm), při tažení klouže; `resolve` odsune díl z kolize, `default_layout` = výchozí rozmístění bez kolizí. Staví se na pozadí po načtení platformy (~3 s). |
 | `cooling_cfd.py`, `cfd_heatbox.py` | Geometrie pro CFD vnitřního proudění: stěny kanálů, vstupy/výstupy, skořepina heatboxu, vnitřní díly (`inner_parts`: hotend, dráty, šroub), bod tekutiny (`fluid_point`), vlastnosti vzduchu (`air_props`). |
 | `cfd_batch.py`, `cfd_send.py`, `cluster.py`, `remote/` | Dávky na cluster Chronos (SSH/SFTP), skripty Fluent Meshing (`mesh.py`) a solveru (`solve.py`), `run_item.sh`, `worker.sh`. |
-| `cfd_rerun.py` | Přepočet stažených výsledků s novým heatboxem: z dávky vezme `geometry/system.stl` (stěny kanálů, vstupy, výstupy) a polohu heatboxu (`hb_frame`, u starších dávek ze skořepiny ve STL), heatbox nahradí současným modelem a připraví novou tepelnou dávku (`batch["source"]`, `case["source"]`). Tlačítko Přepočítat s novým heatboxem v Nastavení, dialog `cfd_send.RerunDialog` (návrhy, rychlosti, síť, uzly). |
+| `cfd_rerun.py` | Přepočet stažených výsledků s novým heatboxem: z dávky vezme `geometry/system.stl` (stěny kanálů, vstupy, výstupy) a polohu heatboxu (`hb_frame`, u starších dávek ze skořepiny ve STL), heatbox nahradí současným modelem a připraví novou tepelnou dávku (`batch["source"]`, `case["source"]`). Tlačítko Přepočítat s novým heatboxem v Nastavení, dialog `cfd_send.RerunDialog` (návrhy, rychlosti, síť, uzly). Tlačítko **Přepočítat** v Odeslání (`recompute`, jen dávky s novým heatboxem – `batch_compatible`): stejná dávka znovu jako nová dávka (`source.kind = "prepocet"`) se stejnými návrhy, rychlostmi, nastavením a sítí, ale s aktuálním heatboxem, skripty i jejich parametry; nová síť i výpočet, původní výsledky zůstanou. |
 | `cfd_results.py` | Tab Výsledky: stažení, srovnání (tepelné: Q, G, h̄, ε, T výstupu, Q/D; starší průtokové: K, φ, ṁ, u ve středu HB), řezy heatboxem (i teplota), mapa tepelného toku po hotendu, proudnice (rychlost / teplota). |
 | `cooling_import.py`, `inventor_io.py` | Import chladicí soustavy z Inventoru / STEP do kanálů. |
 | `updater.py`, `shortcuts.py`, `local_settings.py` | Aktualizace, zástupci, nastavení jen pro tento počítač (QSettings). |
@@ -51,19 +51,39 @@ mm; x podélně (**předek auta = −x**), y příčně (levý bok −y, pravý 
   těles a stěn (střed dutiny leží v bloku).
 - Síť (`MESH_PRESETS`): celá soustava `size`; hotend a vodivý šroub jemněji (`hot`, standard 0,15–0,5 mm, s mezní
   vrstvou); dráty (a adiabatický šroub) (`obst`) bez mezní vrstvy (`"bl": False` v PARTS – ve FTM má úloha seznam stěn až po prvním Execute, proto `scope_bl` v
-  `mesh.py` překážky vyřadí dodatečně a zapíše `bl_zones` do mesh_info); globální min. velikost = nejmenší místní.
+  `mesh.py` překážky vyřadí dodatečně a zapíše `bl_zones` do mesh_info). Omezení mezní vrstvy (`scope_bl`, přepínač `SCOPE_BL`) je **vypnuté**: v první tepelné dávce (15. 12. 2026) nejdřív spadly všechny sítě („value(s) not provided: Zones“) a po opravě Fluent přijal GrowOn `selected-zones`, ale prizmata nevytvořil nikde (0 klínových buněk, y+ hotendu 4–7, max ~25) – vrstva teď roste na všech stěnách včetně drátů. Spustit / dopočítat nahraje znovu počítaným návrhům aktuální mesh.py, solve.py a run_item.sh (`refresh_item_scripts`). Globální min. velikost = nejmenší místní.
   Mezní vrstva standard 0,010 mm × 16 (×1,2, celkem 0,87 mm), jemná 0,006 × 19. Změřeno na 22 starších výpočtech
   (0,015 mm, 35 m/s): y+ kanálů p99 ≤ 1,4, heatboxu ≤ 1,3; proud dopadá na hotend ~33 m/s → pro přestup tepla
   jemnější první vrstva. Solver zapisuje y+ po skupinách stěn (`cases[].yplus`), Výsledky varují při y+ hotendu > 3.
   Starší sítě: 17 z 26 potřebovalo opakování se stair-step prizmaty (min. ortogonální kvalita pak 0,04, jinak ~0,1).
+  Dávka s mezní vrstvou (19. 12. 2026): 2,8–5,3 mil. buněk, 75–80 % prizmat, y+ hotendu průměr 0,2–0,4 (max do ~8
+  v místech stair-step), 18 z 27 sítí přes stair-step; Q vyšlo o 5–14 % nižší než bez mezní vrstvy (y+ 4–7).
+  FTM s mezní vrstvou někdy pojmenuje část vnitřních stěn prizmat po stěně (`hotend.1:40736`, typ interior) –
+  `solve.py` `zones_for` vnitřní plochy vynechá (jinak spadne nastavení teploty hotendu). Buňky s kvalitou < 1e-4 FTM
+  smaže a jejich stěny dá jako symetrii (`_faces2deleted_cells-*`, desítky ploch) – `solve.py` jen upozorní.
+  `mesh.py` píše `mesh_info.json` absolutní cestou (po opakování objemové sítě s Revert relativní soubor chyběl);
+  `run_item.sh` bere hotovou síť i podle `>> HOTOVO` v log.mesh.
 - Známá zjednodušení fáze 1: sálání bloku 0,03–0,5 W (podle emisivity) se nepočítá, vztlak zanedbatelný (Ri < 0,01),
   konstantní hustota (Ma < 0,18), vzduch kolem šroubu se v CFD ohřívá jako od povrchu s teplotou bloku (vliv < 1 %).
 - Ustálení: průtok + teplo hotendu (`tol_q` 0,5 %) + energetická bilance (2 %, po 2× min. iterací jen zápis).
   Nestacionární dopočet jen kvůli proudění (nesouměrnost, nasávání, neustálený průtok); Q se průměruje v čase.
+  S mezní vrstvou se dopočet v 8 z 21 návrhů divergoval (vnitřní iterace kroku divergovaly, rostlo zpětné proudění na
+  výstupech, pak průtok 1e18 / NaN) – `solve.py` proto před dopočtem uloží data (`steady_<případ>.dat.h5`), po každém
+  kroku hlídá průtok a teplo (`TRANSIENT["diverge"]` 35 %), po divergenci obnoví ustálené řešení a zkusí jednou
+  opatrněji (`TRANSIENT["retry"]`: krok ½, 10 iterací, omezený 2. řád, explicitní relaxace 0,5, náběh 0,5 τ, okno 2 τ,
+  v časovém rozpočtu `budget_s` 20 h); když diverguje i tak, platí ustálený výsledek (`cases[].transient_failed`).
+  `"diverged": true` = ani ustálené řešení nešlo obnovit. Aplikace (`cfd_results.effective_case`) u starších
+  divergovaných výsledků vezme ustálené hodnoty z `cases[].steady` (řezy, hotend, proudnice z nich nezobrazí); Spustit /
+  dopočítat divergované hotové návrhy spočítá znovu (`retry_items`, `bad` ve stavu dávky = NaN / diverged v summary.json).
+  Ustálené Q bývá o 0–6 % nižší než časový průměr.
+- Fluent 2025 R1: `surface_integrals.get_*` přes víc zón vrací navíc i součet / průměr (další klíč) – `solve.py` bere jen požadované zóny (`_only`, výsledky mají `thermal.sum_fixed`). Dávky bez `sum_fixed` (do 15. 12. 2026) mají `q_hot` a `area_hot_m2` dvojnásobné; aplikace je opraví podle součtu `q_zones` (`cfd_results.thermal_metrics`, poměr ~2).
 - Výsledky (`summary.json` → `cases[].thermal`): `q_hot` [W] = výkon topení (to měří pravidla), `q_air`
   (bilance), plocha hotendu; v aplikaci G = Q/ΔT, h̄, ε = Q/(ṁ·cp·ΔT), T výstupu, odhad odporu vnitřního proudění
   D = ṁ·v∞ − Σ(ṁ·u + p·A) a Q/D. Export `hotend_<případ>.csv` (heat-flux, y-plus), teplota v řezech i objemu.
 - Přepočet starých výsledků (`cfd_rerun`): starý i nový heatbox mají stejnou vnější krychli 50 mm a otvory Ø16 uprostřed stěn a kanály v STL končí v rovině vnější stěny, takže nový heatbox navazuje stejně jako starý (ověřeno na všech 27 stažených návrzích). Výstupy dostanou okrajové podmínky z původního `case.json`, ostatní (vzduch, blok, šroub, Cp0, dopočet) z Nastavení. Starší dávky bez `hb_frame` s otočeným heatboxem: osy ze stěn skořepiny, z 24 souměrných natočení krychle to nejbližší bez otočení (orientace vnitřku je odhad).
+- Varianty stejné soustavy s jinou podmínkou výstupu (slug `_2`, např. K3 Cp −0,2) mají stejný popisek; Výsledky k němu
+  připíší výstupy s jinou podmínkou než Cp 0 (`cfd_results.bc_suffix`). Spadlý návrh má po stažení jen logy a
+  summary.json bez případů (v seznamu „chyba (staženy logy)“).
 - Výsledky dávek jsou samostatné ve složce `cfd_batches/<id>/` (case.json, geometry/system.stl, results/) a nezávisí
   na platformě. Od 13. 12. 2026 se do `case.json` zapisuje `"heatbox": {"model": "hotend"|"dutina"}` a `"thermal"`;
   starší dávky je nemají = **starší výpočet průtoku se starým heatboxem s prázdnou dutinou** – zůstávají jen pro
@@ -72,7 +92,7 @@ mm; x podélně (**předek auta = −x**), y příčně (levý bok −y, pravý 
 ## Kolize dílů
 - Heatbox, interiér a podvozek se nesmí protínat: `Controller.move_part` / `rotate_part` jdou přes `collision.move_limit` / `rotate_limit` (tažení v 2D editoru a kroužky ve 3D spojitě, pole a nabídky skokem na nejbližší volnou polohu). Díl, který už koliduje (starší projekt, jiná platforma), se smí hýbat jen tak, aby se průnik nezvětšil; panel Rozmístění pak ukáže upozornění a tlačítko Odsunout díly z kolize. Pravidlo Uložení dílů hlásí přesné kolize. Interiér jde posouvat i ve výšce (pole „posun z“ v Boku, tažení
   v Boku a Čele) – dolů ho zastaví deska nebo kola; odsunutí z kolize ho posouvá jen vodorovně.
-- V dodané platformě (SAC_2025) leží interiér ve výchozí poloze ~3 mm v předním držáku nápravy → nové modely dostanou rozmístění z `default_layout` (interiér i heatbox x +4,7 mm) v datech kořenového uzlu. Starší projekty se nemění; `hb_vepredu` (C1–C4) má interiér 0,5 mm v horní části zadních kol.
+- Interiér (od 20. 12. 2026 `resources/interier.stp`) má stejný vnější tvar a polohu jako interiér v platformě SAC_2025, liší se spodkem: rovný kanál 50 × 20 mm po celé délce místo stupňovitého (70 mm se zápichy 4 mm na základnu držáků). Základna předního držáku nápravy (|y| < 50, u konce x = −100 jen 3 mm nad deskou) proto interiéru vadí víc: ve výchozí poloze v ní leží ~27 mm → nové modely dostanou rozmístění z `default_layout` (interiér i heatbox x +26,6 mm; se starým interiérem bylo +4,7 mm) v datech kořenového uzlu. Starší projekty se nemění; `hb_vepredu` (C1–C4, interiér +45 mm) má interiér 0,5 mm v horní části zadních kol, ukázka `porsche_911` (+26,0 mm) je 0,6 mm v předním držáku.
 
 ## Zásady pro práci na projektu
 - Netestovat v lokálním Fluentu. Výpočty běží jen na clusteru Chronos.

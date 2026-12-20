@@ -55,9 +55,13 @@ ITER = {"max": 2000, "min": 400, "check": 50, "tol": 5e-3, "imbalance": 5e-3, "a
         "tol_q": 5e-3, "energy_imbalance": 0.02}     # + ustálení odvedeného tepla a energetická bilance
 TURB = {"intensity": 0.02, "ratio": 10.0}
 # nestacionární dopočet (remote/solve.py): krok = tau / steps_per_tau (tau = doba průchodu soustavou), náběh spinup·tau,
-# průměr window·tau (z nastavení), nejvýš max_steps kroků po inner iteracích; nesouměrné = zrcadlené výstupy liší > asym
+# průměr window·tau (z nastavení), nejvýš max_steps kroků po inner iteracích; nesouměrné = zrcadlené výstupy liší > asym.
+# Divergence (průtok / teplo není číslo nebo uletí o víc než diverge): obnoví se ustálené řešení a dopočet se jednou
+# zopakuje opatrněji (retry: krok ×dt, víc iterací, omezený 2. řád v čase, relaxace, kratší náběh a okno) v rámci
+# časového rozpočtu budget_s od startu výpočtu; když diverguje i tak, platí ustálený výsledek (s upozorněním).
 TRANSIENT = {"spinup": 1.0, "steps_per_tau": 80, "inner": 6, "dt_min": 5e-5, "dt_max": 2e-3, "asym": 0.15,
-             "max_steps": 1500}
+             "max_steps": 1500, "diverge": 0.35, "budget_s": 20 * 3600,
+             "retry": {"dt": 0.5, "inner": 10, "spinup": 0.5, "window": 2.0, "relax": 0.5}}
 ITER_BEFORE_TRANSIENT = 1000      # s dopočtem stačí kratší ustálená fáze – co se do té doby neustálí, dopočítá se v čase
 
 
@@ -443,30 +447,88 @@ def start_batch(cl, batch, nodes, np_per_node=12, license=None):
     return started, errors
 
 
+def diverged_item(s):
+    """Hotový návrh, jehož výpočet divergoval (summary.json na clusteru: průtok NaN nebo "diverged": true)."""
+    try:
+        return int(s.get("bad") or 0) > 0
+    except (TypeError, ValueError):
+        return False
+
+
 def retry_items(status):
-    """Návrhy dávky, které je třeba spočítat znovu: skončily chybou nebo zastavením, nebo je zabral uzel, na kterém
-    už worker neběží (uzel spadl, restart) a nejsou hotové."""
+    """Návrhy dávky, které je třeba spočítat znovu: skončily chybou nebo zastavením, výpočet divergoval (hotové,
+    ale výsledek není číslo), nebo je zabral uzel, na kterém už worker neběží (uzel spadl, restart) a nejsou hotové."""
     alive = status.get("alive") or {}
     out = []
     for slug_, s in (status.get("items") or {}).items():
         st = s.get("state") if isinstance(s.get("state"), dict) else {}
         stage = st.get("stage")
         node = s.get("claimed") or st.get("node")
-        if stage in ("failed", "stopped"):
+        if stage in ("failed", "stopped") or (stage == "done" and diverged_item(s)):
             out.append(slug_)
         elif node and stage != "done" and alive.get(node) is False:
             out.append(slug_)
     return out
 
 
+def regenerate_script(text, name):
+    """Skript návrhu (mesh.py / solve.py) z aktuální šablony se zachovanými parametry návrhu (řádky NAME = ... za
+    úvodní hlavičkou). Vrací nový text, nebo None, když parametry nejde najít."""
+    lines = text.splitlines(keepends=True)
+    i = next((k for k, ln in enumerate(lines) if re.match(r"[A-Z][A-Z0-9_]* = ", ln)), None)
+    if i is None:
+        return None
+    j = i
+    while j < len(lines) and re.match(r"[A-Z][A-Z0-9_]* = ", lines[j]):
+        j += 1
+    params = "".join(lines[i:j])
+    with open(os.path.join(REMOTE_DIR, name), encoding="utf-8") as fh:
+        tpl = fh.read()
+    if "#@@PARAMS@@\n" not in tpl:
+        return None
+    return tpl.replace("#@@PARAMS@@\n", params if params.endswith("\n") else params + "\n", 1)
+
+
+def refresh_item_scripts(cl, batch, slug_, root=None):
+    """Návrh, který se počítá znovu (chyba, zastavení): mesh.py, solve.py a run_item.sh z aktuální verze aplikace
+    (opravy skriptů platí i pro starší dávku), parametry návrhu zůstanou. Zapíše lokálně a nahraje na cluster.
+    Vrací seznam obnovených souborů."""
+    from pathlib import Path
+    it = next((i for i in batch["items"] if i["slug"] == slug_), None)
+    if it is None:
+        return []
+    local = item_dir(batch, slug_, root)
+    done = {}
+    for name in ("mesh.py", "solve.py"):
+        p = os.path.join(local, name)
+        if not os.path.isfile(p):
+            continue
+        with open(p, encoding="utf-8") as fh:
+            new = regenerate_script(fh.read(), name)
+        if new is None:
+            continue
+        with open(p, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(new)
+        done[name] = Path(p)
+    if os.path.isdir(local):
+        shutil.copyfile(os.path.join(REMOTE_DIR, "run_item.sh"), os.path.join(local, "run_item.sh"))
+        done["run_item.sh"] = Path(os.path.join(local, "run_item.sh"))
+    if done:
+        cl.upload(done, it["remote_dir"])
+    return sorted(done)
+
+
 def resume_batch(cl, batch, nodes, np_per_node=12, license=None, retry=()):
     """Spustí existující dávku na dalších uzlech: chybí-li na clusteru (nahrání se dřív nepovedlo), nahraje ji,
     smaže STOP, uvolní návrhy `retry` (spočítají se znovu, hotová síť se použije) a spustí workery. Každý návrh si
-    worker bere atomickým mkdir, takže rozběhnuté návrhy se nezdvojí. Skripty se znovu nenahrávají, když už na
-    clusteru jsou – bash čte běžící skript průběžně a přepsání by rozbilo běžící výpočet."""
+    worker bere atomickým mkdir, takže rozběhnuté návrhy se nezdvojí. Skripty dávky (worker.sh) se znovu
+    nenahrávají, když už na clusteru jsou – bash čte běžící skript průběžně a přepsání by rozbilo běžící výpočet;
+    návrhy `retry` neběží, a tak dostanou mesh.py, solve.py a run_item.sh z aktuální verze aplikace."""
     have = {n for n, _s, _m in cl.listdir(batch["remote_dir"])}
     if not {"items.txt", "worker.sh"} <= have:
         upload_batch(cl, batch)
+    for s in retry:                         # znovu počítané návrhy dostanou opravené skripty (neběží, přepis je bezpečný)
+        refresh_item_scripts(cl, batch, s)
     bd = cl.abspath(batch["remote_dir"])
     cmd = "cd %s && rm -f STOP" % _q(bd) + "".join(" && rm -rf %s" % _q("claims/" + s) for s in retry
                                                     if re.fullmatch(r"[A-Za-z0-9_.-]+", s))
@@ -496,9 +558,10 @@ while read -r item dir; do
   [ -z "$st" ] && st='null'
   it=$(grep -oE '^>>   iterace [0-9]+' "$dir/log.solve" 2>/dev/null | tail -1 | grep -oE '[0-9]+$')
   ph=$(grep -E '^>> FAZE' "$dir/log.mesh" "$dir/log.solve" 2>/dev/null | tail -1 | sed 's/.*FAZE: //' | tr -cd '[:alnum:] ._:/()+=,-' | head -c 120)
+  bad=$(grep -cE '"diverged": true|"mdot_avg": (NaN|-?Infinity)' "$dir/results/summary.json" 2>/dev/null)
   [ $first = 1 ] || echo ','
   first=0
-  printf '"%%s":{"state":%%s,"claimed":"%%s","iter":"%%s","phase":"%%s"}' "$item" "$st" "$node" "$it" "$ph"
+  printf '"%%s":{"state":%%s,"claimed":"%%s","iter":"%%s","phase":"%%s","bad":"%%s"}' "$item" "$st" "$node" "$it" "$ph" "$bad"
 done < items.txt
 echo '},"workers":{'
 first=1
@@ -570,16 +633,22 @@ def stop_batch(cl, batch):
     cl.run("touch %s/STOP" % _q(cl.abspath(batch["remote_dir"])), timeout=20)
 
 
+ITEM_LOGS = ("log.mesh", "log.solve", "mesh_info.json", "run.log", "state.json")
+
+
 def results_plan(cl, batch, slug_, with_volume="none", root=None):
     """Soubory results/ jednoho návrhu, které je třeba stáhnout: [(vzdálená cesta, lokální cesta, velikost)].
     with_volume: "none" | "mid" (jen prostřední rychlost) | "all". Soubory .cas.h5/.dat.h5 zůstávají na clusteru,
-    už stažené soubory stejné velikosti se přeskočí. FileNotFoundError, když výsledky na clusteru nejsou."""
+    už stažené soubory stejné velikosti se přeskočí. Ze složky návrhu se přidají i logy (ITEM_LOGS), které v results/
+    nejsou – u návrhu, který spadl (síť i výpočet), jsou jen tam. FileNotFoundError, když na clusteru není nic."""
     root = root or LOCAL_ROOT
     it = next(i for i in batch["items"] if i["slug"] == slug_)
     rd = it["remote_dir"] + "/results"
     local = os.path.join(item_dir(batch, slug_, root), "results")
     files = cl.listdir(rd)
-    if not files:
+    have = {n for n, _s, _m in files}
+    logs = [(n, s) for n, s, _m in cl.listdir(it["remote_dir"]) if n in ITEM_LOGS and n not in have]
+    if not files and not logs:
         raise FileNotFoundError(rd)
     vols = sorted(n for n, _s, _m in files if n.startswith("volume_"))
     keep_vol = set()
@@ -602,6 +671,11 @@ def results_plan(cl, batch, slug_, with_volume="none", root=None):
         if os.path.isfile(dst) and os.path.getsize(dst) == size:
             continue
         plan.append((rd + "/" + name, dst, int(size)))
+    for name, size in logs:
+        dst = os.path.join(local, name)
+        if os.path.isfile(dst) and os.path.getsize(dst) == size:
+            continue
+        plan.append((it["remote_dir"] + "/" + name, dst, int(size)))
     return plan
 
 

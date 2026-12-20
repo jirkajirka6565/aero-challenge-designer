@@ -211,9 +211,11 @@ class SendTab(QWidget):
                                    "které ještě nikdo nepočítal, a znovu spočítá ty, které skončily chybou nebo "
                                    "zastavením, nebo jejichž uzel přestal běžet. Běžící návrhy se nezdvojí. Hodí se, "
                                    "když byly při odeslání všechny uzly obsazené nebo se uvolnil další uzel.")
+        self.recalc_btn = QPushButton("Přepočítat")
         self.stop_btn = QPushButton("Zastavit dávku")
         br.addWidget(self.status_btn)
         br.addWidget(self.resume_btn)
+        br.addWidget(self.recalc_btn)
         br.addWidget(self.stop_btn)
         col3.addLayout(br)
         self.batch_info = QLabel()
@@ -236,6 +238,7 @@ class SendTab(QWidget):
         self.status_btn.clicked.connect(self.refresh_status)
         self.stop_btn.clicked.connect(self.stop_batch)
         self.resume_btn.clicked.connect(self.resume_batch)
+        self.recalc_btn.clicked.connect(self.recompute_batch)
         self.batch_combo.currentIndexChanged.connect(self._batch_selected)
         self.mesh.currentIndexChanged.connect(self._opts_changed)
         self.np.valueChanged.connect(self._opts_changed)
@@ -307,6 +310,7 @@ class SendTab(QWidget):
         self.disc_btn.setEnabled(on)
         for b in (self.node_btn, self.status_btn, self.stop_btn, self.resume_btn):
             b.setEnabled(on)
+        self._update_recalc()
         self._update_summary()
 
     def connect(self):
@@ -476,9 +480,12 @@ class SendTab(QWidget):
         self.batch_combo.blockSignals(True)
         self.batch_combo.clear()
         for b in self.batches:
+            kind = (b.get("source") or {}).get("kind")
             self.batch_combo.addItem("%s · %d návrhů · síť %s%s" % (
                 b["id"], len(b["items"]), b.get("mesh", ""),
-                " · nový heatbox do starých" if (b.get("source") or {}).get("kind") == "novy_heatbox" else ""), b["id"])
+                {"novy_heatbox": " · nový heatbox do starých",
+                 "prepocet": " · přepočet %s" % ", ".join((b.get("source") or {}).get("from", []))}.get(kind, "")),
+                b["id"])
         i = self.batch_combo.findData(cur) if cur else 0
         self.batch_combo.setCurrentIndex(max(0, i))
         self.batch_combo.blockSignals(False)
@@ -488,8 +495,24 @@ class SendTab(QWidget):
         bid = self.batch_combo.currentData()
         return next((b for b in self.batches if b["id"] == bid), None)
 
+    def _update_recalc(self):
+        """Přepočítat jde jen dávku s novým heatboxem (hotend); starší má Přepočítat s novým heatboxem."""
+        from . import cfd_rerun
+        b = self.batch()
+        ok = b is not None and cfd_rerun.batch_compatible(b)
+        self.recalc_btn.setEnabled(ok and connection() is not None and self.ctrl.platform is not None)
+        if b is not None and not ok:
+            tip = ("Dávka je počítaná se starým heatboxem (prázdná dutina) – pro ni je v Nastavení tlačítko "
+                   "Přepočítat s novým heatboxem.")
+        else:
+            tip = ("Spočítá vybranou dávku znovu jako novou dávku se stejnými návrhy, rychlostmi, nastavením a sítí, "
+                   "ale s aktuálními skripty a heatboxem z této verze aplikace (nová síť i výpočet). Spustí se na "
+                   "zaškrtnutých uzlech vlevo, původní výsledky zůstanou.")
+        self.recalc_btn.setToolTip(tip)
+
     def _batch_selected(self, *_):
         b = self.batch()
+        self._update_recalc()
         if b is None:
             self.batch_info.setText("Zatím žádná dávka.")
             self.item_table.setRowCount(0)
@@ -510,6 +533,8 @@ class SendTab(QWidget):
             label = STAGE_LABEL.get(stage, stage or "čeká")
             if stage is None and s.get("claimed"):
                 label = "spouští se"
+            if stage == "done" and cb.diverged_item(s):
+                label = "diverguje"
             t0 = state.get("start") if isinstance(state, dict) else None
             t1 = state.get("end") if isinstance(state, dict) else None
             dur = "" if not t0 else "%d min" % (((t1 or now) - t0) / 60)
@@ -518,9 +543,12 @@ class SendTab(QWidget):
                 item = QTableWidgetItem(str(val))
                 if ci == 1:
                     from PySide6.QtGui import QColor
-                    item.setForeground(QColor({"hotovo": K["acc"], "chyba": K["red"], "zastaveno": K["amber"]}
-                                              .get(label, K["text"])))
-                    if isinstance(state, dict) and state.get("message"):
+                    item.setForeground(QColor({"hotovo": K["acc"], "chyba": K["red"], "zastaveno": K["amber"],
+                                               "diverguje": K["amber"]}.get(label, K["text"])))
+                    if label == "diverguje":
+                        item.setToolTip("Výpočet doběhl, ale nestacionární dopočet divergoval (průtok není číslo). "
+                                        "Spustit / dopočítat ho spočítá znovu na hotové síti.")
+                    elif isinstance(state, dict) and state.get("message"):
                         item.setToolTip(state["message"])
                 t.setItem(r, ci, item)
 
@@ -573,8 +601,9 @@ class SendTab(QWidget):
         npn, lic = self.np.value(), self.lic.text().strip()
         if QMessageBox.question(
                 self, "Spustit dávku",
-                "Spustit dávku %s na uzlech %s (%d jader na uzel)?\n\nNávrhy, které skončily chybou nebo zastavením "
-                "nebo jejichž uzel přestal běžet, se spočítají znovu (hotová síť se použije)."
+                "Spustit dávku %s na uzlech %s (%d jader na uzel)?\n\nNávrhy, které skončily chybou nebo zastavením, "
+                "jejichž výpočet divergoval nebo jejichž uzel přestal běžet, se spočítají znovu s aktuálními skripty "
+                "(hotová síť se použije)."
                 % (b["id"], ", ".join(nodes), npn)) != QMessageBox.Yes:
             return
         self.resume_btn.setEnabled(False)
@@ -624,6 +653,77 @@ class SendTab(QWidget):
             self.refresh_status()
         self.run_job(lambda p: cb.stop_batch(c, b), done)
 
+    def _upload_start(self, c, batch, nodes, npn, lic, progress):
+        """Nahraje připravenou dávku a spustí ji na zvolených uzlech, které jsou těsně před spuštěním volné."""
+        cb.upload_batch(c, batch, progress=progress)
+        progress("Nahráno do %s a %s/<model>/%s" % (batch["remote_dir"], cb.REMOTE_ROOT, batch["id"]))
+        fresh, _, _ = c.node_status()
+        free = {n["node"] for n in fresh if n["state"] == "free"}
+        use = [n for n in nodes if n in free]
+        if [n for n in nodes if n not in free]:
+            progress("Mezitím obsazené uzly vynechány: %s" % ", ".join(n for n in nodes if n not in free))
+        if not use:
+            cb.save_batch(batch)
+            raise clmod.ClusterError("Žádný ze zvolených uzlů už není volný – dávka %s je nahraná. Spusť ji "
+                                     "později tlačítkem Spustit / dopočítat, až se uzel uvolní." % batch["id"])
+        started, errors = cb.start_batch(c, batch, use, npn, license=lic)
+        for e in errors:
+            progress("Uzel nespuštěn: %s" % e)
+        cb.save_batch(batch)
+        return started
+
+    def recompute_batch(self):
+        """Vybraná dávka (s novým heatboxem) znovu s aktuálními skripty jako nová dávka."""
+        from . import cfd_rerun
+        c, b = connection(), self.batch()
+        if c is None or b is None or self.ctrl.platform is None:
+            return
+        if not cfd_rerun.batch_compatible(b):
+            QMessageBox.information(self, "Přepočítat", "Dávka %s je počítaná se starým heatboxem – použij v Nastavení "
+                                    "Přepočítat s novým heatboxem." % b["id"])
+            return
+        nodes = self.checked_nodes()
+        if not nodes:
+            QMessageBox.information(self, "Chronos", "Zaškrtni vlevo aspoň jeden volný uzel.")
+            return
+        npn, lic = self.np.value(), self.lic.text().strip()
+        st = b.get("setup") or {}
+        if QMessageBox.question(
+                self, "Přepočítat dávku",
+                "Spočítat dávku %s (%d návrhů, %s m/s, síť %s) znovu s aktuálními skripty a heatboxem?\n\n"
+                "Vznikne nová dávka – nová síť i výpočet – a spustí se na uzlech %s (%d jader na uzel). Původní "
+                "výsledky zůstanou." % (b["id"], len(b["items"]), ", ".join("%g" % v for v in st.get("speeds") or []),
+                                        cb.MESH_PRESETS.get(b.get("mesh"), {}).get("label", b.get("mesh")),
+                                        ", ".join(nodes), npn)) != QMessageBox.Yes:
+            return
+        self.recalc_btn.setEnabled(False)
+        ctrl = self.ctrl
+        self.say("Přepočet dávky %s s aktuálními skripty…" % b["id"])
+
+        def work(progress):
+            batch, skipped = cfd_rerun.recompute(b, ctrl.platform, progress=progress)
+            for lab, why in skipped:
+                progress("Vynecháno: %s – %s" % (lab, why))
+            progress("Dávka %s připravena lokálně (%d návrhů)" % (batch["id"], len(batch["items"])))
+            return batch, self._upload_start(c, batch, nodes, npn, lic, progress), skipped
+
+        def done(res, err):
+            self.reload_batches()
+            self._update_recalc()
+            if err is not None:
+                self.say("CHYBA: %s" % err)
+                QMessageBox.warning(self, "Přepočítat dávku", str(err))
+                return
+            batch, started, skipped = res
+            self.say("Dávka %s (přepočet %s) běží na uzlech: %s" % (batch["id"], b["id"], ", ".join(started) or "žádný"))
+            if skipped:
+                QMessageBox.warning(self, "Přepočítat dávku", "Některé návrhy nešly připravit a v dávce nejsou:\n\n"
+                                    + "\n".join("• %s – %s" % x for x in skipped))
+            self.reload_batches(select=batch["id"])
+            self.batchStarted.emit(batch["id"])
+            self.refresh_status()
+        self.run_job(work, done)
+
     # ------------------------------------------------------------ přepočet starých výsledků s novým heatboxem
     def rerun_old(self):
         """Dialog: stažené výsledky -> nová tepelná dávka se stejnou geometrií kanálů a novým heatboxem."""
@@ -657,22 +757,7 @@ class SendTab(QWidget):
             for lab, why in skipped:
                 progress("Vynecháno: %s – %s" % (lab, why))
             progress("Dávka %s připravena lokálně (%d návrhů)" % (batch["id"], len(batch["items"])))
-            cb.upload_batch(c, batch, progress=progress)
-            progress("Nahráno do %s a %s/<model>/%s" % (batch["remote_dir"], cb.REMOTE_ROOT, batch["id"]))
-            fresh, _, _ = c.node_status()
-            free = {n["node"] for n in fresh if n["state"] == "free"}
-            use = [n for n in nodes if n in free]
-            if [n for n in nodes if n not in free]:
-                progress("Mezitím obsazené uzly vynechány: %s" % ", ".join(n for n in nodes if n not in free))
-            if not use:
-                cb.save_batch(batch)
-                raise clmod.ClusterError("Žádný ze zvolených uzlů už není volný – dávka %s je nahraná. Spusť ji "
-                                         "později tlačítkem Spustit / dopočítat, až se uzel uvolní." % batch["id"])
-            started, errors = cb.start_batch(c, batch, use, npn, license=lic)
-            for e in errors:
-                progress("Uzel nespuštěn: %s" % e)
-            cb.save_batch(batch)
-            return batch, started, skipped
+            return batch, self._upload_start(c, batch, nodes, npn, lic, progress), skipped
 
         def done(res, err):
             self.reload_batches()

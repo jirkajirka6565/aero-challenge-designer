@@ -22,7 +22,11 @@ write_state() {   # stage [code] [message]
         "$1" "$(hostname -s)" "$NP" "$T0" "$end" "$(echo "${3:-}" | tr '"\\' "''" | head -c 300)" > state.json.tmp
     mv -f state.json.tmp state.json
 }
-fail() { write_state failed "${2:-1}" "$1"; echo ">> CHYBA: $1"; exit "${2:-1}"; }
+fail() {   # chyba: stav + logy do results/ (stahnou se s vysledky, i kdyz sit nebo vypocet spadl)
+    write_state failed "${2:-1}" "$1"; echo ">> CHYBA: $1"
+    mkdir -p results; cp -f log.mesh log.solve mesh_info.json case.json state.json results/ 2>/dev/null
+    exit "${2:-1}"
+}
 
 # ---------------------- PROSTREDI CHRONOSU ---------------------------
 shopt -s expand_aliases
@@ -90,14 +94,16 @@ monitor() {   # pid log limit
 echo ">> $(date '+%F %T') uzel $(hostname -s), $NP jader, Fluent: $FLUENT_RUN"
 
 # ---------------------- SIT -------------------------------------------
-if [ ! -f mesh.msh.h5 ] || ! grep -q '"ok": true' mesh_info.json 2>/dev/null; then
+# hotova sit: mesh_info.json s "ok", nebo (davky do 19. 12. 2026, kde mesh_info.json po opakovani site chybel)
+# zaznam HOTOVO v log.mesh
+if [ ! -f mesh.msh.h5 ] || ! { grep -q '"ok": true' mesh_info.json 2>/dev/null || grep -q "^>> HOTOVO" log.mesh 2>/dev/null; }; then
     write_state meshing
     rm -f mesh.msh.h5 mesh_info.json
     T_STEP=$(date +%s)
     run_fluent 3d -meshing -g -t"$NP" -i mesh.py > log.mesh 2>&1 < /dev/null &
     CUR_PID=$!; monitor $CUR_PID log.mesh "$MESH_TIMEOUT"
     if [ ! -f mesh.msh.h5 ] || ! grep -q "^>> HOTOVO" log.mesh; then
-        fail "sit se nevytvorila: $(grep -E '^>> (CHYBA|POZOR)|Error' log.mesh | tail -1)"
+        fail "sit se nevytvorila: $(grep -E '^>> CHYBA|Error' log.mesh | tail -1 | cut -c1-140) | prvni potiz: $(grep -E '^>> POZOR' log.mesh | head -1 | cut -c4-150)"
     fi
 fi
 

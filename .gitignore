@@ -16,3 +16,7 @@ instalace.bat
 
 # zdrojový model heatboxu (aplikace používá kopii v aero_designer/resources)
 /heatbox_full.stp
+
+# zdrojový model interiéru (aplikace používá kopii v aero_designer/resources) a soubory z Inventoru
+/interier_new.step
+/interier_new/

@@ -27,6 +27,11 @@ CATEGORY_LABELS = {"podvozek": "Podvozek", "interier": "Interiér", "heatbox": "
 HEATBOX_STEP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "resources", "heatbox_full.stp")
 HB_ROT = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]])
 
+# Interiér: vždy aktuální model (KOPYTO_FINAL, 20. 12. 2026) místo interiéru z platformy. Model je z Inventoru
+# už v osách auta (z nahoru); postaví se na místo původního interiéru (střed v x a y, stejné dno), předek
+# (delší šikmá plocha) na stejnou stranu jako u platformy.
+INTERIOR_STEP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "resources", "interier.stp")
+
 OVERHANG = 20.0       # povolený přesah karoserie dopředu a dozadu [mm]
 WHEEL_GAP = 2.0       # minimální mezera kolo-karoserie [mm]
 
@@ -339,6 +344,29 @@ def _replace_heatbox(parts, cache_dir):
     return [p for p in parts if p.category != "heatbox"] + new
 
 
+def _replace_interior(parts, cache_dir):
+    """Interiér z platformy nahradí modelem INTERIOR_STEP na stejném místě (střed obalového kvádru v x a y,
+    stejné dno). Bez interiéru v platformě nebo bez souboru modelu nechá díly beze změny."""
+    old = [p for p in parts if p.category == "interier"]
+    if not old or not os.path.isfile(INTERIOR_STEP):
+        return parts
+    raw = _cached_mesh(INTERIOR_STEP, cache_dir)
+    if not raw:
+        return parts
+    new = [Part(n, "interier", np.asarray(p, dtype=float), np.asarray(t, dtype=np.int64)) for n, p, t in raw]
+    if _detect_front_is_plus_x(new):            # předek modelu na +x → otočit o 180° kolem z
+        for p in new:
+            p.points = p.points * np.array([-1.0, -1.0, 1.0])
+    O = np.vstack([p.points for p in old])
+    N = np.vstack([p.points for p in new])
+    lo_o, hi_o, lo_n, hi_n = O.min(axis=0), O.max(axis=0), N.min(axis=0), N.max(axis=0)
+    shift = np.array([(lo_o[0] + hi_o[0] - lo_n[0] - hi_n[0]) / 2, (lo_o[1] + hi_o[1] - lo_n[1] - hi_n[1]) / 2,
+                      lo_o[2] - lo_n[2]])
+    for p in new:
+        p.points = p.points + shift
+    return [p for p in parts if p.category != "interier"] + new
+
+
 def load_platform(path, cache_dir):
     raw = _cached_mesh(path, cache_dir)
     parts = [Part(n, categorize(n), np.asarray(p, dtype=float), np.asarray(t, dtype=np.int64)) for n, p, t in raw]
@@ -348,6 +376,7 @@ def load_platform(path, cache_dir):
     if flipped:  # otočení o 180° kolem z, aby byl předek na -x
         for p in parts:
             p.points = p.points * np.array([-1.0, -1.0, 1.0])
+    parts = _replace_interior(parts, cache_dir)
     parts = _replace_heatbox(parts, cache_dir)
     plat = Platform(path=path, parts=parts, flipped=flipped)
     plat.derive()

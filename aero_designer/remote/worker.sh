@@ -22,7 +22,8 @@ while read -r item dir; do
     echo "$NODE" > "claims/$item/node"
     echo ">> $(date '+%F %T') $NODE bere $item"
     bash "$dir/run_item.sh" "$NP" > "$dir/run.log" 2>&1 < /dev/null
-    echo ">> $(date '+%F %T') $NODE $item konec (kod $?)"
+    rc=$?
+    echo ">> $(date '+%F %T') $NODE $item konec (kod $rc)"
 done < items.txt
 echo "{\"node\":\"$NODE\",\"pid\":$$,\"start\":0,\"end\":$(date +%s),\"np\":$NP}" > "workers/$NODE.json"
 echo ">> $(date '+%F %T') $NODE hotovo"

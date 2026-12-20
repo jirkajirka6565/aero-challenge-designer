@@ -104,6 +104,18 @@ def thermal_metrics(info, c, m_in, m_out, rho):
     t_inf, t_hot = float(th.get("t_inf", 293.15)), float(th.get("t_hot", 333.15))
     dT = t_hot - t_inf
     qz = th.get("q_zones") or {}
+    az = th.get("area_zones") or {}
+    A_all = float(th.get("area_hot_m2") or 0.0)
+    doubled = False
+    if qz and not th.get("sum_fixed"):
+        # Fluent 2025 R1 vrací u dotazu přes víc zón i jejich součet – solve.py do 19. 12. 2026 ho přičetl
+        # k zónám, takže teplo i plocha teplých stěn vyšly dvakrát (bilance vzduchu sedí na součet po zónách)
+        sz = sum(abs(float(v)) for v in qz.values())
+        if sz > 0 and 1.8 < Q_iso / sz < 2.2:
+            Q_iso, doubled = Q_iso / 2.0, True
+        sa = sum(float(v) for v in az.values())
+        if sa > 0 and 1.8 < A_all / sa < 2.2:
+            A_all /= 2.0
     Q_hotend, Q_bolt, etas = Q_iso, None, []
     if qz.get("hotend"):
         f = Q_iso / sum(qz.values())                 # po zónách poslední hodnota, celek průměr posledních kontrol
@@ -118,7 +130,8 @@ def thermal_metrics(info, c, m_in, m_out, rho):
                 etas.append(eta)
     Q = Q_hotend + (Q_bolt or 0.0)
     cp = float(ti.get("cp") or 1006.43)
-    A = float(th.get("area_hot_m2") or 0.0) or float(ti.get("hot_area_mm2") or 0.0) * 1e-6
+    # h̄ hotendu: jeho teplo na jeho plochu (plocha všech teplých stěn obsahuje i šroub)
+    A = float(az.get("hotend") or 0.0) or A_all or float(ti.get("hot_area_mm2") or 0.0) * 1e-6
     b = c.get("boundaries") or {}
     pos = {n: v for n, v in m_out.items() if v > 0}
     mp = sum(pos.values())
@@ -141,7 +154,58 @@ def thermal_metrics(info, c, m_in, m_out, rho):
             "bal": abs(float(q_air) - Q_iso) / Q_iso if q_air is not None and Q_iso > 0 else None, "q_air": q_air,
             "D": D, "QD": Q / D if np.isfinite(D) and D > 0 else np.nan, "A_hot": A,
             "q_osc": th.get("q_osc"), "q_drift": th.get("q_drift"), "t_inf": t_inf - 273.15, "t_hot": t_hot - 273.15,
-            "Q_steady": ((c.get("steady") or {}).get("thermal") or {}).get("q_hot")}
+            "Q_steady": _halved(((c.get("steady") or {}).get("thermal") or {}).get("q_hot"), doubled),
+            "doubled": doubled}
+
+
+def _halved(v, doubled):
+    return None if v is None else (abs(float(v)) / 2.0 if doubled else v)
+
+
+def _finite(v, lim=1e6):
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return False
+    return bool(np.isfinite(v)) and abs(v) < lim
+
+
+DIVERGED_FIELDS = "pole (řezy, mapa hotendu, objem, y+) jsou z divergovaného řešení a neplatí"
+
+
+def effective_case(c):
+    """(případ k vyhodnocení, stav): stav None = v pořádku; "steady_fallback" = nestacionární dopočet divergoval,
+    hodnoty z ustáleného výpočtu (solve.py je uložil před dopočtem), exportovaná pole neplatí (dávky do 19. 12. 2026,
+    kde solve.py divergenci nehlídal, a nové výpočty, u kterých nešlo obnovit ustálené řešení); "retried_steady" =
+    divergoval i opakovaný opatrný dopočet, výsledek i pole jsou z obnoveného ustáleného řešení; "invalid" =
+    divergoval už ustálený výpočet."""
+    th = c.get("thermal") or {}
+
+    def ok(cc):
+        t = cc.get("thermal") or {}
+        return _finite(cc.get("mdot_avg")) and (t.get("q_hot") is None or _finite(t["q_hot"]))
+
+    st = c.get("steady") or {}
+    if c.get("mode") == "transient" and not ok(c) and st and ok(st):
+        c = dict(c, mode="steady", mdot_avg=st.get("mdot_avg"), mdot_osc=st.get("mdot_osc"),
+                 converged=bool(st.get("converged")), boundaries=st.get("boundaries") or {},
+                 thermal=dict(st.get("thermal") or th), yplus=None)
+        c.pop("transient", None)
+        c.pop("steady", None)
+        return c, "steady_fallback"
+    if not ok(c):
+        return c, "invalid"
+    if c.get("diverged"):
+        return dict(c, yplus=None), "steady_fallback"
+    if c.get("transient_failed") and c.get("mode") != "transient":
+        return c, "retried_steady"
+    return c, None
+
+
+def fields_invalid(item, case):
+    """Exportovaná pole případu (řezy, hotend, objem) pochází z divergovaného řešení."""
+    c = next((c for c in ((item or {}).get("summary") or {}).get("cases", []) if c["name"] == case), None)
+    return c is not None and effective_case(c)[1] in ("steady_fallback", "invalid")
 
 
 def metrics(item):
@@ -155,7 +219,8 @@ def metrics(item):
     inlets = list((summ.get("inlets") or {}).keys())
     outlets = list((summ.get("outlets") or {}).keys())
     out = []
-    for c in summ.get("cases", []):
+    for c0 in summ.get("cases", []):
+        c, div = effective_case(c0)
         b = c.get("boundaries") or {}
         m_last = sum(abs(b.get(n, {}).get("mdot", 0.0)) for n in inlets)
         # kmitajici proudeni: prumer poslednich 200 iteraci, jinak posledni hodnota
@@ -181,17 +246,27 @@ def metrics(item):
             tot = abs(v) + abs(z)
             if tot > 0 and abs(v - z) / tot > ASYM_TOL:
                 warn.append("%s / zrc. nesouměrně %.0f : %.0f %%" % (_zone_short(n), 100 * v / tot, 100 * z / tot))
-        th = thermal_metrics(info, c, m_in, m_out, rho)
+        if div == "steady_fallback":
+            warn.insert(0, "nestacionární dopočet divergoval – Q a průtok z ustáleného výpočtu (bez průměru v čase, "
+                           "Q obvykle o 0–6 %% nižší); %s" % DIVERGED_FIELDS)
+        elif div == "retried_steady":
+            warn.insert(0, "nestacionární dopočet divergoval i opatrněji – výsledek z ustáleného výpočtu (bez průměru "
+                           "v čase, Q obvykle o 0–6 % nižší)")
+        elif div == "invalid":
+            warn.insert(0, "výpočet diverguje – výsledek neplatí")
+        th = thermal_metrics(info, c, m_in, m_out, rho) if div != "invalid" else None
         if th is not None:
             if th["bal"] is not None and th["bal"] > 0.03:
                 warn.append("energetická bilance nesedí o %.0f %%" % (100 * th["bal"]))
             if c.get("mode") == "transient" and th.get("q_drift") is not None and th["q_drift"] >= 0.02:
                 warn.append("teplo ještě driftuje o %.1f %%" % (100 * th["q_drift"]))
-        elif hot:
+        elif hot and div != "invalid":
             warn.append("výsledek bez přenosu tepla")
         yp_hot = ((c.get("yplus") or {}).get("hotend") or {}).get("max")
         if yp_hot is not None and yp_hot > 3.0:          # přestup tepla chce první buňku v podvrstvě (y+ ~ 1)
             warn.append("y+ na hotendu až %.1f – zjemni mezní vrstvu" % yp_hot)
+        if div == "invalid":
+            m_in = float("nan")
         dp = float(c["p0_in"]) - p_mw
         u = m_in / (rho * a_ref) if m_in > 0 else 0.0
         K_ = dp / (0.5 * rho * u * u) if u > 0 else float("nan")
@@ -206,9 +281,10 @@ def metrics(item):
                     "warn": warn, "files": c.get("files") or [], "mode": c.get("mode", "steady"),
                     "drift": (c.get("transient") or {}).get("drift"), "reasons": c.get("reasons") or [],
                     "mdot_steady": (c.get("steady") or {}).get("mdot_avg"), "thermal": th,
-                    "flow_conv": c.get("flow_converged"),
+                    "flow_conv": c.get("flow_converged"), "diverged": div,
+                    "retried": bool(c0.get("transient_failed")) and c.get("mode") == "transient",
                     # rychlost ve středu dutiny jen u prázdné dutiny (s hotendem je střed v bloku)
-                    "u_hb": None if hot else hb_point_velocity(item, c["name"])})
+                    "u_hb": None if hot or div else hb_point_velocity(item, c["name"])})
     return out
 
 
@@ -251,6 +327,19 @@ def _zone_short(z):
     return z.replace("outlet_", "").replace("_zrc", " zrc.").upper().replace(" ZRC.", " zrc.")
 
 
+def bc_suffix(info):
+    """Výstupy s jinou podmínkou než výchozí Cp 0 (např. "K3 Cp -0.20") – odliší varianty stejné soustavy."""
+    out = []
+    for b in (info or {}).get("bounds") or []:
+        bc = b.get("bc")
+        if b.get("role") != "outlet" or not bc or (bc.get("type", "cp") == "cp" and not float(bc.get("value") or 0.0)):
+            continue
+        val = float(bc.get("value") or 0.0)
+        out.append("%s %s" % (b.get("label", b.get("zone", "")).replace("outlet_", ""),
+                              ("%g Pa" % val) if bc.get("type") == "p" else "Cp %+.2f" % val))
+    return ", ".join(out)
+
+
 def short_batch(bid):
     """20261207_134413 -> 07.12. 13:44"""
     try:
@@ -288,19 +377,122 @@ def field_of(d, name):
     raise KeyError(name)
 
 
-def _long_triangles(tri, X, Y, factor=3.5):
-    """Maska trojúhelníků, které přemosťují mezeru (stěnu, okolí řezu): dlouhé vůči celému řezu (4× medián
-    hran) i vůči místní síti (vzdálenost k nejbližšímu sousedovi ve vrcholech). Místní měřítko drží hrubou síť
-    dutiny vedle jemné sítě kanálů, celkové zase nezubí okraje u mezní vrstvy."""
+def _gap_triangles(tri, X, Y):
+    """Maska trojúhelníků, které přemosťují mezeru bez dat (u okraje dutiny, u otvorů): nejdelší hrana delší než
+    2,5 mm a zároveň 6× medián hran. Místní měřítko tu nejde použít – rovina otočeného heatboxu řeže kvádrovou
+    síť šikmo a body leží v řadách (hustě v řadě, řady po velikosti buňky)."""
+    t = tri.triangles
     e = tri.edges
     Le = np.hypot(X[e[:, 0]] - X[e[:, 1]], Y[e[:, 0]] - Y[e[:, 1]])
-    h = np.full(len(X), np.inf)
-    np.minimum.at(h, e[:, 0], Le)
-    np.minimum.at(h, e[:, 1], Le)
-    t = tri.triangles
     longest = np.max([np.hypot(X[t[:, a]] - X[t[:, b]], Y[t[:, a]] - Y[t[:, b]])
                       for a, b in ((0, 1), (1, 2), (2, 0))], axis=0)
-    return (longest > factor * h[t].max(axis=1)) & (longest > 4.0 * np.median(Le))
+    return longest > max(2.5, 6.0 * float(np.median(Le)))
+
+
+SOLID_ZONES = ("hotend", "hb_wires", "hb_bolt", "hb_bolt_top", "hb_bolt_bot")
+_SOLID_CACHE = {}
+
+
+def solid_triangles(item):
+    """Trojúhelníky pevných dílů v heatboxu (hotend, dráty, šroub) z geometry/system.stl -> (n, 3, 3) nebo None."""
+    stl = os.path.join(os.path.dirname(item["dir"]), "geometry", "system.stl")
+    if not os.path.isfile(stl):
+        return None
+    key = (stl, os.path.getmtime(stl))
+    if key not in _SOLID_CACHE:
+        pts, on = [], False
+        with open(stl, errors="replace") as fh:
+            for line in fh:
+                s = line.strip()
+                if s.startswith("endsolid"):
+                    on = False
+                elif s.startswith("solid"):
+                    on = s[5:].strip() in SOLID_ZONES
+                elif on and s.startswith("vertex"):
+                    pts.append(s[6:])
+        T = np.array(" ".join(pts).split(), float).reshape(-1, 3, 3) if pts else np.zeros((0, 3, 3))
+        _SOLID_CACHE.clear()
+        _SOLID_CACHE[key] = T
+    return _SOLID_CACHE[key]
+
+
+def section_paths(T, origin, normal, e1, e2, c0):
+    """Obrysy pevných dílů v rovině řezu: průnik trojúhelníků T (n, 3, 3) s rovinou (bod, normála) sešitý do
+    smyček -> [matplotlib Path] v souřadnicích roviny ((Q − c0)·e1, (Q − c0)·e2)."""
+    from matplotlib.path import Path
+    if T is None or not len(T):
+        return []
+    d = (T - origin) @ normal
+    d = np.where(np.abs(d) < 1e-9, 1e-9, d)
+    pos = d > 0
+    cr = pos.any(axis=1) & ~pos.all(axis=1)
+    T, d = T[cr], d[cr]
+    if not len(T):
+        return []
+    M, Ps = [], []
+    for a, b in ((0, 1), (1, 2), (2, 0)):
+        M.append((d[:, a] > 0) != (d[:, b] > 0))
+        t = d[:, a] / (d[:, a] - d[:, b])
+        Ps.append(T[:, a] + t[:, None] * (T[:, b] - T[:, a]))
+    M, Ps = np.stack(M, axis=1), np.stack(Ps, axis=1)
+    first = np.argsort(~M, axis=1, kind="stable")[:, :2]
+    S = Ps[np.arange(len(T))[:, None], first]                  # úsečky (n, 2, 3)
+    S2 = np.stack([(S - c0) @ e1, (S - c0) @ e2], axis=-1)      # (n, 2, 2)
+    keys = np.round(S2 / 1e-4).astype(np.int64)
+    ids = {}
+    seg = []
+    for (ka, kb) in zip(map(tuple, keys[:, 0]), map(tuple, keys[:, 1])):
+        ia, ib = ids.setdefault(ka, len(ids)), ids.setdefault(kb, len(ids))
+        if ia != ib:
+            seg.append((ia, ib))
+    xy = np.zeros((len(ids), 2))
+    for k, i in ids.items():
+        xy[i] = np.asarray(k, float) * 1e-4
+    adj = {}
+    for s, (a, b) in enumerate(seg):
+        adj.setdefault(a, []).append(s)
+        adj.setdefault(b, []).append(s)
+    used = np.zeros(len(seg), bool)
+    paths = []
+    for s0 in range(len(seg)):
+        if used[s0]:
+            continue
+        used[s0] = True
+        a, b = seg[s0]
+        loop = [a, b]
+        while True:                                            # pokračovat od konce, dokud to jde
+            nxt = next((s for s in adj.get(loop[-1], []) if not used[s]), None)
+            if nxt is None:
+                break
+            used[nxt] = True
+            u, v = seg[nxt]
+            loop.append(v if u == loop[-1] else u)
+            if loop[-1] == loop[0]:
+                break
+        if len(loop) >= 3:
+            paths.append(Path(xy[loop], closed=True))
+    return paths
+
+
+def inside_solids(paths, Q):
+    """Body Q (n, 2) uvnitř některého obrysu pevného dílu. Sjednocení, ne sudý/lichý počet: hotend je blok
+    s topnou patronou a snímačem jako samostatnými tělesy, jejichž obrysy se překrývají."""
+    out = np.zeros(len(Q), bool)
+    for p in paths:
+        ext = p.get_extents()
+        m = ~out & (Q[:, 0] >= ext.x0) & (Q[:, 0] <= ext.x1) & (Q[:, 1] >= ext.y0) & (Q[:, 1] <= ext.y1)
+        if m.any():
+            out[m] = p.contains_points(Q[m])
+    return out
+
+
+def _axis_plane(P, k):
+    """Rovina řezu kolmá na osu auta k body P (souřadnice v rovině = souřadnice auta)."""
+    e = np.eye(3)
+    o = np.zeros(3)
+    o[k] = float(np.mean(P[:, k]))
+    ia, ib = [i for i in range(3) if i != k]
+    return o, e[k], e[ia], e[ib], np.zeros(3)
 
 
 # ------------------------------------------------------------------ osy heatboxu (otočený heatbox)
@@ -781,6 +973,10 @@ class ResultsTab(QWidget):
                 txt += " · přepočet"
                 tip += ("\nPřepočet s novým heatboxem – geometrie kanálů z dávek %s."
                         % ", ".join(short_batch(x) for x in src.get("from", [])))
+            elif src.get("kind") == "prepocet":
+                txt += " · přepočet"
+                tip += ("\nPřepočet dávky %s s aktuálními skripty (nová síť i výpočet)."
+                        % ", ".join(short_batch(x) for x in src.get("from", [])))
             li = QListWidgetItem("%s · %d návrhů · %s" % (short_batch(b["id"]), n, txt))
             li.setData(Qt.UserRole, b["id"])
             li.setForeground(QColor(col))
@@ -838,6 +1034,9 @@ class ResultsTab(QWidget):
     def label_of(self, d):
         """Popisek návrhu; u víc načtených dávek s časem dávky na začátku."""
         lab = d["info"]["label"] if d["info"] else d["slug"]
+        bc = bc_suffix(d["info"])
+        if bc:
+            lab += " · " + bc
         return ("%s · %s" % (short_batch(d["batch"]["id"]), lab)) if len(self.checked_ids()) > 1 else lab
 
     def chart_label(self, d):
@@ -847,6 +1046,9 @@ class ResultsTab(QWidget):
         if name == "Import":
             name = it.get("title") or name
         name = name if len(name) <= 18 else name[:17] + "…"
+        bc = bc_suffix(d["info"])
+        if bc:
+            name += "\n" + bc
         return ("%s\n%s" % (name, short_batch(d["batch"]["id"]))) if len(self.checked_ids()) > 1 else name
 
     def _batches_checked(self, *_):
@@ -865,11 +1067,14 @@ class ResultsTab(QWidget):
                 self.items[key] = data
                 state = (st.get(it["slug"]) or {}).get("state")
                 stage = state.get("stage") if isinstance(state, dict) else None
-                have = data["summary"] is not None
+                # spadlý výpočet má po stažení jen logy a summary.json bez případů
+                have = bool(data["summary"] is not None and data["summary"].get("cases"))
+                bc = bc_suffix(data["info"])
                 text = "%s%s\n%s" % ((short_batch(b["id"]) + " · ") if multi else "", it.get("model", ""),
-                                     it.get("title", it["label"])) + (
-                    "" if have else "  ·  %s" % ({"done": "hotovo, nestaženo", "failed": "chyba",
-                                                 None: "nestaženo"}.get(stage, stage)))
+                                     it.get("title", it["label"]) + ((" · " + bc) if bc else "")) + (
+                    "" if have else "  ·  %s" % (
+                        "chyba (staženy logy)" if data["summary"] is not None else
+                        {"done": "hotovo, nestaženo", "failed": "chyba", None: "nestaženo"}.get(stage, stage)))
                 li = QListWidgetItem(text)
                 li.setData(Qt.UserRole, key)
                 li.setFlags(li.flags() | Qt.ItemIsUserCheckable)
@@ -904,7 +1109,7 @@ class ResultsTab(QWidget):
         self.update_compare()
 
     def _refresh_all(self):
-        have = [(s, d) for s, d in self.items.items() if d["summary"]]
+        have = [(s, d) for s, d in self.items.items() if d["summary"] and d["summary"].get("cases")]
         for combo in (self.sl_item, self.st_item, self.ht_item):
             cur = combo.currentData()
             combo.blockSignals(True)
@@ -933,6 +1138,8 @@ class ResultsTab(QWidget):
                               ("volume_%s.npz" % c["name"], "volume_%s.csv.gz" % c["name"],
                                "volume_%s.csv" % c["name"]))
                     avail = "" if has else "  (bez objemových dat)"
+                if effective_case(c)[1] in ("steady_fallback", "invalid"):
+                    avail += "  (diverguje)"
                 case_combo.addItem("%s · %g m/s%s" % (c["name"], c["v"], avail), c["name"])
         i = case_combo.findData(cur)
         case_combo.setCurrentIndex(max(0, i))
@@ -1205,7 +1412,9 @@ class ResultsTab(QWidget):
                 it.setToolTip("Ustálený výpočet: %s%s (%s).\nVýsledky jsou časové průměry nestacionárního dopočtu%s." % (
                     "%.2f g/s" % (m["mdot_steady"] * 1000) if m["mdot_steady"] else "–",
                     "" if q_st is None else ", Q %.3f W" % abs(q_st), ", ".join(m["reasons"]),
-                    "" if m["drift"] is None else ", rozdíl průměrů 1. a 2. poloviny %.1f %%" % (100 * m["drift"])))
+                    "" if m["drift"] is None else ", rozdíl průměrů 1. a 2. poloviny %.1f %%" % (100 * m["drift"]))
+                    + ("\nDopočet napoprvé divergoval – výsledek je z opakování s kratším krokem a nižší relaxací."
+                       if m.get("retried") else ""))
         for r, row in enumerate(rows):                   # upozornění zarovnat vlevo a zvýraznit
             it = self.cmp_table.item(r, len(row) - 1)
             if it is not None:
@@ -1306,7 +1515,8 @@ class ResultsTab(QWidget):
                     if sel.sum() >= 10:
                         pn = dict(loc, X=L[sel, ia], Y=L[sel, ib], F=f[sel],
                                   U=None if Vw is None else Vw[sel] @ A[:, ia],
-                                  V=None if Vw is None else Vw[sel] @ A[:, ib])
+                                  V=None if Vw is None else Vw[sel] @ A[:, ib],
+                                  plane=(c + float(np.mean(L[sel, k])) * A[:, k], A[:, k], A[:, ia], A[:, ib], c))
                 elif field == "velocity-magnitude" and volume_file(d, case):
                     try:
                         r = volume_plane(d, case, fr, k)
@@ -1315,7 +1525,8 @@ class ResultsTab(QWidget):
                         r = None
                     if r is not None and len(r[0]) >= 10:
                         u, v, vel = r
-                        pn = dict(loc, X=u, Y=v, F=np.linalg.norm(vel, axis=1), U=vel @ A[:, ia], V=vel @ A[:, ib])
+                        pn = dict(loc, X=u, Y=v, F=np.linalg.norm(vel, axis=1), U=vel @ A[:, ia], V=vel @ A[:, ib],
+                                  plane=(c, A[:, k], A[:, ia], A[:, ib], c))
                         if "obj" not in notes:
                             notes.append("obj")
                 if pn is None and L is not None and f is not None:          # starší řez rovinou os auta
@@ -1324,7 +1535,8 @@ class ResultsTab(QWidget):
                         pn = dict(X=P[sel, ia], Y=P[sel, ib], F=f[sel],
                                   U=None if Vw is None else Vw[sel, ia], V=None if Vw is None else Vw[sel, ib],
                                   title="Rovina %s auta (%s)" % (p, views[k]), xl="%s [mm]" % "xyz"[ia],
-                                  yl="%s [mm]" % "xyz"[ib], mark=None if hc is None else (hc[ia], hc[ib]))
+                                  yl="%s [mm]" % "xyz"[ib], mark=None if hc is None else (hc[ia], hc[ib]),
+                                  plane=_axis_plane(P[sel], k))
                         if "auto" not in notes:
                             notes.append("auto")
             elif P is not None and f is not None:
@@ -1337,7 +1549,8 @@ class ResultsTab(QWidget):
                     pn = dict(X=P[sel, ia], Y=P[sel, ib], F=f[sel],
                               U=None if Vw is None else Vw[sel, ia], V=None if Vw is None else Vw[sel, ib],
                               title="Rovina %s (%s)" % (p, views[k]), xl="%s [mm]" % "xyz"[ia],
-                              yl="%s [mm]" % "xyz"[ib], mark=None if hc is None else (hc[ia], hc[ib]))
+                              yl="%s [mm]" % "xyz"[ib], mark=None if hc is None else (hc[ia], hc[ib]),
+                              plane=_axis_plane(P[sel], k))
             panels.append(pn)
         note = ""
         if rot:
@@ -1367,6 +1580,16 @@ class ResultsTab(QWidget):
             ax.set_yticks([])
             self.plot_sl.draw()
             return
+        if fields_invalid(d, case):
+            ax = fig.add_subplot(111)
+            style_axes(ax)
+            ax.text(0.5, 0.5, "Řezy neplatí – nestacionární dopočet divergoval a uložená pole jsou z divergovaného "
+                    "řešení.\nQ a průtok ve srovnání jsou z ustáleného výpočtu.",
+                    color=K["muted"], ha="center", va="center", transform=ax.transAxes)
+            ax.set_xticks([])
+            ax.set_yticks([])
+            self.plot_sl.draw()
+            return
         panels, note = self._slice_panels(d, case, field)
         vals = [pn["F"] for pn in panels if pn is not None]
         if not vals:
@@ -1384,6 +1607,7 @@ class ResultsTab(QWidget):
             vmax = vmin + 1e-6
         import matplotlib.tri as mtri
         cmap = {"velocity-magnitude": "viridis", "temperature": "inferno"}.get(field, "coolwarm")
+        solids = solid_triangles(d)
         last = None
         for k, pn in enumerate(panels):
             ax = fig.add_subplot(1, 3, k + 1)
@@ -1393,7 +1617,13 @@ class ResultsTab(QWidget):
                 continue
             X, Y, F = pn["X"], pn["Y"], pn["F"]
             tri = mtri.Triangulation(X, Y)
-            tri.set_mask(_long_triangles(tri, X, Y))
+            # černě: pevné díly (obrysy z geometrie výpočtu) a mezery bez dat
+            mask = _gap_triangles(tri, X, Y)
+            if pn.get("plane") is not None and solids is not None and len(solids):
+                t = tri.triangles
+                cen = np.column_stack([X[t].mean(axis=1), Y[t].mean(axis=1)])
+                mask |= inside_solids(section_paths(solids, *pn["plane"]), cen)
+            tri.set_mask(mask)
             last = ax.tricontourf(tri, np.clip(F, vmin, vmax), levels=np.linspace(vmin, vmax, 31), cmap=cmap,
                                   extend="both")
             if self.sl_vec.isChecked() and pn.get("U") is not None:
@@ -1440,6 +1670,12 @@ class ResultsTab(QWidget):
             return
         p.clear_actors()                    # odstraní i stupnici
         res = None
+        if d and case and fields_invalid(d, case):
+            self.ht_info.setText("Mapa hotendu neplatí – nestacionární dopočet divergoval (pole z divergovaného řešení). "
+                                 "Q ve srovnání je z ustáleného výpočtu.")
+            self._ht_shown = None
+            p.render()
+            return
         if d and case:
             try:
                 res = hotend_map(d, case)
@@ -1505,6 +1741,10 @@ class ResultsTab(QWidget):
         s, case = self.st_item.currentData(), self.st_case.currentData()
         d = self.items.get(s)
         if not d or not case:
+            return
+        if fields_invalid(d, case):
+            QMessageBox.information(self, "Proudnice", "Objemová data tohoto případu neplatí – nestacionární dopočet "
+                                    "divergoval.")
             return
         path = next((os.path.join(d["dir"], f) for f in ("volume_%s.npz" % case, "volume_%s.csv.gz" % case,
                                                          "volume_%s.csv" % case)
@@ -1658,6 +1898,7 @@ def streamlines(volume_path, stl_path, n_lines=300, progress=None):
     say("Interpoluji pole (%d bodů)…" % len(P))
     cloud = pv.PolyData(P)
     cloud["U"] = U
+    cloud["fluid"] = np.ones(len(P))
     try:                                        # výpočty s přenosem tepla mají i teplotu
         T = field_of(d, "temperature")[ok] - 273.15
         cloud["T"] = T
@@ -1669,8 +1910,14 @@ def streamlines(volume_path, stl_path, n_lines=300, progress=None):
     h = max(0.6, (vol / 3.0e6) ** (1.0 / 3.0))
     dims = np.maximum((np.ceil((hi - lo) / h)).astype(int) + 1, 2)
     grid = pv.ImageData(dimensions=dims, spacing=(h, h, h), origin=lo)
-    gi = grid.interpolate(cloud, radius=1.2 * h, sharpness=2.0, strategy="null_value",
-                          null_value=0.0 if T is None else float(np.nanmin(T)))
+    # mimo tekutinu nulová rychlost (proudnice tam skončí); null_value platí pro všechna pole najednou, takže
+    # teplota se tam doplní zvlášť (dřív dostala nejnižší teplotu i rychlost -> rovné čáry ven ze soustavy)
+    gi = grid.interpolate(cloud, radius=1.2 * h, sharpness=2.0, strategy="null_value", null_value=0.0)
+    if T is not None:
+        outside = np.asarray(gi["fluid"]) < 0.5
+        Tg = np.asarray(gi["T"], float)
+        Tg[outside] = float(np.nanmin(T))
+        gi["T"] = Tg
     gi.set_active_vectors("U")
     solids = read_solids(stl_path) if os.path.isfile(stl_path) else {}
     seeds = []

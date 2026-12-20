@@ -16,6 +16,10 @@ import time
 
 T0 = time.time()
 INFO = {"case": CASE, "warnings": []}
+# absolutni cesta: v davce z 19. 12. 2026 chybel mesh_info.json u vsech siti, kde se objemova sit opakovala
+# (Revert ulohy) - Fluent pri tom nejspis meni pracovni slozku a relativni soubor skoncil jinde
+WORK_DIR = os.getcwd()
+INFO_FILE = os.path.join(WORK_DIR, "mesh_info.json")
 # Fluent prevadi jmena objektu na mala pismena
 for _p in PARTS:
     _p["name"] = _p["name"].lower()
@@ -32,7 +36,7 @@ def warn(msg):
 
 def save_info():
     INFO["seconds"] = round(time.time() - T0, 1)
-    with open("mesh_info.json", "w") as fh:
+    with open(INFO_FILE, "w") as fh:
         json.dump(INFO, fh, indent=1)
 
 
@@ -360,27 +364,49 @@ except Exception:
     pass
 
 # ======================= 7) MEZNI VRSTVA =============================
+# Omezeni mezni vrstvy jen na nektere steny (bez dratu) je VYPNUTE: v davce z 15. 12. 2026 Fluent prijal
+# GrowOn "selected-zones" bez chyby, ale pak nevytvoril prizmata nikde (0 klinovych bunek, y+ hotendu 6-21).
+# Vrstva tedy roste na vsech stenach vcetne dratu (vic bunek, pri srazce prizmat pomuze opakovani stair-step).
+SCOPE_BL = False
 BL_PARTS = [p for p in PARTS if p["type"] == "wall" and p.get("bl", True)]
 NO_BL = [p["name"] for p in PARTS if p["type"] == "wall" and not p.get("bl", True)]
 bl_walls = [z for p in BL_PARTS for z in ZONES.get(p["name"], [])]
 bl_labels = [p["name"] for p in BL_PARTS]
 
 
-def scope_bl(task, keep, drop):
-    """Omezi mezni vrstvu na zony 'keep'. Ve FTM ma uloha seznam sten (BLZoneList) az po prvnim Execute -
-    predtim v argumentech neni a vrstva roste na vsech stenach. Vyradi zony 'drop' (prekazky bez mezni vrstvy),
-    prepne GrowOn na vybrane zony a ulohu spusti znovu. Vraci seznam zon, na kterych vrstva roste."""
+def arg_names(task):
+    """Jmena argumentu prikazu ulohy (verze Fluentu se lisi; prazdne, kdyz nejdou zjistit)."""
     try:
         inst = getattr(meshing, T(task).CommandName()).create_instance()
-        log("Mezni vrstva - GrowOn povoleno: %s" % list(inst.FaceScope.GrowOn.get_attr("allowedValues") or []))
-    except Exception as e:
-        log("  GrowOn nelze zjistit (%s)" % e)
+        return sorted(n for n in dir(inst) if n[:1].isupper())
+    except Exception:
+        return []
+
+
+def task_ok(task, args, label):
+    """Nastavi argumenty ulohy a spusti ji. True = probehla (uloha je platna)."""
+    if not set_args(task, args):
+        return False
     try:
-        a = dict(T(task).Arguments.get_state() or {})
+        ok = T(task).Execute()
+    except Exception as e:
+        log("  %s: %s" % (label, str(e).strip().replace("\n", " ")[:200]))
+        return False
+    return ok is not False
+
+
+def scope_bl(task, keep, drop):
+    """Omezi mezni vrstvu bez zon 'drop' (prekazky bez mezni vrstvy). Ve FTM ma uloha seznam sten (BLZoneList) az
+    po prvnim Execute - predtim v argumentech neni a vrstva roste na vsech stenach. Zkusi GrowOn na vybrane zony
+    (nebo stitky) s ruznymi jmeny seznamu (verze Fluentu se lisi); kdyz Fluent zadnou variantu neprijme, VRATI
+    puvodni platne nastaveni (vrstva pak roste i na prekazkach) - uloha nesmi zustat neplatna, jinak objemova sit
+    odmitne bezet. Vraci seznam zon, na kterych vrstva roste."""
+    try:
+        a0 = dict(T(task).Arguments.get_state() or {})
     except Exception as e:
         warn("mezni vrstva - argumenty po spusteni (%s)" % e)
         return None
-    have = list(a.get("BLZoneList") or [])
+    have = list(a0.get("BLZoneList") or [])
     log("Mezni vrstva - zony po prvnim spusteni: %s" % have)
     want = [z for z in have if z not in drop]        # jen vyradit prekazky - nic jineho neubrat
     if not have or not want:
@@ -388,28 +414,54 @@ def scope_bl(task, keep, drop):
         return have
     if len(want) == len(have):
         return have
-    a["BLZoneList"] = want
-    if "CompleteBLZoneList" in a:
-        a["CompleteBLZoneList"] = want
-    fs = dict(a.get("FaceScope") or {})
-    fs["GrowOn"] = "selected-zones"
-    a["FaceScope"] = fs
-    if not set_args(task, a):
-        a.pop("FaceScope", None)
-        set_args(task, a)
+    names = arg_names(task)
+    grow0 = (a0.get("FaceScope") or {}).get("GrowOn") or "only-walls"
     try:
-        T(task).Execute()
-    except Exception as e:
-        warn("mezni vrstva - omezeni na zony (%s)" % e)
-    try:
-        got = list((T(task).Arguments.get_state() or {}).get("BLZoneList") or [])
+        inst = getattr(meshing, T(task).CommandName()).create_instance()
+        grows = list(inst.FaceScope.GrowOn.get_attr("allowedValues") or [])
     except Exception:
-        got = []
-    bad = [z for z in got if z in drop]
-    log("Mezni vrstva na zonach: %s" % got)
-    if bad or not got:
-        warn("mezni vrstva zustala i na prekazkach %s - vic bunek, jinak bez vlivu na vysledek" % (bad or drop))
-    return got
+        grows = []
+    log("Mezni vrstva - argumenty prikazu: %s | GrowOn: %s (ted %s)" % (names, grows, grow0))
+    INFO["bl_args"] = names
+    labels = [n for n in bl_labels if any(z == n or z.startswith(n + ".") for z in want)] or bl_labels
+    variants = [("selected-zones", ("ZoneSelectionList", "CompleteZoneSelectionList", "BLZoneList",
+                                    "CompleteBLZoneList"), want),
+                ("selected-labels", ("LabelSelectionList", "CompleteLabelSelectionList", "BLLabelList",
+                                     "BlLabelList", "CompleteBLLabelList", "CompleteBlLabelList"), labels)]
+    for grow, keys, items in variants:
+        if grows and grow not in grows:
+            continue
+        known = [k for k in keys if k in names]
+        for use in ([known] if known else []) + ([list(keys)] if known != list(keys) else []):
+            a = dict(a0)
+            for k in use:
+                a[k] = list(items)
+            fs = dict(a0.get("FaceScope") or {})
+            fs["GrowOn"] = grow
+            a["FaceScope"] = fs
+            if not task_ok(task, a, "mezni vrstva %s (%s)" % (grow, ", ".join(use))):
+                continue
+            try:
+                got = list((T(task).Arguments.get_state() or {}).get("BLZoneList") or [])
+            except Exception:
+                got = []
+            bad = [z for z in got if z in drop]
+            log("Mezni vrstva (%s) na zonach: %s" % (grow, got))
+            if got and not bad:
+                INFO["bl_scope"] = grow
+                return got
+    # zadna varianta neprosla - zpet puvodni nastaveni, aby byla uloha platna
+    a = dict(a0)
+    a["FaceScope"] = dict(a0.get("FaceScope") or {}, GrowOn=grow0)
+    if not task_ok(task, a, "mezni vrstva - navrat puvodniho nastaveni"):
+        warn("mezni vrstva - puvodni nastaveni nejde obnovit")
+    warn("mezni vrstva zustala i na prekazkach %s - vic bunek, jinak bez vlivu na vysledek" % drop)
+    try:
+        return list((T(task).Arguments.get_state() or {}).get("BLZoneList") or [])
+    except Exception:
+        return have
+
+
 log("Mezni vrstva na: %s | bez mezni vrstvy: %s" % (bl_labels, [p["name"] for p in PARTS
                                                               if p["type"] == "wall" and not p.get("bl", True)]))
 if BL["layers"] > 0:
@@ -450,7 +502,7 @@ if BL["layers"] > 0:
         warn("mezni vrstva: %s" % e)
     if ok is False:
         warn("mezni vrstva se nenastavila - sit bude bez prizmat")
-    elif NO_BL:
+    elif NO_BL and SCOPE_BL:
         INFO["bl_zones"] = scope_bl(child, bl_walls, [z for n in NO_BL for z in ZONES.get(n, [])])
 
 # ======================= 8) OBJEMOVA SIT =============================
@@ -528,5 +580,8 @@ if not os.path.isfile(out):
     stop("sit se nezapsala: " + out)
 INFO["mesh_file"] = os.path.basename(out)
 INFO["ok"] = True
+if os.getcwd() != WORK_DIR:
+    log("pracovni slozka se behem site zmenila na %s" % os.getcwd())
+    os.chdir(WORK_DIR)
 save_info()
 log("HOTOVO: sit %s (%.0f s)" % (out, time.time() - T0))
