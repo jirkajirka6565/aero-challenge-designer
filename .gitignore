@@ -20,3 +20,6 @@ instalace.bat
 # zdrojový model interiéru (aplikace používá kopii v aero_designer/resources) a soubory z Inventoru
 /interier_new.step
 /interier_new/
+
+# testovací dávky (podklady pro rozbor, stahují se z clusteru)
+cfd_tests/

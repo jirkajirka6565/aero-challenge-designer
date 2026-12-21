@@ -15,21 +15,29 @@
 #  pri vyhodnoceni.
 #  Vystup ve slozce results/: summary.json, slice_<rez>_<pripad>.csv, volume_<pripad>.csv, hotend_<pripad>.csv
 #  Kazdy krok vypisuje ">> ...". Nastaveni, ktera se nepovedla, jsou oznacena "POZOR".
+#  Testovaci davka (TEST): kratky vypocet, umela divergence dopoctu (zkouska obnovy ustaleneho reseni a opatrneho
+#  opakovani) a results/probe.json - co Fluent na clusteru umi a jak je v jednotlivych fazich nastaven.
 # =====================================================================
 #@@PARAMS@@
 import json
 import math
 import os
 import re
+import sys
 import time
+import traceback
 
 T0 = time.time()
 PROBLEMS = []
 TRANSIENT = dict({"mode": "off"}, **(globals().get("TRANSIENT") or {}))
 THERMAL = dict({"t_inf": 293.15, "t_hot": 333.15, "hot": [], "obstacles": []}, **(globals().get("THERMAL") or {}))
+# testovaci davka: drill_step = umela divergence v N. kroku prumeru, min_window = nejkratsi okno [tau], probe = API
+TEST = dict(globals().get("TEST") or {})
 SUMMARY = {"case": CASE, "params": {"air": AIR, "turb": TURB, "iter": ITER, "a_ref_m2": A_REF, "transient": TRANSIENT,
                                     "thermal": THERMAL},
            "cases": [], "warnings": PROBLEMS}
+if TEST:
+    SUMMARY["test"] = TEST
 os.makedirs("results", exist_ok=True)
 
 
@@ -84,24 +92,42 @@ def names_of(obj):
         return []
 
 
+UNAVAILABLE = set()
+
+
+def _attr(obj, name):
+    """Polozka nastaveni, nebo None. Fluent hlasi neaktivni polozku vyjimkou ("... is currently inactive", napr.
+    explicitni relaxace p_v_controls pod SIMPLE) - v davce z 19. 12. 2026 na tom spadlo 7 vypoctu i s ustalenym
+    vysledkem. Kazda nedostupna polozka se zapise do logu jednou."""
+    try:
+        return getattr(obj, name)
+    except AttributeError:
+        return None
+    except Exception as e:
+        if name not in UNAVAILABLE:
+            UNAVAILABLE.add(name)
+            log("  polozka %s neni dostupna (%s)" % (name, str(e)[:200]))
+        return None
+
+
 def child(obj, *patterns):
     if obj is None:
         return None
     kids = names_of(obj)
     for p in patterns:
         if p in kids:
-            return getattr(obj, p)
+            return _attr(obj, p)
     for p in patterns:
         for k in kids:
             if p in k:
-                return getattr(obj, k)
+                return _attr(obj, k)
     return None
 
 
 def path(*parts):
     obj = S
     for p in parts:
-        nxt = child(obj, p) if names_of(obj) else getattr(obj, p, None)
+        nxt = child(obj, p) if names_of(obj) else _attr(obj, p)
         if nxt is None:
             return None
         obj = nxt
@@ -154,6 +180,93 @@ def state(obj):
         return obj.get_state()
     except Exception as e:
         return "nelze precist: %s" % e
+
+
+PROBE = {}
+PROBE_NODES = ((("setup", "general", "solver", "time"), True),
+               (("solution", "methods", "p_v_coupling"), True),
+               (("solution", "methods", "p_v_coupling", "flow_scheme"), True),
+               (("solution", "controls"), False),
+               (("solution", "controls", "p_v_controls"), True),
+               (("solution", "controls", "under_relaxation"), True),
+               (("solution", "run_calculation"), False),
+               (("solution", "run_calculation", "transient_controls"), True),
+               (("solution", "run_calculation", "data_sampling"), True),
+               (("solution", "monitor"), False),
+               (("solution", "monitor", "residual"), False),
+               (("file",), False),
+               (("results", "report"), False))
+
+
+def _probe_node(parts, with_state):
+    obj = path(*parts)
+    if obj is None:
+        return None
+    d = {"children": names_of(obj)[:120]}
+    try:
+        d["allowed"] = [str(a) for a in obj.allowed_values()]
+    except Exception:
+        pass
+    if with_state:
+        st = state(obj)
+        txt = json.dumps(st, default=str)
+        d["state"] = st if len(txt) < 8000 else txt[:8000]
+    return d
+
+
+def _probe(tag):
+    clock = globals().get("CLOCK") or [0, 0.0]
+    out = {"t_s": round(time.time() - T0, 1), "iterations": clock[0]}
+    for parts, ws in PROBE_NODES:
+        try:
+            out["/".join(parts)] = _probe_node(parts, ws)
+        except Exception as e:
+            out["/".join(parts)] = "chyba: %s" % str(e)[:300]
+    mon = getattr(SESSION, "monitors", None)
+    m = {"session.monitors": mon is not None}
+    if mon is not None:
+        m["public"] = [n for n in dir(mon) if not n.startswith("_")][:80]
+        try:
+            m["sets"] = [str(x) for x in mon.get_monitor_set_names()]
+        except Exception as e:
+            m["sets"] = "chyba: %s" % str(e)[:300]
+        try:
+            res = mon.get_monitor_set_data(monitor_set_name="residual")
+            data = dict(res[1] if isinstance(res, (tuple, list)) else res)
+            m["residual"] = {str(k): {"n": len(list(v)), "last": [float(x) for x in list(v)[-12:]]}
+                             for k, v in data.items()}
+        except Exception as e:
+            m["residual"] = "chyba: %s" % str(e)[:300]
+    out["monitors"] = m
+    if not PROBE:
+        info = {"python": sys.version.split()[0], "session_type": type(SESSION).__name__,
+                "session_public": [n for n in dir(SESSION) if not n.startswith("_")][:150],
+                "settings_root": names_of(S)[:80],
+                "env": {k: os.environ.get(k) for k in ("AWP_ROOT251", "FLUENT_ARCH", "FLUENT_INC", "FLUENT_PROD_DIR")
+                        if os.environ.get(k)}}
+        for fn in ("get_fluent_version", "get_version"):
+            f = getattr(SESSION, fn, None)
+            if f is not None:
+                try:
+                    info[fn] = str(f())
+                except Exception as e:
+                    info[fn] = "chyba: %s" % str(e)[:200]
+        out["session"] = info
+    PROBE[tag] = out
+    with open(os.path.join("results", "probe.json"), "w") as fh:
+        json.dump(PROBE, fh, indent=1, default=str)
+    log("Test: stav Fluentu '%s' zapsan do probe.json" % tag)
+
+
+def probe(tag):
+    """Testovaci davka: co Fluent na clusteru umi a jak je prave nastaven (results/probe.json, jen pro rozbor -
+    na vypocet nema vliv). Mimo testovaci davku nic nedela."""
+    if not TEST.get("probe"):
+        return
+    try:
+        _probe(tag)
+    except Exception as e:
+        log("Test: stav Fluentu '%s' nejde zapsat (%s)" % (tag, str(e)[:200]))
 
 
 # ======================= 1) SIT =====================================
@@ -317,6 +430,7 @@ for name, val in (("high_order_term_relaxation", True),):
             child(obj, "enable").set_state(val)
         except Exception:
             pass
+probe("po_nastaveni")
 
 
 # ======================= 4) OKRAJOVE PODMINKY =======================
@@ -769,6 +883,191 @@ def make_slices():
         elif make_iso(nm, fld, c[k]):
             SLICES.append(nm)
     log("Rezy heatboxem: %s%s" % (SLICES, " (osy heatboxu)" if axes else ""))
+
+
+# ---- sit v rovinach rezu: mnohouhelniky = prurezy bunek (kontrola site ve Vysledcich) ----
+SLICE_MESH = {"files": [], "polygons": {}, "api": None, "errors": []}
+SLICE_MESH_HALF = 0.030          # [m] okoli stredu heatboxu v jeho osach (vnejsi krychle 50 mm + 5 mm)
+SUMMARY["slice_mesh"] = SLICE_MESH
+
+
+def _field_data():
+    """Field data PyFluentu (vrcholy a propojeni ploch); cesta se lisi podle verze."""
+    for get in (lambda: SESSION.fields.field_data, lambda: SESSION.field_data):
+        try:
+            fd = get()
+            if fd is not None and not isinstance(fd, (int, float, str)):
+                return fd
+        except Exception:
+            pass
+    return None
+
+
+def _surface_types():
+    """(SurfaceDataType, modul) z PyFluentu - podle verze v jinem modulu."""
+    for mod in ("ansys.fluent.core", "ansys.fluent.core.field_data_interfaces",
+                "ansys.fluent.core.services.field_data"):
+        try:
+            m = __import__(mod, fromlist=["SurfaceDataType"])
+        except Exception:
+            continue
+        t = getattr(m, "SurfaceDataType", None)
+        if t is not None:
+            return t, m
+    return None, None
+
+
+def _pick(d, words, depth=0):
+    """Hodnota slovniku (i vnoreneho), jejiz klic obsahuje nektere ze slov (klice jsou retezce nebo enum)."""
+    if not isinstance(d, dict) or depth > 3:
+        return None
+    for k, v in d.items():
+        ks = str(getattr(k, "name", k)).lower()
+        if any(w in ks for w in words):
+            return v
+    for v in d.values():
+        r = _pick(v, words, depth + 1)
+        if r is not None:
+            return r
+    return None
+
+
+def _shape(r):
+    if isinstance(r, dict):
+        return "dict %s" % [str(getattr(k, "name", k)) for k in list(r)[:6]]
+    return type(r).__name__
+
+
+def _mesh_verts(v, np):
+    v = getattr(v, "data", v)
+    if isinstance(v, (list, tuple)) and v and hasattr(v[0], "x"):
+        return np.array([[p.x, p.y, p.z] for p in v], float)
+    a = np.asarray(v, float)
+    return a.reshape(-1, 3) if a.size and a.size % 3 == 0 else None
+
+
+def _mesh_faces(f, np):
+    """(pocty vrcholu, propojeni) ze seznamu poli, 2D pole nebo plocheho [n, i1..in, n, ...]."""
+    f = getattr(f, "data", f)
+    if isinstance(f, (list, tuple)) and f:
+        if hasattr(f[0], "node_indices"):
+            f = [x.node_indices for x in f]
+        if np.ndim(f[0]) >= 1:
+            parts = [p for p in (np.asarray(x, int).ravel() for x in f) if p.size]
+            return np.array([len(p) for p in parts], int), np.concatenate(parts)
+    a = np.asarray(f)
+    if a.ndim == 2:
+        return np.full(len(a), a.shape[1], int), a.astype(int).ravel()
+    a = a.astype(int).ravel()
+    cnt, idx, i = [], [], 0
+    while i < len(a):
+        n = int(a[i])
+        if n < 3 or i + 1 + n > len(a):
+            raise ValueError("necekany tvar propojeni (%d na pozici %d)" % (n, i))
+        cnt.append(n)
+        idx.append(a[i + 1:i + 1 + n])
+        i += 1 + n
+    return np.array(cnt, int), (np.concatenate(idx) if idx else np.zeros(0, int))
+
+
+def _mesh_attempts(fd, name):
+    sdt, mod = _surface_types()
+    out = []
+    if sdt is not None:
+        vt, ft = getattr(sdt, "Vertices", None), getattr(sdt, "FacesConnectivity", None)
+        req = getattr(mod, "SurfaceFieldDataRequest", None)
+        if req is not None:
+            out.append(("get_field_data", lambda: fd.get_field_data(req(surfaces=[name], data_types=[vt, ft]))))
+        out.append(("get_surface_data", lambda: fd.get_surface_data(data_types=[vt, ft], surfaces=[name])))
+        out.append(("get_surface_data (starsi)", lambda: {
+            "vertices": fd.get_surface_data(surface_name=name, data_type=vt),
+            "faces": fd.get_surface_data(surface_name=name, data_type=ft)}))
+
+    def trans():
+        t = fd.new_transaction()
+        try:
+            t.add_surfaces_request(surfaces=[name], provide_vertices=True, provide_faces=True)
+        except TypeError:
+            t.add_surfaces_request(surface_names=[name], provide_vertices=True, provide_faces=True)
+        return t.get_fields()
+    out.append(("new_transaction", trans))
+    return out
+
+
+def export_slice_mesh():
+    """Sit v rovinach rezu v okoli heatboxu -> results/slicemesh_<osa>.npz (body [m], pocty vrcholu mnohouhelniku,
+    propojeni). Jen pro kontrolu site ve Vysledcich - chyba vypocet nezastavi."""
+    t0 = time.time()
+    try:
+        import numpy as np
+    except Exception as e:
+        SLICE_MESH["errors"].append("numpy: %s" % e)
+        log("Sit v rezech: numpy neni k dispozici")
+        return
+    fd = _field_data()
+    if fd is None:
+        SLICE_MESH["errors"].append("field data nenalezena (session.fields.field_data)")
+        log("Sit v rezech: field data PyFluentu nenalezena")
+        return
+    c = np.asarray(HB_CENTER, float) * 0.001
+    ax = globals().get("HB_AXES")
+    A = np.asarray(ax, float) if ax else np.eye(3)            # radky = osy heatboxu
+    for nm in SLICES:
+        got = None
+        for label, call in _mesh_attempts(fd, nm):
+            try:
+                r = call()
+                v, f = _pick(r, ("vert",)), _pick(r, ("face", "conn"))
+                if v is None or f is None:
+                    raise ValueError("chybi vrcholy nebo plochy (%s)" % _shape(r))
+                V = _mesh_verts(v, np)
+                cnt, conn = _mesh_faces(f, np)
+                if V is None or not len(cnt) or not conn.size:
+                    raise ValueError("prazdna data")
+                got = (V, cnt, conn, label)
+                break
+            except Exception as e:
+                SLICE_MESH["errors"].append("%s %s: %s" % (nm, label, str(e)[:200]))
+        if got is None:
+            continue
+        V, cnt, conn, label = got
+        try:
+            if conn.size and (conn.min() < 0 or conn.max() >= len(V)):
+                raise ValueError("indexy mimo vrcholy (%d..%d, vrcholu %d)" % (conn.min(), conn.max(), len(V)))
+            inside = np.all(np.abs((V - c) @ A.T) <= SLICE_MESH_HALF, axis=1)
+            starts = np.concatenate([[0], np.cumsum(cnt)[:-1]])
+            keep = np.minimum.reduceat(inside[conn].astype(np.int8), starts) > 0
+            sel = np.repeat(keep, cnt)
+            used, inv = np.unique(conn[sel], return_inverse=True)
+            fn = os.path.join("results", "slicemesh_%s.npz" % nm.split("_")[-1])
+            np.savez_compressed(fn, points=V[used].astype(np.float32), counts=cnt[keep].astype(np.int32),
+                                conn=inv.astype(np.int32), surface=np.array(nm), api=np.array(label))
+            SLICE_MESH["files"].append(os.path.basename(fn))
+            SLICE_MESH["polygons"][nm] = int(keep.sum())
+            SLICE_MESH["api"] = label
+        except Exception as e:
+            SLICE_MESH["errors"].append("%s zapis: %s" % (nm, str(e)[:200]))
+    SLICE_MESH["seconds"] = round(time.time() - t0, 1)
+    if SLICE_MESH["files"]:
+        log("Sit v rezech (%s): %s mnohouhelniku, %.1f s" % (SLICE_MESH["api"], ", ".join(
+            "%s %d" % kv for kv in sorted(SLICE_MESH["polygons"].items())), SLICE_MESH["seconds"]))
+    else:
+        # jen do logu a summary.json (slice_mesh.errors) - vysledky vypoctu to neovlivni
+        log("Sit v rezech se nepodarilo ziskat: %s" % "; ".join(SLICE_MESH["errors"][-3:]))
+        if TEST and SLICES:      # testovaci davka: ukazka exportu s propojenim pro rozbor formatu
+            fn = os.path.abspath(os.path.join("results", "tecplot_%s.plt" % SLICES[0]))
+            for attempt in (lambda: path("file", "export").tecplot(file_name=fn, surface_name_list=[SLICES[0]],
+                                                                    cell_func_domain=["pressure"]),
+                            lambda: tui("file/export/tecplot", fn, SLICES[0], "()", "pressure", "()")):
+                try:
+                    attempt()
+                    if os.path.isfile(fn):
+                        log("Test: ukazka Tecplot exportu %s" % os.path.basename(fn))
+                        break
+                except Exception as e:
+                    SLICE_MESH["errors"].append("tecplot: %s" % str(e)[:200])
+
+
 FIELDS = ["velocity-magnitude", "x-velocity", "y-velocity", "z-velocity", "pressure", "total-pressure",
           "turb-kinetic-energy"]
 VOL_FIELDS = ["x-velocity", "y-velocity", "z-velocity"]
@@ -782,7 +1081,7 @@ if ENERGY:
 
 
 def export_ascii(fname, surfaces, fields=None, location="node"):
-    """ASCII export hodnot v uzlech: rezy pres settings API, vnitrni zony (objem) jen pres TUI."""
+    """ASCII export hodnot v uzlech na plochach `surfaces` (prazdny seznam = cely objem) - settings API, jinak TUI."""
     fields = fields or FIELDS
     exp = path("file", "export")
     err = None
@@ -797,14 +1096,6 @@ def export_ascii(fname, surfaces, fields=None, location="node"):
             err = e
     warn("export %s selhal (%s)" % (os.path.basename(fname), err))
     return False
-
-
-def interior_zones():
-    out = []
-    for z, t in zone_type.items():
-        if t == "interior" or z.startswith("interior"):
-            out.append(z)
-    return out
 
 
 def write_data(name):
@@ -822,7 +1113,9 @@ def write_data(name):
 # ======================= 6b) NESTACIONARNI DOPOCET ==================
 # Proud z heatboxu do rozvetveni se muze prisat k jedne vetvi a kmitat; ustaleny vypocet pak skonci v jednom z
 # moznych stavu (souverne navrhy davaji nesoumerne vysledky, vystup muze nasavat). Dopocet v case: krok podle
-# doby pruchodu soustavou tau = objem tekutiny / objemovy prutok, nabeh spinup*tau, prumer pres window*tau.
+# doby pruchodu soustavou tau = objem tekutiny / objemovy prutok, nabeh spinup*tau, prumer nejmene window*tau
+# (prodluzuje se, dokud se prumer meni o vic nez avg_tol). Sprazeni Coupled - Fluent ho pri prepnuti do casu sam
+# meni na SIMPLE, run_transient ho nastavi znovu.
 def transient_reasons(conv, fl):
     """Duvody pro nestacionarni dopocet (prazdny seznam = neni treba)."""
     mode = TRANSIENT.get("mode", "off")
@@ -842,6 +1135,18 @@ def transient_reasons(conv, fl):
 
 def solver_time(mode):
     return set_choice(path("setup", "general", "solver", "time"), [mode], "casovy rezim")
+
+
+def pv_scheme(wanted=None):
+    """Sprazeni tlaku a rychlosti: nastavit (wanted) a vratit aktualni stav. Fluent 2025 R1 pri prepnuti do casu
+    sam zmeni Coupled na SIMPLE (v davce z 19. 12. 2026 pak dopocet bezel se SIMPLE a 6 iteracemi na krok -
+    kroky nebyly dopocitane), proto se po prepnuti nastavi znovu."""
+    fs = child(path("solution", "methods", "p_v_coupling"), "flow_scheme")
+    if fs is None:
+        return None
+    if wanted is not None and key(state(fs)) != key(wanted):
+        set_choice(fs, [wanted], "p-v coupling")
+    return str(state(fs))
 
 
 def fluid_volume():
@@ -903,13 +1208,21 @@ def read_dat(fn):
     return False
 
 
+RESTORED = []                    # stav po kazde obnove ustaleneho reseni (prutok, teplo) - kontrola obnovy
+
+
 def restore_steady(fn):
     """Po divergenci dopoctu zpet na ustalene reseni (ustaleny rezim, bez statistik v case)."""
     sampling(False)
     solver_time("steady")
+    pv = pv_scheme("Coupled")
     if fn and read_dat(fn):
         fl = flows()
-        log("  po obnoveni ustaleneho reseni: prutok %.6g kg/s" % total_in(fl))
+        q = heat() if ENERGY else None
+        RESTORED.append({"mdot": total_in(fl), "q_hot": abs(q) if finite(q) else None, "pv_scheme": pv,
+                         "time": str(state(path("setup", "general", "solver", "time")))})
+        log("  po obnoveni ustaleneho reseni: prutok %.6g kg/s%s"
+            % (total_in(fl), (", teplo hotendu %.4g W" % abs(q)) if finite(q) else ""))
         return finite(total_in(fl))
     return False
 
@@ -978,45 +1291,92 @@ def time_steps(n, inner):
     return False
 
 
+def _half_drift(xs):
+    """Pomerny posun prumeru mezi prvni a druhou polovinou rady (None pro kratkou radu)."""
+    if len(xs) < 4:
+        return None
+    m = sum(xs) / len(xs)
+    h = len(xs) // 2
+    return abs(sum(xs[:h]) / h - sum(xs[h:]) / (len(xs) - h)) / abs(m) if m else None
+
+
+def _back_to_steady():
+    sampling(False)
+    solver_time("steady")
+    pv_scheme("Coupled")
+
+
 def run_transient(mdot, q0=None, robust=False):
     """Nestacionarni dopocet z ustaleneho reseni. Vraci dict s prumery, {"diverged": ...} pri divergenci nebo None.
+    Sprazeni Coupled (Fluent ho pri prepnuti do casu zmeni na SIMPLE) s explicitni relaxaci TRANSIENT["relax"].
+    Okno prumeru: nejmene window*tau; dokud se prumer prutoku nebo tepla mezi polovinami okna lisi o vic nez
+    avg_tol, prodluzuje se po 1 tau, nejvys do window_max*tau a jen v casovem rozpoctu (budget_s).
     robust: opakovani po divergenci - kratsi krok, vic iteraci na krok, omezene 2. radu v case, nizsi relaxace
-    a kratsi okno (TRANSIENT["retry"])."""
-    rt = dict({"dt": 0.5, "inner": 10, "spinup": 0.5, "window": 2.0, "relax": 0.5}, **(TRANSIENT.get("retry") or {}))
+    a kratsi nejmensi okno (TRANSIENT["retry"])."""
+    rt = dict({"dt": 0.5, "inner": 15, "spinup": 0.5, "window": 2.0, "relax": 0.5}, **(TRANSIENT.get("retry") or {}))
+    c0 = list(CLOCK)
+    drill = 0 if robust else int(TEST.get("drill_step") or 0)
+
+    def spi():
+        """Sekundy na iteraci v tomto dopoctu."""
+        n = CLOCK[0] - c0[0]
+        return round((CLOCK[1] - c0[1]) / n, 4) if n > 0 else None
     vol = fluid_volume()
     q = mdot / AIR["density"] if mdot > 0 else 0.0
     tau = vol / q if vol and q > 0 else 0.03
     dt = min(max(tau / TRANSIENT.get("steps_per_tau", 80), TRANSIENT.get("dt_min", 5e-5)), TRANSIENT.get("dt_max", 2e-3))
     spin, win = TRANSIENT.get("spinup", 1.0), TRANSIENT.get("window", 3.0)
-    inner = int(TRANSIENT.get("inner", 6))
+    win_max = max(win, TRANSIENT.get("window_max", win))
+    tol = TRANSIENT.get("avg_tol", 0.01)
+    inner = int(TRANSIENT.get("inner", 10))
+    relax = TRANSIENT.get("relax", 0.75)
     if robust:
         dt *= rt["dt"]
-        spin, win, inner = min(spin, rt["spinup"]), min(win, rt["window"]), max(inner, int(rt["inner"]))
-    n_spin = int(math.ceil(spin * tau / dt))
-    n_win = int(math.ceil(win * tau / dt))
-    cap = int(TRANSIENT.get("max_steps", 1500))
-    spi = CLOCK[1] / CLOCK[0] if CLOCK[0] > 0 else 0.0
-    if robust and spi > 0:
-        # casovy limit vypoctu na clusteru (run_item.sh SOLVE_TIMEOUT 24 h): opatrny dopocet se vejde do zbytku
-        # rozpoctu, jinak se zkrati okno; pod 1 tau nema smysl
-        left = TRANSIENT.get("budget_s", 20 * 3600) - (time.time() - T0)
-        fit = int(0.85 * left / (spi * inner)) if left > 0 else 0
-        if fit < n_spin + n_win:
-            log("  casovy rozpocet: zbyva %.1f h, %.2f s/iteraci -> nejvys %d kroku" % (left / 3600.0, spi, fit))
-            cap = min(cap, fit)
-    if n_spin + n_win > cap:
-        n_spin = int(cap * n_spin / float(n_spin + n_win))
-        n_win = cap - n_spin
-    if robust and n_win * dt < 1.0 * tau:
-        warn("na opatrny dopocet nezbyva cas (okno %.2f tau)" % (n_win * dt / tau))
-        return None
-    log("Nestacionarni dopocet%s: objem %.4g m3, tau = %.4g s, dt = %.3g s, nabeh %d + prumer %d kroku po %d iteracich"
-        % (" (opatrne)" if robust else "", vol or -1, tau, dt, n_spin, n_win, inner))
+        spin, win, inner, relax = min(spin, rt["spinup"]), min(win, rt["window"]), max(inner, int(rt["inner"])), rt["relax"]
     schemes = ["unsteady-2nd-order-bounded", "unsteady-1st-order"] if robust else ["unsteady-2nd-order"]
     if not set_choice(path("setup", "general", "solver", "time"), schemes, "casovy rezim"):
         return None
-    if robust:
-        set_relaxation(rt["relax"], rt["relax"])
+    pv0 = pv_scheme()                # co Fluent nastavil sam po prepnuti do casu (2025 R1: SIMPLE)
+    probe("po_prepnuti_do_casu" + ("_opatrne" if robust else ""))
+    pv = pv_scheme("Coupled")
+    if pv is None:
+        warn("sprazeni tlaku a rychlosti (p_v_coupling) nenalezeno - nevim, jestli dopocet bezi s Coupled")
+    elif key(pv) != "coupled":
+        inner = max(inner, int(TRANSIENT.get("inner_simple", 20)))
+        warn("v case nejde nastavit Coupled (je %s) - %d iteraci na krok" % (pv, inner))
+    if pv is None or key(pv) == "coupled":
+        set_relaxation(relax, relax)
+    probe("dopocet_nastaven" + ("_opatrne" if robust else ""))
+    n_tau = max(1, int(math.ceil(tau / dt)))
+    n_spin = int(math.ceil(spin * tau / dt))
+    n_win = int(math.ceil(win * tau / dt))
+    n_max = int(math.ceil(win_max * tau / dt))
+    cap = int(TRANSIENT.get("max_steps", 1500))
+
+    def fit_steps():
+        """Kolik casovych kroku se jeste vejde do rozpoctu (run_item.sh SOLVE_TIMEOUT 24 h), None = nevim."""
+        spi = CLOCK[1] / CLOCK[0] if CLOCK[0] > 0 else 0.0
+        if spi <= 0:
+            return None
+        left = TRANSIENT.get("budget_s", 20 * 3600) - (time.time() - T0)
+        return int(0.85 * left / (spi * inner)) if left > 0 else 0
+
+    fit = fit_steps()
+    if fit is not None and fit < n_spin + n_win:
+        log("  casovy rozpocet: zbyva %.1f h -> nejvys %d kroku"
+            % ((TRANSIENT.get("budget_s", 20 * 3600) - (time.time() - T0)) / 3600.0, fit))
+        cap = min(cap, fit)
+    if n_spin + n_win > cap:
+        n_spin = int(cap * n_spin / float(n_spin + n_win))
+        n_win = cap - n_spin
+    if n_win * dt < float(TEST.get("min_window", 1.0)) * tau:
+        warn("na %sdopocet nezbyva cas (okno %.2f tau)" % ("opatrny " if robust else "", n_win * dt / tau))
+        _back_to_steady()
+        return None
+    log("Nestacionarni dopocet%s: objem %.4g m3, tau = %.4g s, dt = %.3g s (tau/%.0f), nabeh %d + prumer %d-%d kroku "
+        "po %d iteracich, %s (po prepnuti do casu %s)"
+        % (" (opatrne)" if robust else "", vol or -1, tau, dt, tau / dt, n_spin, n_win,
+           max(n_win, min(n_max, cap - n_spin)), inner, pv, pv0))
     tcs = path("solution", "run_calculation", "transient_controls")
     set_value(child(tcs, "time_step_size"), dt, "casovy krok")
     set_value(child(tcs, "max_iter_per_time_step"), inner, "iterace na krok")
@@ -1026,7 +1386,8 @@ def run_transient(mdot, q0=None, robust=False):
     def broke(phase, k, mi, why=None):
         log("  DIVERGENCE v case (%s %d, t = %.4f s): %s" % (phase, k + 1, t, why or "prutok %.6g kg/s" % mi))
         return {"diverged": True, "phase": phase, "step": k + 1, "t": round(t, 6), "dt": dt, "inner": inner,
-                "robust": robust, "mdot": mi if finite(mi) else str(mi),
+                "robust": robust, "pv_scheme": pv, "pv_after_switch": pv0, "s_per_iter": spi(),
+                "mdot": mi if finite(mi) else str(mi),
                 "history": [[v if finite(v, 1e30) else None for v in h] for h in hist[-40:]]}
 
     for k in range(n_spin):
@@ -1041,7 +1402,8 @@ def run_transient(mdot, q0=None, robust=False):
             return broke("nabeh", k, hist[-1][1])
     sampled = sampling(True)
     acc, cnt, series, qs, qa, qz, nz = {}, 0, [], [], [], {}, 0
-    for k in range(n_win):
+    target, k, worst = n_win, 0, None
+    while k < target:
         if not time_steps(1, inner):
             return broke("prumer", k, float("nan"), "casove kroky selhaly")
         t += dt
@@ -1051,6 +1413,10 @@ def run_transient(mdot, q0=None, robust=False):
         hist.append([round(t, 6), mi, total_out(fl)] + ([q] if q is not None else []))
         if diverged(mi, mdot, q, q0):
             return broke("prumer", k, mi, "prutok %.6g kg/s, teplo %s W" % (mi, q))
+        if drill and k + 1 >= drill:           # testovaci davka: zkouska obnovy po divergenci a opatrneho opakovani
+            d = broke("prumer", k, mi, "umela divergence testovaci davky (prutok %.6g kg/s, teplo %s W)" % (mi, q))
+            d["drill"] = True
+            return d
         series.append(mi)
         if q is not None:
             qs.append(abs(q))
@@ -1067,30 +1433,69 @@ def run_transient(mdot, q0=None, robust=False):
                 acc.setdefault(n, {}).setdefault(kk, 0.0)
                 acc[n][kk] += v
         cnt += 1
-        if k % every == 0:
-            log("  prumer %d/%d: t = %.4f s, prutok %.6g kg/s" % (k + 1, n_win, t, mi))
+        if k % every == 0:      # pokles rezidui v kroku spocita aplikace z vypisu iteraci (cfd_batch.step_residuals)
+            log("  prumer %d/%d: t = %.4f s, prutok %.6g kg/s" % (k + 1, target, t, mi))
+        k += 1
+        if k == target:
+            ds = [x for x in (_half_drift(series), _half_drift(qs)) if x is not None]
+            worst = max(ds) if ds else None
+            if worst is not None and worst > tol and target + n_tau <= min(n_max, cap - n_spin):
+                fit = fit_steps()
+                if fit is None or fit >= n_tau:
+                    target += n_tau
+                    log("  prumer se jeste meni o %.2f %% - okno +1 tau (%d kroku)" % (100 * worst, target))
+                else:
+                    log("  prumer se jeste meni o %.2f %%, delsi okno se do casoveho rozpoctu nevejde" % (100 * worst))
     if not cnt:
         return None
     mean = {n: {kk: v / cnt for kk, v in d.items()} for n, d in acc.items()}
     srt = sorted(series)
     m = sum(series) / len(series)
-    half = len(series) // 2
-    drift = abs(sum(series[:half]) / max(half, 1) - sum(series[half:]) / max(len(series) - half, 1)) / m if m else None
+    drift = _half_drift(series)
     band = (srt[int(0.95 * (len(srt) - 1))] - srt[int(0.05 * (len(srt) - 1))]) / m if m else None
     step = max(1, len(hist) // 400)
     qd = None
     if qs:
         qm = sum(qs) / len(qs)
-        hq = len(qs) // 2
         q_srt = sorted(qs)
         qd = {"q_hot": qm, "q_air": (sum(qa) / len(qa)) if qa else None,
               "q_osc": (q_srt[int(0.95 * (len(qs) - 1))] - q_srt[int(0.05 * (len(qs) - 1))]) / qm if qm else None,
-              "q_drift": abs(sum(qs[:hq]) / max(hq, 1) - sum(qs[hq:]) / max(len(qs) - hq, 1)) / qm if qm else None,
-              "q_zones": {n: v / nz for n, v in qz.items()} if nz else None}
+              "q_drift": _half_drift(qs), "q_zones": {n: v / nz for n, v in qz.items()} if nz else None}
     return {"mdot_avg": m, "boundaries": mean, "osc": band, "drift": drift, "dt": dt, "tau": tau, "heat": qd,
-            "volume_m3": vol, "steps": n_spin + n_win, "spinup_steps": n_spin, "window_steps": n_win,
-            "inner": inner, "time": round(t, 6), "sampled": sampled, "history": hist[::step], "robust": robust,
+            "volume_m3": vol, "steps": n_spin + cnt, "spinup_steps": n_spin, "window_steps": cnt,
+            "window_tau": round(cnt * dt / tau, 3), "avg_drift": worst, "avg_tol": tol,
+            "avg_converged": worst is not None and worst <= tol,
+            "inner": inner, "pv_scheme": pv, "pv_after_switch": pv0, "s_per_iter": spi(),
+            "relax": relax if pv is None or key(pv) == "coupled" else None,
+            "time": round(t, 6), "sampled": sampled, "history": hist[::step], "robust": robust,
             "scheme": state(path("setup", "general", "solver", "time"))}
+
+
+def log_exception(what, e):
+    """Chyba v Pythonu zapsana i s mistem v solve.py (Fluent sam vypise jen text vyjimky)."""
+    log("CHYBA %s: %s" % (what, str(e)[:300]))
+    for line in traceback.format_exc().rstrip().splitlines()[-14:]:
+        log("    " + line)
+
+
+def safe_transient(mdot, q0, robust):
+    """run_transient, ktery nespadne: chyba skriptu nebo Fluentu behem dopoctu = neuspesny pokus jako divergence
+    (pak obnova ustaleneho reseni ze zalohy), takze ustaleny vysledek zustane. V davce z 19. 12. 2026 spadlo
+    7 vypoctu v opatrnem opakovani a s nimi i ustalene vysledky."""
+    try:
+        return run_transient(mdot, q0, robust=robust)
+    except Exception as e:
+        log_exception("v nestacionarnim dopoctu" + (" (opatrne)" if robust else ""), e)
+        return {"diverged": True, "error": str(e)[:500], "phase": "chyba", "step": 0, "robust": robust,
+                "s_per_iter": None}
+
+
+def safe_restore(fn):
+    try:
+        return restore_steady(fn)
+    except Exception as e:
+        log_exception("pri obnove ustaleneho reseni", e)
+        return False
 
 
 def demean_csv(fn, rho):
@@ -1143,8 +1548,10 @@ for case in CASES:
         if check_scale():
             initialize()
         make_slices()
+        export_slice_mesh()
         first = False
     hist, it, conv, flow_ok = [], 0, False, False
+    c_steady = list(CLOCK)
     while it < ITER["max"]:
         if not iterate(ITER["check"]):
             break
@@ -1182,7 +1589,9 @@ for case in CASES:
     osc = (max(tail) - min(tail)) / mavg if tail and mavg else None
     res = {"name": case["name"], "mdot_avg": mavg, "mdot_osc": osc, "v": case["v"], "q": case["q"], "p0_in": case["p0_in"], "p_out": pout,
            "iterations": it, "converged": conv, "flow_converged": flow_ok, "boundaries": fl, "history": hist,
-           "mode": "steady", "seconds": round(time.time() - t_case, 1)}
+           "mode": "steady", "seconds": round(time.time() - t_case, 1),
+           "s_per_iter": round((CLOCK[1] - c_steady[1]) / (CLOCK[0] - c_steady[0]), 4)
+           if CLOCK[0] > c_steady[0] else None}
     if ENERGY:
         tq = [h[3] for h in hist[-int(ITER.get("avg", 4)):] if len(h) > 3]
         q_raw = heat()
@@ -1206,27 +1615,43 @@ for case in CASES:
         q0 = (res.get("thermal") or {}).get("q_hot")
         bak = os.path.abspath("steady_%s.dat.h5" % case["name"])
         saved = write_dat(bak)
+        # ustaleny vysledek hned do summary.json: kdyby Fluent behem dopoctu spadl nebo ho ukoncil casovy limit,
+        # zustane (aplikace ho ukaze jako ustaleny, "transient_running"); na konci pripadu se nahradi
+        SUMMARY["cases"].append(json.loads(json.dumps(dict(res, transient_running=True), default=str)))
+        save_summary()
         failed = []
+        n_rest = len(RESTORED)
         for robust in (False, True):
-            tr = run_transient(m0, q0, robust=robust)
+            tr = safe_transient(m0, q0, robust)
             if not (tr and tr.get("diverged")):
                 break
             failed.append({k: v for k, v in tr.items() if k != "history"})
             # bez klice "diverged" - ten v summary.json znamena neplatny vysledek (aplikace ho pocita znovu)
             res.setdefault("transient_failed", []).append({k: v for k, v in tr.items() if k != "diverged"})
             tr = None
-            ok_back = saved and restore_steady(bak)
+            what = ("skoncil chybou (%s)" % failed[-1]["error"][:120]) if failed[-1].get("error") else "divergoval"
+            ok_back = saved and safe_restore(bak)
             if not ok_back:
-                warn("%s: nestacionarni dopocet divergoval a ustalene reseni nejde obnovit - vysledky NEPLATI"
-                     % case["name"])
+                warn("%s: nestacionarni dopocet %s a ustalene reseni nejde obnovit - vysledky NEPLATI"
+                     % (case["name"], what))
                 res["diverged"] = True
                 break
             if robust:
-                warn("%s: nestacionarni dopocet divergoval i opatrne - vysledky jsou z ustaleneho vypoctu"
-                     % case["name"])
+                warn("%s: nestacionarni dopocet %s i opatrne - vysledky jsou z ustaleneho vypoctu"
+                     % (case["name"], what))
+            elif failed[-1].get("drill"):
+                log("Test: %s - umela divergence (%s krok %d), ustalene reseni obnoveno - opakuji opatrneji"
+                    % (case["name"], failed[-1]["phase"], failed[-1]["step"]))
+            elif failed[-1].get("error"):
+                warn("%s: nestacionarni dopocet %s - ustalene reseni obnoveno, opakuji opatrneji"
+                     % (case["name"], what))
             else:
                 warn("%s: nestacionarni dopocet divergoval (%s krok %d) - opakuji opatrneji"
                      % (case["name"], failed[-1]["phase"], failed[-1]["step"]))
+        if len(RESTORED) > n_rest:          # kontrola obnovy: stav po nacteni zalohy proti stavu pri zaloze
+            q_saved = (res.get("thermal") or {}).get("q_hot_raw")
+            res["restore"] = [dict(r, mdot_steady=m0, q_steady=q0, mdot_saved=total_in(fl),
+                                   q_saved=abs(q_saved) if finite(q_saved) else None) for r in RESTORED[n_rest:]]
         restore_relaxation()
         if tr is None and not failed:
             warn("%s: nestacionarni dopocet se nepovedl - vysledky jsou z ustaleneho vypoctu" % case["name"])
@@ -1237,7 +1662,7 @@ for case in CASES:
             if res.get("thermal"):
                 res["steady"]["thermal"] = dict(res["thermal"])
             res.update({"mode": "transient", "reasons": why, "mdot_avg": tr["mdot_avg"], "mdot_osc": tr["osc"],
-                        "boundaries": tr["boundaries"], "converged": tr["drift"] is not None and tr["drift"] < 0.02,
+                        "boundaries": tr["boundaries"], "converged": bool(tr.get("avg_converged")),
                         "transient": {k: v for k, v in tr.items() if k != "boundaries"}})
             if res.get("thermal") and tr.get("heat"):
                 h = tr["heat"]
@@ -1265,25 +1690,33 @@ for case in CASES:
         if export_ascii(fn, list(HOT_Z), HOT_FIELDS):
             files.append(os.path.basename(fn))
     if EXPORT_VOLUME:
-        iz = interior_zones()
+        # cely objem = prazdny seznam ploch (Fluent pak zapise vsechny bunky). Vnitrni zony jako plochy nejdou:
+        # settings API interior--fluid odmitne a TUI ho preskoci - zustaly by jen dalsi vnitrni zony site
+        # z mezni vrstvy (hotend.1:21073, interior-19777.1 ...): v testu 20. 12. 2026 jen 889 uzlu misto 282 882
         fn = os.path.abspath(os.path.join("results", "volume_%s.csv" % case["name"]))
-        if iz and means and export_ascii(fn, iz, ["mean-" + f for f in VOL_FIELDS]):
+        if means and export_ascii(fn, [], ["mean-" + f for f in VOL_FIELDS]):
             demean_csv(fn, None)
             files.append(os.path.basename(fn))
-        elif iz and export_ascii(fn, iz, VOL_FIELDS):
+        elif export_ascii(fn, [], VOL_FIELDS):
             files.append(os.path.basename(fn))
-        elif not iz:
-            warn("vnitrni zona site nenalezena - objemova data se neexportuji")
+        if os.path.basename(fn) in files:
+            try:
+                with open(fn) as fh:
+                    res["volume_nodes"] = sum(1 for _ in fh) - 1
+                log("Objem: %d uzlu" % res["volume_nodes"])
+            except Exception as e:
+                warn("objemova data nejde spocitat (%s)" % e)
     try:
         res["yplus"] = wall_yplus()
     except Exception as e:
         warn("y+ sten nejde zjistit (%s)" % e)
     res["fields"] = "mean" if means else "instant"
     res["files"] = files
-    if tr is not None or res.get("transient_failed"):   # dalsi rychlost zase ustalene (z tohoto pole)
-        sampling(False)
-        solver_time("steady")
-    if why:
+    if why:                                  # dalsi rychlost zase ustalene (z tohoto pole)
+        try:
+            _back_to_steady()
+        except Exception as e:
+            log_exception("pri navratu do ustaleneho rezimu", e)
         try:
             os.remove(os.path.abspath("steady_%s.dat.h5" % case["name"]))
         except OSError:
@@ -1291,9 +1724,13 @@ for case in CASES:
     if not finite(res.get("mdot_avg")) or (res.get("thermal") and not finite(res["thermal"].get("q_hot"))):
         res["diverged"] = True
         warn("%s: vysledek neni cislo (diverguje) - neplati" % case["name"])
-    SUMMARY["cases"].append(res)
+    if why:
+        SUMMARY["cases"][-1] = res           # misto predbezneho ustaleneho vysledku
+    else:
+        SUMMARY["cases"].append(res)
     save_summary()
 
+probe("konec")
 SUMMARY["ok"] = True
 save_summary()
 log("HOTOVO (%.0f s)" % (time.time() - T0))

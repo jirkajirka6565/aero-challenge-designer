@@ -93,6 +93,7 @@ class SendTab(QWidget):
         self.nodes = []
         self.batches = []
         self._closing = False
+        self._test_busy = False
         cs = self.settings.setdefault("cluster", {})
         root = QVBoxLayout(self)
         root.setContentsMargins(18, 10, 18, 12)
@@ -103,6 +104,7 @@ class SendTab(QWidget):
         cr = QHBoxLayout()
         cr.setSpacing(8)
         from . import local_settings as ls
+        ls.remove("cluster/ansys_license")       # licenci už aplikace neposílá (bere ji Fluent z nastavení clusteru)
         self.host = QLineEdit(cs.get("host") or ls.get("cluster/host") or clmod.DEFAULT_HOST)
         self.host.setPlaceholderText("adresa přihlašovacího uzlu")
         self.host.setMinimumWidth(220)
@@ -126,17 +128,9 @@ class SendTab(QWidget):
         root.addLayout(cr)
         lr = QHBoxLayout()
         lr.setSpacing(8)
-        self.lic = QLineEdit(ls.get("cluster/ansys_license"))
-        self.lic.setPlaceholderText("port@server")
-        self.lic.setFixedWidth(260)
-        self.lic.setToolTip("Licenční server ANSYS pro Fluent na clusteru (proměnná ANSYSLMD_LICENSE_FILE), např. "
-                            "1055@server.\nUkládá se jen v tomto počítači. Prázdné = Fluent použije své nastavení "
-                            "na clusteru.")
-        self.lic.editingFinished.connect(lambda: ls.put("cluster/ansys_license", self.lic.text().strip()))
-        lr.addWidget(QLabel("Licence ANSYS"))
-        lr.addWidget(self.lic)
-        lr.addWidget(hint("Je potřeba VPN fakulty. Server a licence se ukládají jen v tomto počítači, heslo jen ve "
-                          "správci hesel Windows (načte se i z Fluent Configuratoru a HotWing Traineru)."), 1)
+        lr.addWidget(hint("Je potřeba VPN fakulty. Server se ukládá jen v tomto počítači, heslo jen ve správci hesel "
+                          "Windows (načte se i z Fluent Configuratoru a HotWing Traineru). Licenci ANSYS bere Fluent "
+                          "z nastavení clusteru."), 1)
         root.addLayout(lr)
 
         grid = QGridLayout()
@@ -190,8 +184,22 @@ class SendTab(QWidget):
         self.send_btn = QPushButton("Připravit a odeslat dávku")
         self.send_btn.setProperty("primary", True)
         sr.addWidget(self.send_btn)
+        self.test_btn = QPushButton("Testovací dávka")
+        self.test_btn.setToolTip(
+            "Ověří na clusteru, že všechno funguje: první zaškrtnutý návrh na prvním zaškrtnutém volném uzlu, "
+            "hrubá síť, jedna rychlost,\nzkrácený ustálený výpočet a krátký nestacionární dopočet se zkouškou "
+            "obnovy po divergenci a opatrného opakování (asi 1 h).\nVýsledek se stáhne do vlastní složky "
+            "cfd_tests/ a nezapočítává se do srovnání návrhů.")
+        self.test_dl_btn = QPushButton("Stáhnout výsledek testu")
+        self.test_dl_btn.setToolTip(
+            "Stáhne podklady poslední testovací dávky (logy, summary.json, probe.json, env.txt, exporty) do "
+            "cfd_tests/<id>/cluster/ a vyhodnotí je.\nKdyž test ještě běží, stáhne dosavadní logy.")
+        sr.addWidget(self.test_btn)
+        sr.addWidget(self.test_dl_btn)
         sr.addStretch(1)
         col2.addLayout(sr)
+        self.test_info = hint("")
+        col2.addWidget(self.test_info)
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
         self.log.setFont(mono_font(8))
@@ -235,6 +243,8 @@ class SendTab(QWidget):
         self.disc_btn.clicked.connect(self.disconnect)
         self.node_btn.clicked.connect(self.refresh_nodes)
         self.send_btn.clicked.connect(self.send)
+        self.test_btn.clicked.connect(self.run_test)
+        self.test_dl_btn.clicked.connect(self.download_test)
         self.status_btn.clicked.connect(self.refresh_status)
         self.stop_btn.clicked.connect(self.stop_batch)
         self.resume_btn.clicked.connect(self.resume_batch)
@@ -293,6 +303,8 @@ class SendTab(QWidget):
         self.estimate.setText("Odhad: ~%.0f min na návrh, celá dávka ~%.1f h na %d uzlech (hrubý odhad, zpřesní se "
                               "po prvních výsledcích)." % (per, total / 60.0, nodes))
         self.send_btn.setEnabled(bool(sel) and connection() is not None)
+        self.test_btn.setEnabled(bool(sel) and connection() is not None and self.ctrl.platform is not None
+                                 and not self._test_busy)
 
     # ------------------------------------------------------------ připojení
     def _update_conn(self):
@@ -311,6 +323,7 @@ class SendTab(QWidget):
         for b in (self.node_btn, self.status_btn, self.stop_btn, self.resume_btn):
             b.setEnabled(on)
         self._update_recalc()
+        self._update_test()
         self._update_summary()
 
     def connect(self):
@@ -347,6 +360,7 @@ class SendTab(QWidget):
                 self.say("Připojeno.")
                 self.refresh_nodes()
                 self.refresh_status()
+                self.refresh_test()
             self._update_conn()
         self.run_job(work, done)
 
@@ -433,9 +447,6 @@ class SendTab(QWidget):
             return
         self.send_btn.setEnabled(False)
         ctrl, setup = self.ctrl, self.settings
-        lic = self.lic.text().strip()
-        from . import local_settings as ls
-        ls.put("cluster/ansys_license", lic)
 
         def work(progress):
             progress("Připravuji soubory (%d návrhů, síť %s)…" % (len(sel), cb.MESH_PRESETS[mesh]["label"]))
@@ -453,7 +464,7 @@ class SendTab(QWidget):
             if not use:
                 raise clmod.ClusterError("Žádný ze zvolených uzlů už není volný – dávka je nahraná. Spusť ji později "
                                          "tlačítkem Spustit / dopočítat (vpravo), až se uzel uvolní.")
-            started, errors = cb.start_batch(c, batch, use, npn, license=lic)
+            started, errors = cb.start_batch(c, batch, use, npn)
             for e in errors:
                 progress("Uzel nespuštěn: %s" % e)
             cb.save_batch(batch)
@@ -589,6 +600,7 @@ class SendTab(QWidget):
     def _auto_refresh(self):
         if connection() is not None and self.isVisible():
             self.refresh_status()
+            self.refresh_test()
 
     def resume_batch(self):
         c, b = connection(), self.batch()
@@ -598,7 +610,7 @@ class SendTab(QWidget):
         if not nodes:
             QMessageBox.information(self, "Chronos", "Zaškrtni vlevo aspoň jeden volný uzel.")
             return
-        npn, lic = self.np.value(), self.lic.text().strip()
+        npn = self.np.value()
         if QMessageBox.question(
                 self, "Spustit dávku",
                 "Spustit dávku %s na uzlech %s (%d jader na uzel)?\n\nNávrhy, které skončily chybou nebo zastavením, "
@@ -620,7 +632,7 @@ class SendTab(QWidget):
             use = [n for n in nodes if n in free]
             if not use:
                 raise clmod.ClusterError("Žádný ze zvolených uzlů není volný.")
-            started, errors = cb.resume_batch(c, b, use, npn, license=lic, retry=retry)
+            started, errors = cb.resume_batch(c, b, use, npn, retry=retry)
             for e in errors:
                 progress("Uzel nespuštěn: %s" % e)
             cb.save_batch(b)
@@ -653,7 +665,107 @@ class SendTab(QWidget):
             self.refresh_status()
         self.run_job(lambda p: cb.stop_batch(c, b), done)
 
-    def _upload_start(self, c, batch, nodes, npn, lic, progress):
+    # ------------------------------------------------------------ testovací dávka
+    def _update_test(self):
+        from . import cfd_test
+        tb = cfd_test.latest()
+        self.test_dl_btn.setEnabled(tb is not None and connection() is not None and not self._test_busy)
+        self.test_info.setText(cfd_test.status_text(tb) if tb is not None else
+                               "Testovací dávka ověří síť, výpočet i dopočet na jednom uzlu (asi 1 h) – podklady se "
+                               "stáhnou do cfd_tests/.")
+        self._update_summary()
+
+    def run_test(self):
+        """Testovací dávka: první zaškrtnutý návrh na prvním zaškrtnutém uzlu, který je těsně před spuštěním volný."""
+        from . import cfd_test
+        c, sel = connection(), self.setup_tab.checked()
+        if c is None or not sel or self.ctrl.platform is None:
+            return
+        nodes = self.checked_nodes()
+        if not nodes:
+            QMessageBox.information(self, "Testovací dávka", "Zaškrtni vlevo aspoň jeden volný uzel.")
+            return
+        cand, npn = sel[0], self.np.value()
+        v = cfd_test.test_speed(self.settings)
+        if QMessageBox.question(
+                self, "Testovací dávka",
+                "Spustit testovací dávku na uzlu %s (%d jader)?\n\nNávrh: %s%s\nRychlost %g m/s, síť %s, zkrácený "
+                "ustálený výpočet (nejvýš %d iterací) a krátký nestacionární dopočet: Coupled, prodloužení okna, "
+                "umělá divergence se zkouškou obnovy ustáleného řešení a opatrné opakování. Skripty jsou z této "
+                "verze aplikace.\n\nTrvá zhruba 1 h. Výsledek stáhneš tlačítkem Stáhnout výsledek testu (složka "
+                "cfd_tests/), do srovnání návrhů se nezapočítává."
+                % (nodes[0] if len(nodes) == 1 else "%s (nebo další zaškrtnutý, když bude obsazený)" % nodes[0], npn,
+                   cand["label"], " (z %d zaškrtnutých se testuje první)" % len(sel) if len(sel) > 1 else "",
+                   v, cb.MESH_PRESETS[cfd_test.MESH]["label"], cfd_test.ITER["max"])) != QMessageBox.Yes:
+            return
+        self._test_busy = True
+        self._update_test()
+        ctrl, setup = self.ctrl, self.settings
+
+        def work(progress):
+            fresh, _, _ = c.node_status()
+            free = {n["node"] for n in fresh if n["state"] == "free"}
+            node = next((n for n in nodes if n in free), None)
+            if node is None:
+                raise clmod.ClusterError("Žádný ze zaškrtnutých uzlů (%s) není volný." % ", ".join(nodes))
+            batch = cfd_test.prepare_test(ctrl, cand, setup, progress=progress)
+            cfd_test.start_test(c, batch, node, npn, progress=progress)
+            return batch, node
+
+        def done(res, err):
+            self._test_busy = False
+            if err is not None:
+                self.say("CHYBA testu: %s" % err)
+                QMessageBox.warning(self, "Testovací dávka", str(err))
+            else:
+                batch, node = res
+                self.say("Testovací dávka %s běží na uzlu %s (%s)." % (batch["id"], node, batch["items"][0]["label"]))
+            self._update_test()
+            self.refresh_test()
+        self.run_job(work, done)
+
+    def refresh_test(self):
+        """Stav poslední testovací dávky (jen když ještě běží)."""
+        from . import cfd_test
+        c, tb = connection(), cfd_test.latest()
+        if c is None or tb is None or self._test_busy or not cfd_test.running(tb):
+            return
+
+        def done(res, err):
+            if err is None:
+                self._update_test()
+        self.run_job(lambda p: cfd_test.refresh(c, tb), done)
+
+    def download_test(self):
+        from . import cfd_test
+        c, tb = connection(), cfd_test.latest()
+        if c is None or tb is None:
+            return
+        self._test_busy = True
+        self._update_test()
+
+        def work(progress):
+            progress("Test %s: zjišťuji stav…" % tb["id"])
+            st = cfd_test.refresh(c, tb)
+            if "error" in st:
+                progress("Stav testu nejde načíst: %s" % st["error"])
+            folder, n = cfd_test.download(c, tb, progress=progress)
+            progress("Test %s: staženo %d souborů do %s" % (tb["id"], n, folder))
+            return cfd_test.evaluate(tb)
+
+        def done(res, err):
+            self._test_busy = False
+            self._update_test()
+            if err is not None:
+                self.say("CHYBA stažení testu: %s" % err)
+                QMessageBox.warning(self, "Výsledek testu", str(err))
+                return
+            verdict, lines = res
+            self.say("Test %s: %s (%d kontrol, report.txt)" % (tb["id"], verdict, len(lines)))
+            TestReportDialog(tb, self).exec()
+        self.run_job(work, done)
+
+    def _upload_start(self, c, batch, nodes, npn, progress):
         """Nahraje připravenou dávku a spustí ji na zvolených uzlech, které jsou těsně před spuštěním volné."""
         cb.upload_batch(c, batch, progress=progress)
         progress("Nahráno do %s a %s/<model>/%s" % (batch["remote_dir"], cb.REMOTE_ROOT, batch["id"]))
@@ -666,7 +778,7 @@ class SendTab(QWidget):
             cb.save_batch(batch)
             raise clmod.ClusterError("Žádný ze zvolených uzlů už není volný – dávka %s je nahraná. Spusť ji "
                                      "později tlačítkem Spustit / dopočítat, až se uzel uvolní." % batch["id"])
-        started, errors = cb.start_batch(c, batch, use, npn, license=lic)
+        started, errors = cb.start_batch(c, batch, use, npn)
         for e in errors:
             progress("Uzel nespuštěn: %s" % e)
         cb.save_batch(batch)
@@ -686,7 +798,7 @@ class SendTab(QWidget):
         if not nodes:
             QMessageBox.information(self, "Chronos", "Zaškrtni vlevo aspoň jeden volný uzel.")
             return
-        npn, lic = self.np.value(), self.lic.text().strip()
+        npn = self.np.value()
         st = b.get("setup") or {}
         if QMessageBox.question(
                 self, "Přepočítat dávku",
@@ -705,7 +817,7 @@ class SendTab(QWidget):
             for lab, why in skipped:
                 progress("Vynecháno: %s – %s" % (lab, why))
             progress("Dávka %s připravena lokálně (%d návrhů)" % (batch["id"], len(batch["items"])))
-            return batch, self._upload_start(c, batch, nodes, npn, lic, progress), skipped
+            return batch, self._upload_start(c, batch, nodes, npn, progress), skipped
 
         def done(res, err):
             self.reload_batches()
@@ -747,7 +859,6 @@ class SendTab(QWidget):
         c, ctrl, setup = connection(), self.ctrl, self.settings
         if c is None:
             return
-        lic = self.lic.text().strip()
         self.say("Přepočet s novým heatboxem: %d návrhů, rychlosti %s, síť %s, uzly %s"
                  % (len(sel), ", ".join("%g" % v for v in speeds), cb.MESH_PRESETS[mesh]["label"], ", ".join(nodes)))
 
@@ -757,7 +868,7 @@ class SendTab(QWidget):
             for lab, why in skipped:
                 progress("Vynecháno: %s – %s" % (lab, why))
             progress("Dávka %s připravena lokálně (%d návrhů)" % (batch["id"], len(batch["items"])))
-            return batch, self._upload_start(c, batch, nodes, npn, lic, progress), skipped
+            return batch, self._upload_start(c, batch, nodes, npn, progress), skipped
 
         def done(res, err):
             self.reload_batches()
@@ -968,3 +1079,55 @@ class RerunDialog(QDialog):
         sel, speeds, _m, nodes, _np = self.values()
         self.count.setText("vybráno %d" % len(sel))
         self.ok.setEnabled(bool(sel and speeds and nodes) and connection() is not None)
+
+
+class TestReportDialog(QDialog):
+    """Vyhodnocení testovací dávky (report.txt) a odkaz na složku se staženými podklady."""
+
+    def __init__(self, batch, parent=None):
+        super().__init__(parent)
+        import os
+        from . import cfd_test
+        self.folder = os.path.join(cfd_test.TEST_ROOT, batch["id"])
+        self.setWindowTitle("Výsledek testu %s" % batch["id"])
+        self.resize(980, 640)
+        lay = QVBoxLayout(self)
+        rep = os.path.join(self.folder, "report.txt")
+        try:
+            with open(rep, encoding="utf-8") as fh:
+                text = fh.read()
+        except OSError as e:
+            text = "report.txt nejde načíst: %s" % e
+        lines = text.splitlines()
+        verdict = next((ln.split("výsledek:")[-1].strip() for ln in lines if "výsledek:" in ln), "?")
+        col = {"OK": K["acc"], "POZOR": K["amber"], "CHYBA": K["red"]}.get(verdict, K["text"])
+        head = QLabel("Výsledek testu: %s" % verdict)
+        head.setFont(ui_font(11, QFont.DemiBold))
+        head.setStyleSheet("color: %s;" % col)
+        lay.addWidget(head)
+        lay.addWidget(hint("Podklady (logy, summary.json, probe.json, env.txt, exporty) jsou ve složce %s – "
+                           "podle nich jde test podrobně rozebrat." % os.path.join(self.folder, "cluster")))
+        view = QPlainTextEdit(text)
+        view.setReadOnly(True)
+        view.setFont(mono_font(8.5))
+        view.setLineWrapMode(QPlainTextEdit.WidgetWidth)
+        lay.addWidget(view, 1)
+        br = QHBoxLayout()
+        op = QPushButton("Otevřít složku")
+        op.clicked.connect(self._open)
+        close = QPushButton("Zavřít")
+        close.setProperty("primary", True)
+        close.clicked.connect(self.accept)
+        br.addWidget(op)
+        br.addStretch(1)
+        br.addWidget(close)
+        lay.addLayout(br)
+
+    def _open(self):
+        import os
+        try:
+            os.startfile(self.folder)          # noqa: S606 (Windows)
+        except (AttributeError, OSError):
+            from PySide6.QtCore import QUrl
+            from PySide6.QtGui import QDesktopServices
+            QDesktopServices.openUrl(QUrl.fromLocalFile(self.folder))

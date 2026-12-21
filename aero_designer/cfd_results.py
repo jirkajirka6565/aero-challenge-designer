@@ -173,12 +173,48 @@ def _finite(v, lim=1e6):
 DIVERGED_FIELDS = "pole (řezy, mapa hotendu, objem, y+) jsou z divergovaného řešení a neplatí"
 
 
+def step_runs(item):
+    """Pokles reziduí v krocích dopočtů návrhu z results/log.solve (cfd_batch.step_residuals), jednou na návrh."""
+    if "_steps" not in item:
+        item["_steps"] = []
+        p = os.path.join(item.get("dir") or "", "log.solve")
+        if os.path.isfile(p):
+            try:
+                from .cfd_batch import step_residuals
+                with open(p, encoding="utf-8", errors="replace") as fh:
+                    item["_steps"] = step_residuals(fh.read())
+            except Exception:  # noqa: BLE001
+                pass
+    return item["_steps"]
+
+
+def _transient_info(tr, run=None):
+    """Popis numeriky nestacionárního dopočtu do nápovědy (okno, krok, spřažení, iterace na krok, pokles reziduí
+    v kroku z log.solve – run z step_runs)."""
+    tr = tr or {}
+    tau, dt = tr.get("tau"), tr.get("dt")
+    parts = []
+    win = tr.get("window_tau")
+    if win is None and tau and dt and tr.get("window_steps"):
+        win = tr["window_steps"] * dt / tau
+    if win:
+        parts.append("okno %.1f τ" % win)
+    if tau and dt:
+        parts.append("krok τ/%.0f" % (tau / dt))
+    parts.append("%s, %s iterací na krok" % (tr.get("pv_scheme") or "SIMPLE", tr.get("inner") or 6))
+    if run:
+        from .cfd_batch import residual_text
+        parts.append("rezidua v kroku klesnou: %s" % residual_text(run))
+    return "Dopočet: " + ", ".join(parts) + "."
+
+
 def effective_case(c):
     """(případ k vyhodnocení, stav): stav None = v pořádku; "steady_fallback" = nestacionární dopočet divergoval,
     hodnoty z ustáleného výpočtu (solve.py je uložil před dopočtem), exportovaná pole neplatí (dávky do 19. 12. 2026,
     kde solve.py divergenci nehlídal, a nové výpočty, u kterých nešlo obnovit ustálené řešení); "retried_steady" =
-    divergoval i opakovaný opatrný dopočet, výsledek i pole jsou z obnoveného ustáleného řešení; "invalid" =
-    divergoval už ustálený výpočet."""
+    divergoval i opakovaný opatrný dopočet, výsledek i pole jsou z obnoveného ustáleného řešení; "crashed" =
+    výpočet spadl během dopočtu (Fluent skončil, časový limit) – hodnoty z ustáleného výpočtu, které solve.py zapsal
+    před dopočtem (od 20. 12. 2026), pole se neuložila; "invalid" = divergoval už ustálený výpočet."""
     th = c.get("thermal") or {}
 
     def ok(cc):
@@ -195,6 +231,8 @@ def effective_case(c):
         return c, "steady_fallback"
     if not ok(c):
         return c, "invalid"
+    if c.get("transient_running"):           # předběžný zápis solve.py před dopočtem, výpočet pak spadl
+        return dict(c, yplus=None), "crashed"
     if c.get("diverged"):
         return dict(c, yplus=None), "steady_fallback"
     if c.get("transient_failed") and c.get("mode") != "transient":
@@ -202,10 +240,16 @@ def effective_case(c):
     return c, None
 
 
+FIELDS_WHY = {"steady_fallback": "nestacionární dopočet divergoval a uložená pole jsou z divergovaného řešení",
+              "invalid": "výpočet diverguje",
+              "crashed": "výpočet spadl během nestacionárního dopočtu a pole se neuložila (soubory ve složce jsou "
+                         "ze staršího výpočtu)"}
+
+
 def fields_invalid(item, case):
-    """Exportovaná pole případu (řezy, hotend, objem) pochází z divergovaného řešení."""
+    """Proč exportovaná pole případu (řezy, hotend, objem) neplatí (text), nebo None."""
     c = next((c for c in ((item or {}).get("summary") or {}).get("cases", []) if c["name"] == case), None)
-    return c is not None and effective_case(c)[1] in ("steady_fallback", "invalid")
+    return FIELDS_WHY.get(effective_case(c)[1]) if c is not None else None
 
 
 def metrics(item):
@@ -237,8 +281,19 @@ def metrics(item):
         warn = ["%s nasává (%.2f g/s)" % (_zone_short(n), -v * 1000) for n, v in m_out.items() if v < -small]
         warn += ["%s téměř bez průtoku" % _zone_short(n) for n, v in m_out.items() if abs(v) <= small]
         tr = c.get("transient") or {}
-        if c.get("mode") == "transient" and tr.get("drift") is not None and tr["drift"] >= 0.02:
-            warn.append("průměr ještě driftuje o %.1f %%" % (100 * tr["drift"]))
+        new_tr = "avg_converged" in tr                   # dopočet od 20. 12. 2026 (Coupled, okno do ustálení průměru)
+        if c.get("mode") == "transient":
+            pv = tr.get("pv_scheme")
+            if not new_tr:
+                warn.append("dopočet běžel se SIMPLE a %s iteracemi na krok (kroky nedopočítané) – časový průměr je "
+                            "orientační" % (tr.get("inner") or 6))
+            elif pv and str(pv).lower() != "coupled":
+                warn.append("dopočet běžel se %s (%s iterací na krok)" % (pv, tr.get("inner")))
+            if new_tr and not tr["avg_converged"]:
+                warn.append("průměr se ani za %.1f τ neustálil (posun %.1f %%)" % (
+                    tr.get("window_tau") or 0, 100 * (tr.get("avg_drift") or 0)))
+            elif not new_tr and tr.get("drift") is not None and tr["drift"] >= 0.02:
+                warn.append("průměr ještě driftuje o %.1f %%" % (100 * tr["drift"]))
         for n, v in m_out.items():                       # zrcadlená dvojice výstupů souměrného kanálu
             z = m_out.get(n + "_zrc")
             if z is None or n.endswith("_zrc") or v <= small or z <= small:   # nasávání / bez proudu hlásí výše
@@ -249,6 +304,13 @@ def metrics(item):
         if div == "steady_fallback":
             warn.insert(0, "nestacionární dopočet divergoval – Q a průtok z ustáleného výpočtu (bez průměru v čase, "
                            "Q obvykle o 0–6 %% nižší); %s" % DIVERGED_FIELDS)
+        elif div == "crashed":
+            warn.insert(0, "výpočet spadl během nestacionárního dopočtu – Q a průtok z ustáleného výpočtu (bez průměru "
+                           "v čase, Q obvykle o 0–6 % nižší); řezy, mapa hotendu a objem se neuložily")
+        elif div == "retried_steady" and any(f.get("error") for f in c0.get("transient_failed") or []):
+            warn.insert(0, "nestacionární dopočet skončil chybou (%s) – výsledek z ustáleného výpočtu (bez průměru "
+                           "v čase, Q obvykle o 0–6 %% nižší)" % next(
+                               f["error"] for f in c0["transient_failed"] if f.get("error"))[:120])
         elif div == "retried_steady":
             warn.insert(0, "nestacionární dopočet divergoval i opatrněji – výsledek z ustáleného výpočtu (bez průměru "
                            "v čase, Q obvykle o 0–6 % nižší)")
@@ -258,7 +320,7 @@ def metrics(item):
         if th is not None:
             if th["bal"] is not None and th["bal"] > 0.03:
                 warn.append("energetická bilance nesedí o %.0f %%" % (100 * th["bal"]))
-            if c.get("mode") == "transient" and th.get("q_drift") is not None and th["q_drift"] >= 0.02:
+            if c.get("mode") == "transient" and not new_tr and th.get("q_drift") is not None and th["q_drift"] >= 0.02:
                 warn.append("teplo ještě driftuje o %.1f %%" % (100 * th["q_drift"]))
         elif hot and div != "invalid":
             warn.append("výsledek bez přenosu tepla")
@@ -280,6 +342,10 @@ def metrics(item):
                     "iterations": c.get("iterations"), "dp0_loss": p0_in_avg - p0_out_avg,
                     "warn": warn, "files": c.get("files") or [], "mode": c.get("mode", "steady"),
                     "drift": (c.get("transient") or {}).get("drift"), "reasons": c.get("reasons") or [],
+                    "tr_info": _transient_info(c.get("transient"), next(
+                        (r for r in reversed(step_runs(item)) if r["case"] == c["name"]
+                         and r["robust"] == bool((c.get("transient") or {}).get("robust"))), None))
+                    if c.get("mode") == "transient" else "",
                     "mdot_steady": (c.get("steady") or {}).get("mdot_avg"), "thermal": th,
                     "flow_conv": c.get("flow_converged"), "diverged": div,
                     "retried": bool(c0.get("transient_failed")) and c.get("mode") == "transient",
@@ -362,6 +428,119 @@ def read_fluent_ascii(path):
     return {n: data[:, i] for i, n in enumerate(names)}
 
 
+_MESH_CACHE = {}
+
+
+def slice_mesh(item, axis):
+    """Síť v rovině řezu (results/slicemesh_<osa>.npz, od 20. 12. 2026): (body [mm] (N, 3), počty vrcholů
+    mnohoúhelníků, propojení) nebo None. Mnohoúhelníky jsou průřezy buněk sítě rovinou řezu v okolí heatboxu."""
+    path = os.path.join(item["dir"], "slicemesh_%s.npz" % axis)
+    if not os.path.isfile(path):
+        return None
+    key = (path, os.path.getmtime(path))
+    if key not in _MESH_CACHE:
+        val = None
+        try:
+            with np.load(path) as z:
+                P = np.asarray(z["points"], float) * 1000.0
+                cnt = np.asarray(z["counts"], int)
+                conn = np.asarray(z["conn"], int)
+            if len(cnt) and cnt.sum() == len(conn) and (not len(conn) or conn.max() < len(P)):
+                val = (P, cnt, conn)
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
+        _MESH_CACHE[key] = val
+    return _MESH_CACHE[key]
+
+
+def _mesh_keep(Q, cnt, conn, box):
+    """Které mnohoúhelníky sítě řezu (aspoň trojúhelník) mají těžiště v obdélníku box (u, v v souřadnicích panelu)."""
+    ends = np.cumsum(cnt)
+    starts = ends - cnt
+    keep = cnt >= 3
+    if box is not None:
+        cen = np.add.reduceat(Q[conn], starts, axis=0) / cnt[:, None]
+        keep &= (cen[:, 0] >= box[0]) & (cen[:, 0] <= box[1]) & (cen[:, 1] >= box[2]) & (cen[:, 1] <= box[3])
+    return keep, starts
+
+
+def _project(P, proj):
+    o, eu, ev = (np.asarray(x, float) for x in proj)
+    return np.column_stack([(P - o) @ eu, (P - o) @ ev])
+
+
+def mesh_triangles(mesh, proj, box=None):
+    """Mnohoúhelníky sítě řezu rozložené na trojúhelníky (vějířem z prvního vrcholu; průřezy buněk jsou konvexní):
+    (uzly v souřadnicích panelu (N, 2), trojúhelníky (M, 3) – indexy uzlů, nejdelší hrana buňky p99 [mm])."""
+    P, cnt, conn = mesh
+    Q = _project(P, proj)
+    keep, starts = _mesh_keep(Q, cnt, conn, box)
+    s, n = starts[keep], cnt[keep]
+    nt = n - 2
+    first = np.repeat(s, nt)
+    off = np.arange(int(nt.sum())) - np.repeat(np.cumsum(nt) - nt, nt) + 1
+    tris = np.column_stack([conn[first], conn[first + off], conn[first + off + 1]])
+    nxt = np.arange(len(conn)) + 1                       # hrany mnohoúhelníků: vrchol -> další (poslední -> první)
+    nxt[np.cumsum(cnt) - 1] = starts
+    L = np.hypot(*(Q[conn[nxt]] - Q[conn]).T)
+    lmax = np.maximum.reduceat(L, starts)[keep]
+    return Q, tris, float(np.percentile(lmax, 99)) if len(lmax) else 0.0
+
+
+def mesh_values(X, Y, F, Q, tol=1e-3):
+    """Hodnoty pole v uzlech sítě řezu Q (N, 2) [mm]: Fluent zapisuje řez v týchž uzlech (v testu 20. 12. 2026
+    shoda ~1e-6 mm), takže se každý uzel spáruje s nejbližším bodem řezu (X, Y) do tol [mm]. Nespárované uzly
+    (mimo vybrané body řezu) NaN."""
+    q = np.floor(np.column_stack([X, Y]) / tol).astype(np.int64)
+    m = np.floor(np.asarray(Q, float) / tol).astype(np.int64)
+    lo = np.minimum(q.min(axis=0), m.min(axis=0)) - 1
+    q -= lo
+    m -= lo
+    W = int(max(q[:, 1].max(), m[:, 1].max())) + 2
+    kq = q[:, 0] * W + q[:, 1]
+    order = np.argsort(kq, kind="stable")
+    ks = kq[order]
+    Fa = np.asarray(F, float)
+    v = np.full(len(m), np.nan)
+    best = np.full(len(m), np.inf)
+    for dx in (-1, 0, 1):                       # sousední buňky mřížky – bod těsně za hranou zaokrouhlení
+        for dy in (-1, 0, 1):
+            km = (m[:, 0] + dx) * W + (m[:, 1] + dy)
+            i = np.clip(np.searchsorted(ks, km), 0, len(ks) - 1)
+            idx = np.flatnonzero(ks[i] == km)
+            jj = order[i[idx]]
+            dd = np.hypot(X[jj] - Q[idx, 0], Y[jj] - Q[idx, 1])
+            ok = (dd < best[idx]) & (dd <= tol)
+            best[idx[ok]] = dd[ok]
+            v[idx[ok]] = Fa[jj[ok]]
+    return v
+
+
+def mesh_path(mesh, proj, box=None):
+    """Síť řezu v souřadnicích panelu jako jedna cesta ze společných hran (kreslí se rychle i při statisících
+    buněk): (matplotlib Path, počet buněk). proj = (počátek, osa u, osa v) [mm], box = (umin, umax, vmin, vmax) –
+    jen buňky, jejichž těžiště leží uvnitř."""
+    from matplotlib.path import Path
+    P, cnt, conn = mesh
+    o, eu, ev = (np.asarray(x, float) for x in proj)
+    Q = np.column_stack([(P - o) @ eu, (P - o) @ ev])
+    ends = np.cumsum(cnt)
+    starts = ends - cnt
+    keep = np.ones(len(cnt), bool)
+    if box is not None:
+        cen = np.add.reduceat(Q[conn], starts, axis=0) / cnt[:, None]
+        keep = (cen[:, 0] >= box[0]) & (cen[:, 0] <= box[1]) & (cen[:, 1] >= box[2]) & (cen[:, 1] <= box[3])
+    nxt = np.arange(len(conn)) + 1
+    nxt[ends - 1] = starts                      # poslední vrchol mnohoúhelníku -> první
+    sel = np.repeat(keep, cnt)
+    a, b = conn[sel], conn[nxt[sel]]
+    lo, hi = np.minimum(a, b).astype(np.int64), np.maximum(a, b).astype(np.int64)
+    key = np.unique(lo * len(P) + hi)           # každá hrana jednou (sdílí ji dvě sousední buňky)
+    e = np.column_stack([key // len(P), key % len(P)])
+    codes = np.tile(np.array([Path.MOVETO, Path.LINETO], np.uint8), len(e))
+    return Path(Q[e].reshape(-1, 2), codes), int(keep.sum())
+
+
 def _xyz(d):
     keys = [k for k in d if k.endswith("x-coordinate")], [k for k in d if k.endswith("y-coordinate")], \
         [k for k in d if k.endswith("z-coordinate")]
@@ -377,16 +556,16 @@ def field_of(d, name):
     raise KeyError(name)
 
 
-def _gap_triangles(tri, X, Y):
+def _gap_triangles(tri, X, Y, lim=2.5):
     """Maska trojúhelníků, které přemosťují mezeru bez dat (u okraje dutiny, u otvorů): nejdelší hrana delší než
-    2,5 mm a zároveň 6× medián hran. Místní měřítko tu nejde použít – rovina otočeného heatboxu řeže kvádrovou
+    lim (2,5 mm; se sítí řezu podle největších buněk – hrubé jádro hexcore má buňky až ~3 mm) a zároveň 6× medián hran. Místní měřítko tu nejde použít – rovina otočeného heatboxu řeže kvádrovou
     síť šikmo a body leží v řadách (hustě v řadě, řady po velikosti buňky)."""
     t = tri.triangles
     e = tri.edges
     Le = np.hypot(X[e[:, 0]] - X[e[:, 1]], Y[e[:, 0]] - Y[e[:, 1]])
     longest = np.max([np.hypot(X[t[:, a]] - X[t[:, b]], Y[t[:, a]] - Y[t[:, b]])
                       for a, b in ((0, 1), (1, 2), (2, 0))], axis=0)
-    return longest > max(2.5, 6.0 * float(np.median(Le)))
+    return longest > max(lim, 6.0 * float(np.median(Le)))
 
 
 SOLID_ZONES = ("hotend", "hb_wires", "hb_bolt", "hb_bolt_top", "hb_bolt_bot")
@@ -586,11 +765,43 @@ def volume_file(item, case):
                  if os.path.isfile(os.path.join(item["dir"], f))), None)
 
 
+_VOLCHK = {}
+
+
+def volume_gap(P, bounds, n_min=5000, tol=5.0):
+    """Proč objemová data (body P v mm) nepokrývají soustavu: málo uzlů, nebo vstup / výstup (středy z case.json)
+    leží mimo jejich obálku. None = v pořádku."""
+    P = np.asarray(P, float)
+    if len(P) < n_min:
+        return "jen %d uzlů" % len(P)
+    lo, hi = P.min(axis=0) - tol, P.max(axis=0) + tol
+    out = [b.get("label") or b.get("zone") for b in bounds or [] if b.get("center") is not None
+           and (np.any(np.asarray(b["center"], float) < lo) or np.any(np.asarray(b["center"], float) > hi))]
+    return ("%d uzlů, nepokrývají %s" % (len(P), ", ".join(map(str, out[:4])))) if out else None
+
+
+def volume_incomplete(item, case):
+    """Objemová data, která nepokrývají celou soustavu: text důvodu, jinak None. Export do 20. 12. 2026 u sítí
+    s dalšími vnitřními zónami z mezní vrstvy (hotend.1:21073, interior-19777.1 …) zapsal jen ty – stovky až tisíce
+    uzlů kolem hotendu místo celé soustavy."""
+    path = volume_file(item, case)
+    if path is None:
+        return None
+    key = (path, os.path.getmtime(path))
+    if key not in _VOLCHK:
+        try:
+            _VOLCHK[key] = volume_gap(_xyz(read_fluent_ascii(path)), (item.get("info") or {}).get("bounds"))
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
+            _VOLCHK[key] = None
+    return _VOLCHK[key]
+
+
 def volume_plane(item, case, fr, k, step=0.5):
     """Řez dutinou kolmý na osu k heatboxu, dopočítaný z objemových dat (jen rychlost; jádro Gauss).
     -> (u, v, rychlosti v osách auta (n, 3)) v rovině os heatboxu, nebo None."""
     path = volume_file(item, case)
-    if path is None:
+    if path is None or volume_incomplete(item, case):
         return None
     import pyvista as pv
     key = (path, os.path.getmtime(path), tuple(np.round(fr["c"], 3)))
@@ -646,8 +857,13 @@ def style_axes(ax, title=None):
         ax.set_title(title, color=K["text"], fontsize=9.5, loc="left", pad=8)
 
 
+NAV_TIPS = {"Home": "Původní zobrazení", "Back": "Předchozí zobrazení", "Forward": "Další zobrazení",
+            "Pan": "Posun tažením (levé tlačítko), zvětšení pravým", "Zoom": "Přiblížit výběrem obdélníku",
+            "Save": "Uložit obrázek"}
+
+
 class Plot(QWidget):
-    def __init__(self, parent=None, size=(6, 4)):
+    def __init__(self, parent=None, size=(6, 4), toolbar=False):
         super().__init__(parent)
         Figure, Canvas = _mpl()
         self.fig = Figure(figsize=size, facecolor=K["panel"])
@@ -655,7 +871,39 @@ class Plot(QWidget):
         self.canvas.setStyleSheet("background: %s;" % K["panel"])
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
+        self.toolbar = None
+        if toolbar:                     # lupa a posun (řezy: kontrola sítě až po mezní vrstvu)
+            from matplotlib.backends.backend_qtagg import NavigationToolbar2QT
+            self.toolbar = NavigationToolbar2QT(self.canvas, self)
+            for act in list(self.toolbar.actions()):
+                if act.text() in ("Subplots", "Customize"):
+                    self.toolbar.removeAction(act)
+                elif act.text() in NAV_TIPS:
+                    act.setToolTip(NAV_TIPS[act.text()])
+            self.toolbar.setStyleSheet("background: %s; border: none;" % K["panel"])
+            lay.addWidget(self.toolbar)
+            self.canvas.mpl_connect("scroll_event", self._scroll_zoom)
         lay.addWidget(self.canvas)
+
+    def _scroll_zoom(self, ev):
+        """Kolečko myši: přiblížení / oddálení kolem kurzoru v grafu, nad kterým je myš."""
+        ax = ev.inaxes
+        if ax is None or ev.xdata is None:
+            return
+        f = 0.8 if ev.button == "up" else 1.25
+        x0, x1 = ax.get_xlim()
+        y0, y1 = ax.get_ylim()
+        ax.set_xlim(ev.xdata - (ev.xdata - x0) * f, ev.xdata + (x1 - ev.xdata) * f)
+        ax.set_ylim(ev.ydata - (ev.ydata - y0) * f, ev.ydata + (y1 - ev.ydata) * f)
+        self.canvas.draw_idle()
+
+    def reset_nav(self):
+        """Po novém vykreslení: tlačítko Původní zobrazení vede na nové grafy."""
+        if self.toolbar is not None:
+            try:
+                self.toolbar.update()
+            except Exception:  # noqa: BLE001
+                pass
 
     def draw(self):
         try:
@@ -663,6 +911,7 @@ class Plot(QWidget):
         except Exception:  # noqa: BLE001
             pass
         self.canvas.draw_idle()
+        self.reset_nav()
 
 
 # ------------------------------------------------------------------ tab
@@ -845,16 +1094,22 @@ class ResultsTab(QWidget):
             self.sl_field.addItem("%s [%s]" % (lab, unit), k)
         self.sl_vec = QCheckBox("Vektory rychlosti v rovině")
         self.sl_vec.setChecked(True)
+        self.sl_mesh = QCheckBox("Síť výpočtu")
+        self.sl_mesh.setToolTip("Obrysy buněk sítě v rovině řezu (průřezy buněk), přes barevné pole. Přiblížení "
+                                "kolečkem myši nebo lupou nad grafy – vidět je i mezní vrstva u stěn.\nJen výpočty "
+                                "od 20. 12. 2026 (starší výsledky síť v řezech nemají).")
         for w, lab in ((self.sl_item, "Návrh"), (self.sl_case, "Případ"), (self.sl_field, "Veličina")):
             sr.addWidget(QLabel(lab))
             sr.addWidget(w, 1 if w is self.sl_item else 0)
         sr.addWidget(self.sl_vec)
+        sr.addWidget(self.sl_mesh)
         sv.addLayout(sr)
-        self.plot_sl = Plot(size=(12, 4.2))
+        self.plot_sl = Plot(size=(12, 4.2), toolbar=True)
         sv.addWidget(self.plot_sl, 1)
         self.sl_note = QLabel("Řezy středem dutiny heatboxu: rovina x (pohled zepředu), y (z boku), z (shora). "
                               "Prázdná místa jsou hotend, dráty a šroub. U starého heatboxu (prázdná dutina) kroužek "
-                              "= bod, ve kterém se měří rychlost ve středu heatboxu.")
+                              "= bod, ve kterém se měří rychlost ve středu heatboxu. Přiblížení kolečkem myši nebo "
+                              "lupou nad grafy (domeček = původní zobrazení).")
         self.sl_note.setWordWrap(True)
         self.sl_note.setStyleSheet("color: %s;" % K["dim"])
         sv.addWidget(self.sl_note)
@@ -932,6 +1187,7 @@ class ResultsTab(QWidget):
         for w in (self.sl_item, self.sl_case, self.sl_field):
             w.currentIndexChanged.connect(self.update_slices)
         self.sl_vec.toggled.connect(self.update_slices)
+        self.sl_mesh.toggled.connect(self.update_slices)
         self.sl_item.currentIndexChanged.connect(lambda *_: self._fill_cases(self.sl_item, self.sl_case))
         self.st_item.currentIndexChanged.connect(lambda *_: self._fill_cases(self.st_item, self.st_case, volume=True))
         self.st_btn.clicked.connect(self.compute_streamlines)
@@ -1020,9 +1276,10 @@ class ResultsTab(QWidget):
                 {"ocel": ", šroub ocelový (žebro)", "nerez": ", šroub nerezový (žebro)",
                  "adiabaticky": ", šroub adiabatický"}.get((b.get("setup") or {}).get("bolt"), "")))
                if (b.get("setup") or {}).get("hot_T") is not None else "\nBez přenosu tepla (jen průtok)")
-            + ("\nNestacionární dopočet: %s, průměr %g τ" % (
+            + ("\nNestacionární dopočet: %s, průměr %g τ, krok τ/%d" % (
                 {"auto": "jen nestabilní", "always": "vždy"}.get(((b.get("setup") or {}).get("transient") or {}).get("mode")),
-                ((b.get("setup") or {}).get("transient") or {}).get("window", 3))
+                ((b.get("setup") or {}).get("transient") or {}).get("window", 3),
+                ((b.get("setup") or {}).get("transient") or {}).get("steps_per_tau", 80))
                if ((b.get("setup") or {}).get("transient") or {}).get("mode") in ("auto", "always") else ""))
 
     def _batch_hb_label(self, b):
@@ -1138,8 +1395,11 @@ class ResultsTab(QWidget):
                               ("volume_%s.npz" % c["name"], "volume_%s.csv.gz" % c["name"],
                                "volume_%s.csv" % c["name"]))
                     avail = "" if has else "  (bez objemových dat)"
-                if effective_case(c)[1] in ("steady_fallback", "invalid"):
+                st_ = effective_case(c)[1]
+                if st_ in ("steady_fallback", "invalid"):
                     avail += "  (diverguje)"
+                elif st_ == "crashed":
+                    avail += "  (dopočet spadl)"
                 case_combo.addItem("%s · %g m/s%s" % (c["name"], c["v"], avail), c["name"])
         i = case_combo.findData(cur)
         case_combo.setCurrentIndex(max(0, i))
@@ -1413,6 +1673,7 @@ class ResultsTab(QWidget):
                     "%.2f g/s" % (m["mdot_steady"] * 1000) if m["mdot_steady"] else "–",
                     "" if q_st is None else ", Q %.3f W" % abs(q_st), ", ".join(m["reasons"]),
                     "" if m["drift"] is None else ", rozdíl průměrů 1. a 2. poloviny %.1f %%" % (100 * m["drift"]))
+                    + ("\n" + m["tr_info"] if m.get("tr_info") else "")
                     + ("\nDopočet napoprvé divergoval – výsledek je z opakování s kratším krokem a nižší relaxací."
                        if m.get("retried") else ""))
         for r, row in enumerate(rows):                   # upozornění zarovnat vlevo a zvýraznit
@@ -1477,8 +1738,8 @@ class ResultsTab(QWidget):
 
     # ------------------------------------------------------------ řezy
     def _slice_panels(self, d, case, field):
-        """Data tří řezů: [{"X", "Y", "F", "U", "V" (složky rychlosti v rovině), "title", "xl", "yl", "mark"}
-        nebo None], poznámka pod grafy. U otočeného heatboxu v jeho osách (souřadnice od středu dutiny)."""
+        """Data tří řezů: [{"X", "Y", "F", "U", "V" (složky rychlosti v rovině), "title", "xl", "yl", "mark",
+        "proj" (počátek a osy panelu pro síť řezu; u řezů dopočtených z objemu chybí)} nebo None], poznámka pod grafy. U otočeného heatboxu v jeho osách (souřadnice od středu dutiny)."""
         info = d["info"] or {}
         hc = None if heatbox_kind(d) == "hotend" else info.get("hb_center")    # s hotendem je střed v bloku
         fr = hb_frame(d)
@@ -1516,7 +1777,8 @@ class ResultsTab(QWidget):
                         pn = dict(loc, X=L[sel, ia], Y=L[sel, ib], F=f[sel],
                                   U=None if Vw is None else Vw[sel] @ A[:, ia],
                                   V=None if Vw is None else Vw[sel] @ A[:, ib],
-                                  plane=(c + float(np.mean(L[sel, k])) * A[:, k], A[:, k], A[:, ia], A[:, ib], c))
+                                  plane=(c + float(np.mean(L[sel, k])) * A[:, k], A[:, k], A[:, ia], A[:, ib], c),
+                                  proj=(c, A[:, ia], A[:, ib]))
                 elif field == "velocity-magnitude" and volume_file(d, case):
                     try:
                         r = volume_plane(d, case, fr, k)
@@ -1536,7 +1798,7 @@ class ResultsTab(QWidget):
                                   U=None if Vw is None else Vw[sel, ia], V=None if Vw is None else Vw[sel, ib],
                                   title="Rovina %s auta (%s)" % (p, views[k]), xl="%s [mm]" % "xyz"[ia],
                                   yl="%s [mm]" % "xyz"[ib], mark=None if hc is None else (hc[ia], hc[ib]),
-                                  plane=_axis_plane(P[sel], k))
+                                  plane=_axis_plane(P[sel], k), proj=(np.zeros(3), np.eye(3)[ia], np.eye(3)[ib]))
                         if "auto" not in notes:
                             notes.append("auto")
             elif P is not None and f is not None:
@@ -1550,7 +1812,7 @@ class ResultsTab(QWidget):
                               U=None if Vw is None else Vw[sel, ia], V=None if Vw is None else Vw[sel, ib],
                               title="Rovina %s (%s)" % (p, views[k]), xl="%s [mm]" % "xyz"[ia],
                               yl="%s [mm]" % "xyz"[ib], mark=None if hc is None else (hc[ia], hc[ib]),
-                              plane=_axis_plane(P[sel], k))
+                              plane=_axis_plane(P[sel], k), proj=(np.zeros(3), np.eye(3)[ia], np.eye(3)[ib]))
             panels.append(pn)
         note = ""
         if rot:
@@ -1580,11 +1842,12 @@ class ResultsTab(QWidget):
             ax.set_yticks([])
             self.plot_sl.draw()
             return
-        if fields_invalid(d, case):
+        why = fields_invalid(d, case)
+        if why:
             ax = fig.add_subplot(111)
             style_axes(ax)
-            ax.text(0.5, 0.5, "Řezy neplatí – nestacionární dopočet divergoval a uložená pole jsou z divergovaného "
-                    "řešení.\nQ a průtok ve srovnání jsou z ustáleného výpočtu.",
+            ax.text(0.5, 0.5, "Řezy neplatí – %s.%s" % (why, "" if why == FIELDS_WHY["invalid"] else
+                                                       "\nQ a průtok ve srovnání jsou z ustáleného výpočtu."),
                     color=K["muted"], ha="center", va="center", transform=ax.transAxes)
             ax.set_xticks([])
             ax.set_yticks([])
@@ -1609,6 +1872,7 @@ class ResultsTab(QWidget):
         cmap = {"velocity-magnitude": "viridis", "temperature": "inferno"}.get(field, "coolwarm")
         solids = solid_triangles(d)
         last = None
+        no_mesh = []                    # osy řezů, u kterých se síť nekreslí (chybí soubor / řez z objemu)
         for k, pn in enumerate(panels):
             ax = fig.add_subplot(1, 3, k + 1)
             style_axes(ax, pn["title"] if pn else ("Rovina %s" % "xyz"[k]))
@@ -1617,15 +1881,51 @@ class ResultsTab(QWidget):
                 continue
             X, Y, F = pn["X"], pn["Y"], pn["F"]
             tri = mtri.Triangulation(X, Y)
+            box = (X.min() - 1.0, X.max() + 1.0, Y.min() - 1.0, Y.max() + 1.0)
+            mesh = slice_mesh(d, "xyz"[k]) if pn.get("proj") is not None else None
+            mtr = None
+            if mesh is not None:
+                try:
+                    mtr = mesh_triangles(mesh, pn["proj"], box)
+                except Exception:  # noqa: BLE001
+                    traceback.print_exc()
             # černě: pevné díly (obrysy z geometrie výpočtu) a mezery bez dat
-            mask = _gap_triangles(tri, X, Y)
+            mask = _gap_triangles(tri, X, Y, max(2.5, 1.2 * mtr[2]) if mtr is not None else 2.5)
             if pn.get("plane") is not None and solids is not None and len(solids):
                 t = tri.triangles
                 cen = np.column_stack([X[t].mean(axis=1), Y[t].mean(axis=1)])
                 mask |= inside_solids(section_paths(solids, *pn["plane"]), cen)
+            drawn = False
+            if mtr is not None:                 # pole na buňkách sítě výpočtu: černé jsou jen díly a stěny
+                try:
+                    Qm, tm, _l = mtr
+                    Fm = mesh_values(X, Y, F, Qm)
+                    tm = tm[np.isfinite(Fm)[tm].all(axis=1)]
+                    if len(tm) >= 10:
+                        last = ax.tricontourf(mtri.Triangulation(Qm[:, 0], Qm[:, 1], tm),
+                                              np.clip(np.nan_to_num(Fm), vmin, vmax),
+                                              levels=np.linspace(vmin, vmax, 31), cmap=cmap, extend="both")
+                        drawn = True
+                except Exception:  # noqa: BLE001
+                    traceback.print_exc()
             tri.set_mask(mask)
-            last = ax.tricontourf(tri, np.clip(F, vmin, vmax), levels=np.linspace(vmin, vmax, 31), cmap=cmap,
-                                  extend="both")
+            if not drawn:
+                last = ax.tricontourf(tri, np.clip(F, vmin, vmax), levels=np.linspace(vmin, vmax, 31), cmap=cmap,
+                                      extend="both")
+            if self.sl_mesh.isChecked():        # obrysy buněk v rovině řezu (slicemesh_<osa>.npz)
+                if mesh is None:
+                    no_mesh.append("xyz"[k])
+                else:
+                    try:
+                        from matplotlib.patches import PathPatch
+                        mp, ncell = mesh_path(mesh, pn["proj"], box)
+                        # add_artist, ne add_patch: ten počítá meze os přes každý segment cesty (5 s na 3 řezy)
+                        ax.add_artist(PathPatch(mp, facecolor="none", edgecolor=(1, 1, 1, 0.45), linewidth=0.3))
+                        ax.set_title("%s · síť %s buněk" % (pn["title"], "{:,}".format(ncell).replace(",", " ")),
+                                     color=K["text"], fontsize=9.5, loc="left", pad=8)
+                    except Exception:  # noqa: BLE001
+                        traceback.print_exc()
+                        no_mesh.append("xyz"[k])
             if self.sl_vec.isChecked() and pn.get("U") is not None:
                 try:
                     gx = np.linspace(X.min(), X.max(), 22)
@@ -1644,6 +1944,11 @@ class ResultsTab(QWidget):
             ax.set_aspect("equal")
             ax.set_xlabel(pn["xl"])
             ax.set_ylabel(pn["yl"])
+        if no_mesh:
+            gone = [a for a in no_mesh if slice_mesh(d, a) is None]
+            note = (note + " " if note else "") + (
+                "Síť v řezech %s ve výsledcích není – ukládá se jen u výpočtů od 20. 12. 2026." % "/".join(gone)
+                if gone else "Síť se nekreslí u řezů dopočtených z objemových dat.")
         if note:
             fig.text(0.05, 0.015, note, color=K["muted"], fontsize=7.5, ha="left", va="bottom")
         try:
@@ -1656,6 +1961,7 @@ class ResultsTab(QWidget):
             cb_.set_label("%s [%s]" % (lab, unit), color=K["muted"], fontsize=8)
             cb_.ax.tick_params(colors=K["muted"], labelsize=7)
         self.plot_sl.canvas.draw_idle()
+        self.plot_sl.reset_nav()
 
     # ------------------------------------------------------------ hotend
     def update_hotend(self, *_):
@@ -1670,9 +1976,10 @@ class ResultsTab(QWidget):
             return
         p.clear_actors()                    # odstraní i stupnici
         res = None
-        if d and case and fields_invalid(d, case):
-            self.ht_info.setText("Mapa hotendu neplatí – nestacionární dopočet divergoval (pole z divergovaného řešení). "
-                                 "Q ve srovnání je z ustáleného výpočtu.")
+        why = fields_invalid(d, case) if d and case else None
+        if why:
+            self.ht_info.setText("Mapa hotendu neplatí – %s.%s" % (why, "" if why == FIELDS_WHY["invalid"] else
+                                                                  " Q ve srovnání je z ustáleného výpočtu."))
             self._ht_shown = None
             p.render()
             return
@@ -1742,9 +2049,9 @@ class ResultsTab(QWidget):
         d = self.items.get(s)
         if not d or not case:
             return
-        if fields_invalid(d, case):
-            QMessageBox.information(self, "Proudnice", "Objemová data tohoto případu neplatí – nestacionární dopočet "
-                                    "divergoval.")
+        why = fields_invalid(d, case)
+        if why:
+            QMessageBox.information(self, "Proudnice", "Objemová data tohoto případu neplatí – %s." % why)
             return
         path = next((os.path.join(d["dir"], f) for f in ("volume_%s.npz" % case, "volume_%s.csv.gz" % case,
                                                          "volume_%s.csv" % case)
@@ -1752,6 +2059,12 @@ class ResultsTab(QWidget):
         if path is None:
             QMessageBox.information(self, "Proudnice", "Objemová data tohoto případu nejsou stažená – zvol "
                                     "„Objemová data“ a stáhni výsledky znovu.")
+            return
+        gap = volume_incomplete(d, case)
+        if gap:
+            QMessageBox.information(self, "Proudnice", "Objemová data tohoto případu jsou neúplná (%s) – export "
+                                    "zachytil jen část sítě (chyba exportu u sítí s mezní vrstvou do 20. 12. 2026). "
+                                    "Proudnice z nich nejdou; návrh je potřeba spočítat znovu." % gap)
             return
         if self.st_view is None:
             self._sub_changed(self.sub.currentIndex())

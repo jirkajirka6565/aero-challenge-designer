@@ -474,7 +474,7 @@ class SetupTab(QWidget):
         self.tr_mode.setCurrentIndex(max(0, self.tr_mode.findData(s["transient"]["mode"])))
         self.tr_mode.setToolTip("Když ustálený výpočet nekonverguje, výstup nasává nebo se zrcadlené výstupy liší "
                                 "o víc než 15 %, dopočítá se proudění v čase a výsledky (průtoky, tlaky, řezy, "
-                                "proudnice) jsou časové průměry. Trvá zhruba 1,5–2× déle.")
+                                "proudnice) jsou časové průměry. Trvá zhruba 2–4× déle než ustálený výpočet (podle kroku a okna).")
         self.tr_window = QDoubleSpinBox()
         self.tr_window.setRange(1.0, 10.0)
         self.tr_window.setDecimals(1)
@@ -482,11 +482,20 @@ class SetupTab(QWidget):
         self.tr_window.setSuffix(" τ")
         self.tr_window.setFixedWidth(80)
         self.tr_window.setValue(float(s["transient"]["window"]))
-        self.tr_window.setToolTip("Délka průměrování v dobách průchodu soustavou τ = objem / objemový průtok "
-                                  "(před ním 1 τ náběh). Delší = stabilnější průměr, ale delší výpočet.")
+        self.tr_window.setToolTip("Nejmenší délka průměrování v dobách průchodu soustavou τ = objem / objemový "
+                                  "průtok (před ním 1 τ náběh). Dokud se průměr tepla nebo průtoku mezi první a druhou "
+                                  "polovinou okna liší o víc než 1 %, okno se prodlužuje po 1 τ, nejvýš na 8 τ.")
+        self.tr_step = QComboBox()
+        for n, lab in cc.STEPS_PER_TAU.items():
+            self.tr_step.addItem(lab, n)
+        self.tr_step.setCurrentIndex(max(0, self.tr_step.findData(int(s["transient"].get("steps_per_tau", 80)))))
+        self.tr_step.setToolTip("Časový krok dopočtu jako díl doby průchodu τ. Menší krok = přesnější průběh v čase, "
+                                "ale delší výpočet (τ/40 je zhruba poloviční, τ/160 dvojnásobný oproti τ/80). "
+                                "Na kroku by se Q nemělo měnit o víc než 1–2 %.")
         th.addWidget(self.tr_mode, 1)
         th.addWidget(QLabel("průměr"))
         th.addWidget(self.tr_window)
+        th.addWidget(self.tr_step)
         lcol.addLayout(th)
         lcol.addStretch(1)
         lcol = rcol
@@ -548,7 +557,9 @@ class SetupTab(QWidget):
         self.cp0.valueChanged.connect(self._global_changed)
         self.tr_mode.currentIndexChanged.connect(self._global_changed)
         self.tr_window.valueChanged.connect(self._global_changed)
+        self.tr_step.currentIndexChanged.connect(self._global_changed)
         self.tr_window.setEnabled(s["transient"]["mode"] != "off")
+        self.tr_step.setEnabled(s["transient"]["mode"] != "off")
         self.preview.outletPicked.connect(self.select_outlet)
         self._geoReady.connect(self._on_geo)
         self.selected_zone = None
@@ -745,8 +756,10 @@ class SetupTab(QWidget):
         self.settings["hot_T"] = round(self.hot_T.value(), 2)
         self.settings["bolt"] = self.bolt.currentData()
         self.settings["inlet"] = {"type": "total", "cp0": round(self.cp0.value(), 3)}
-        self.settings["transient"] = {"mode": self.tr_mode.currentData(), "window": round(self.tr_window.value(), 2)}
+        self.settings["transient"] = {"mode": self.tr_mode.currentData(), "window": round(self.tr_window.value(), 2),
+                                      "steps_per_tau": int(self.tr_step.currentData())}
         self.tr_window.setEnabled(self.tr_mode.currentData() != "off")
+        self.tr_step.setEnabled(self.tr_mode.currentData() != "off")
         self._refresh()
         self.changed.emit()
 

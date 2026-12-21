@@ -17,10 +17,10 @@ mm; x podélně (**předek auta = −x**), y příčně (levý bok −y, pravý 
 | Modul | Co dělá |
 |---|---|
 | `platform_step.py` | Načtení platformy ze STEP (gmsh), kategorie dílů, odvozené rozměry. **Heatbox se vždy nahradí** podrobným modelem `resources/heatbox_full.stp` (hotend, dráty, šroub; vnitřní díly mají `Part.inner=True`). **Interiér se vždy nahradí** aktuálním modelem `resources/interier.stp` (KOPYTO_FINAL z 20. 12. 2026, `_replace_interior`: střed v x, y a dno jako interiér platformy). |
-| `geometry.py` | Parametrická karoserie: boční obrys, půdorys, průřezy, podběhy; `Design` (návrh), `body_key()` pro paměť odvozených tvarů. |
+| `geometry.py` | Parametrická karoserie: boční obrys, půdorys, průřezy, podběhy; `Design` (návrh), `body_key()` pro paměť odvozených tvarů. Podrobnosti bočního obrysu v oddílu Boční obrys. |
 | `channels.py` | Kanály (trubice): osa, rámce, průřezy, NACA sání, zrcadlení, napojení na otvory heatboxu (`heatbox_ports`). Sestavené kanály se pamatují (`_BUILT`). |
 | `model.py` | Projekt `.acd` (JSON), modely, historie kroků se odbočkami, rozpracované změny, undo/redo. |
-| `editor2d.py`, `viewport3d.py`, `widgets.py`, `mainwindow.py` | 2D editor (Bok / Půdorys / Čelo), 3D pohled, panely, hlavní okno. |
+| `editor2d.py`, `viewport3d.py`, `widgets.py`, `mainwindow.py` | 2D editor (Bok / Půdorys / Čelo; meze bodů obrysu `move_side_point` / `side_bounds`), 3D pohled, panely, hlavní okno. |
 | `rules.py` | Kontrola geometrických pravidel soutěže (rozměry, kola, interiér, heatbox, kanály). |
 | `cut.py` | Vyříznutí kanálů z karoserie (implicitní pole), NACA rampa. Zobrazení `cut()` = přibližná pole s přesahem stěn (síť neuzavřená). Export STL `closed_body()` = přesná vzdálenost od sítí (VTK), zjemnění karoserie u řezu, sešití švů (`stitch`) → uzavřená síť (ověřeno na všech projektech; neuzavře se jen kanál, který vede sám přes sebe). |
 | `pose.py` | Poloha a otočení heatboxu / interiéru v návrhu. |
@@ -28,7 +28,8 @@ mm; x podélně (**předek auta = −x**), y příčně (levý bok −y, pravý 
 | `cooling_cfd.py`, `cfd_heatbox.py` | Geometrie pro CFD vnitřního proudění: stěny kanálů, vstupy/výstupy, skořepina heatboxu, vnitřní díly (`inner_parts`: hotend, dráty, šroub), bod tekutiny (`fluid_point`), vlastnosti vzduchu (`air_props`). |
 | `cfd_batch.py`, `cfd_send.py`, `cluster.py`, `remote/` | Dávky na cluster Chronos (SSH/SFTP), skripty Fluent Meshing (`mesh.py`) a solveru (`solve.py`), `run_item.sh`, `worker.sh`. |
 | `cfd_rerun.py` | Přepočet stažených výsledků s novým heatboxem: z dávky vezme `geometry/system.stl` (stěny kanálů, vstupy, výstupy) a polohu heatboxu (`hb_frame`, u starších dávek ze skořepiny ve STL), heatbox nahradí současným modelem a připraví novou tepelnou dávku (`batch["source"]`, `case["source"]`). Tlačítko Přepočítat s novým heatboxem v Nastavení, dialog `cfd_send.RerunDialog` (návrhy, rychlosti, síť, uzly). Tlačítko **Přepočítat** v Odeslání (`recompute`, jen dávky s novým heatboxem – `batch_compatible`): stejná dávka znovu jako nová dávka (`source.kind = "prepocet"`) se stejnými návrhy, rychlostmi, nastavením a sítí, ale s aktuálním heatboxem, skripty i jejich parametry; nová síť i výpočet, původní výsledky zůstanou. |
-| `cfd_results.py` | Tab Výsledky: stažení, srovnání (tepelné: Q, G, h̄, ε, T výstupu, Q/D; starší průtokové: K, φ, ṁ, u ve středu HB), řezy heatboxem (i teplota), mapa tepelného toku po hotendu, proudnice (rychlost / teplota). |
+| `cfd_test.py` | Testovací dávka (tlačítka **Testovací dávka** a **Stáhnout výsledek testu** v Odeslání): první zaškrtnutý návrh na prvním zaškrtnutém volném uzlu, hrubá síť, jedna rychlost (35 m/s), zkrácený ustálený výpočet (300 iterací) a krátký dopočet (τ/20, okno 0,5 τ vynuceně prodloužené na 1,5 τ, ve 3. kroku průměru umělá divergence → obnova ustáleného řešení ze zálohy a opatrné opakování; `TEST` v solve.py, ~1 h, limity MESH_TIMEOUT 2 h, SOLVE_TIMEOUT 4 h). Na clusteru `~/SKODA/_test/<id>/`, lokálně `cfd_tests/<id>/` (není v gitu ani ve Výsledcích): `cluster/` stažené logy, summary.json, `probe.json` (co Fluent umí a jak je nastaven po nastavení, po přepnutí do času, po nastavení dopočtu a na konci), `env.txt` (uzel, jádra, Fluent, numpy, limity, zátěž), exporty; `report.txt` vyhodnocení (OK / POZOR / CHYBA). Podklad pro rozbor před ostrou dávkou. |
+| `cfd_results.py` | Tab Výsledky: stažení, srovnání (tepelné: Q, G, h̄, ε, T výstupu, Q/D; starší průtokové: K, φ, ṁ, u ve středu HB), řezy heatboxem (i teplota; přepínač Síť výpočtu, lupa a kolečko myši), mapa tepelného toku po hotendu, proudnice (rychlost / teplota). |
 | `cooling_import.py`, `inventor_io.py` | Import chladicí soustavy z Inventoru / STEP do kanálů. |
 | `updater.py`, `shortcuts.py`, `local_settings.py` | Aktualizace, zástupci, nastavení jen pro tento počítač (QSettings). |
 
@@ -70,13 +71,89 @@ mm; x podélně (**předek auta = −x**), y příčně (levý bok −y, pravý 
   S mezní vrstvou se dopočet v 8 z 21 návrhů divergoval (vnitřní iterace kroku divergovaly, rostlo zpětné proudění na
   výstupech, pak průtok 1e18 / NaN) – `solve.py` proto před dopočtem uloží data (`steady_<případ>.dat.h5`), po každém
   kroku hlídá průtok a teplo (`TRANSIENT["diverge"]` 35 %), po divergenci obnoví ustálené řešení a zkusí jednou
-  opatrněji (`TRANSIENT["retry"]`: krok ½, 10 iterací, omezený 2. řád, explicitní relaxace 0,5, náběh 0,5 τ, okno 2 τ,
+  opatrněji (`TRANSIENT["retry"]`: krok ½, 15 iterací, omezený 2. řád, explicitní relaxace 0,5, náběh 0,5 τ, okno od 2 τ,
   v časovém rozpočtu `budget_s` 20 h); když diverguje i tak, platí ustálený výsledek (`cases[].transient_failed`).
   `"diverged": true` = ani ustálené řešení nešlo obnovit. Aplikace (`cfd_results.effective_case`) u starších
   divergovaných výsledků vezme ustálené hodnoty z `cases[].steady` (řezy, hotend, proudnice z nich nezobrazí); Spustit /
-  dopočítat divergované hotové návrhy spočítá znovu (`retry_items`, `bad` ve stavu dávky = NaN / diverged v summary.json).
-  Ustálené Q bývá o 0–6 % nižší než časový průměr.
+  dopočítat divergované hotové návrhy spočítá znovu (`retry_items`, `bad` ve stavu dávky = průtok nebo Q NaN, průtok
+  ≥ 1e10 nebo diverged v summary.json). Ustálené Q bývá o 0–6 % nižší než časový průměr.
+- **Dávka 19. 12. 2026 – konečný stav (staženo 20. 12.):** 20 z 27 hotových, 7 spadlo (c1_wide, c2, c3, c3_2,
+  import_dlouha_side, model_c, model_c_wide) při Spustit / dopočítat se skripty 795148d: dopočet divergoval (SIMPLE,
+  6 it.), obnova ustáleného řešení na Chronosu fungovala, ale opatrné opakování spadlo na „p_v_controls is currently
+  inactive“ – explicitní relaxace existuje jen pro Coupled a PyFluent hlásí neaktivní položku výjimkou při `getattr`.
+  Jejich ustálené výsledky zůstaly z 1. kola v summary.json (stav steady_fallback). Oprava: `_attr` (child / path
+  vrátí None místo výjimky, zapíše jednou do logu), `safe_transient` / `safe_restore` (chyba v dopočtu = neúspěšný
+  pokus jako divergence, v logu i traceback, `transient_failed[].error`), před dopočtem se ustálený výsledek zapíše
+  do summary.json (`transient_running`; když Fluent spadne nebo ho ukončí limit, Výsledky ho ukážou jako ustálený, stav
+  `crashed`). Ověřeno na napodobenině Fluentu (starý skript tam spadne stejně, nový ne). Divergovalo jen 8 sítí se
+  stair-step prizmaty (z 18), z 9 normálních žádná; u 5 z nich ulétlo teplo (28–134 W, Fluent v tisících buněk omezoval
+  teplotu), u model_a_platforma průtok 1e94 (staré skripty bez hlídání). Prizmata padají na hraně výstupu („Prism
+  retriangulation failed“, „Imprint zone … extends outside target zone“ výstupu) – šikmo seříznutý konec kanálu.
+- **Numerika dopočtu (od 20. 12. 2026):** Fluent 2025 R1 při přepnutí do času sám změní spřažení p-v z Coupled na
+  SIMPLE (v logu „Pressure-Velocity Coupling scheme is set to SIMPLE“). Všechny dopočty do 19. 12. 2026 proto běžely
+  se SIMPLE a 6 iteracemi na krok, reziduum kontinuity v kroku kleslo jen ~1,2× (kroky nedopočítané, průměr jen
+  orientační; Výsledky to u nich píší v upozornění). `run_transient` teď po přepnutí znovu nastaví Coupled (`pv_scheme`,
+  zapíše se do `cases[].transient.pv_scheme`) s explicitní relaxací 0,75 a 10 iteracemi na krok (když Coupled nejde,
+  SIMPLE s 20 iteracemi). Okno průměru je nejméně `window` τ a prodlužuje se po 1 τ, dokud se průměr průtoku nebo
+  tepla mezi polovinami okna liší o víc než `avg_tol` 1 %, nejvýš na `window_max` 8 τ a jen v časovém rozpočtu
+  (`window_tau`, `avg_converged`). Krok τ/40, τ/80 (výchozí) nebo τ/160 je v Nastavení (`setup["transient"]["steps_per_tau"]`).
+  Pokles reziduí v kroku počítá aplikace z výpisu iterací v log.solve (`cfd_batch.step_residuals`; v journalu `session.monitors` nemá žádné sady). Spustit / dopočítat
+  u starších dávek bere numeriku dopočtu z aktuální verze (`cfd_batch._refresh_transient`; z dávky jen mode, window,
+  steps_per_tau). Coupled ~12 s/iteraci (4 mil. buněk, 12 jader): dopočet τ/80, 1 + 3 τ ≈ 10 h (dřív se SIMPLE ~2,5 h).
+  Plán ověření: studie τ/40 proti τ/80 na O1_up, O2_up, C1_up; když se Q liší < 1–2 %, výchozí krok τ/40.
+  Každý výpočet teď zapíše i čas na iteraci (`cases[].s_per_iter`, `transient.s_per_iter`), spřažení hned po přepnutí
+  do času (`transient.pv_after_switch`) a stav po každé obnově ustáleného řešení (`cases[].restore`: průtok a Q proti
+  ustálenému – kontrola, že `read_dat` vrátí stejné řešení). Před ostrou dávkou s novými skripty spustit Testovací dávku.
+  **První testovací dávka (20. 12. 2026, Model A, hrubá síť 0,64 mil. buněk, n03, 38 min):** všechno funguje –
+  Fluent po 1. přepnutí do času nastaví SIMPLE (při dalším přepnutí už Coupled nechá), Coupled se znovu nastaví,
+  explicitní relaxace jde (ustálený a nestacionární režim mají ve Fluentu vlastní hodnoty, ustálený po dopočtu zůstane
+  0,5 / 0,5), obnova ze `steady_*.dat.h5` je bitově přesná (průtok i Q), prodloužení okna funguje. Pokles reziduí v
+  kroku: Coupled 10 it. / relaxace 0,75 kontinuita 2,4×, rychlosti 4,5×, energie 7,6×; opatrně (15 it., 0,5, τ/40)
+  3,4× / 11× / 24×; dřívější SIMPLE 6 it. 1,2× / 2× / 9×. Čas: ustáleně 1,84 s/it., v čase 1,30–1,39 s/it. (0,64 mil.
+  buněk, 12 jader) → standardní síť ~11,5 / ~8 s/it. **Druhý test** (stejný návrh, jiná síť 637 566 buněk): časový
+  průměr Q 15,07 W proti 15,04 W (0,16 %), průtok 0,2 % – průměr v čase je dobře opakovatelný, ustálené Q po 300 it.
+  se lišilo o 2 % (14,99 / 15,30 W). **Třetí test** (síť 640 736 buněk, 6 vnitřních zón): časový průměr Q 14,92 W –
+  ze tří sítí téhož návrhu 15,04 / 15,07 / 14,92 W (rozpětí 1 %), průtok 0,2 %; ustálené Q v kontrolních bodech
+  kolísá ±2,5 % (14,8–15,5 W), proto se průměruje v čase. Rozdíly návrhů pod ~1 % (hrubá síť, krátké okno) brát
+  jako šum. Bilance energie v průměru +3,4 % (vzduch odnáší teplo se zpožděním ~τ, okno testu 1,5 τ je krátké;
+  ustáleně ≤ 1 %) – report testu ji vypisuje. **Čtvrtý test** (síť 641 478 buněk, bez stair-step, min. ortogonální
+  kvalita 0,041): Q 15,10 W (ze čtyř sítí 14,92–15,10 W), bilance +0,9 %; sonda potvrdila, že hned po přepnutí do
+  času je spřažení SIMPLE a `p_v_controls` neaktivní („the object is not active“), dokud se znovu nenastaví Coupled.
+  **Pátý test** (20. 12. 2026, n02, 39 min, síť 641 586 buněk, min. ortogonální kvalita 0,050) – první s pojistkami
+  (`_attr`, `safe_transient` / `safe_restore`, průběžný zápis ustáleného výsledku): umělá divergence → přesná obnova →
+  opatrné opakování doběhlo (Coupled, 15 it., relaxace 0,5), v summary.json nezůstal `transient_running`, v logu
+  žádná chyba skriptu. Q v čase 14,80 W (z pěti sítí 14,80–15,10 W, rozpětí 2 %), bilance +1,5 %.
+- Licence ANSYS: bere ji Fluent **jen z nastavení clusteru** (instalace ANSYS na Chronosu; v prostředí skriptu proměnná
+  s licencí není). Aplikace licenci nezadává ani neposílá – pole Licence ANSYS bylo 20. 12. 2026 odstraněno a uložená
+  hodnota se z nastavení počítače smaže (`ANSYSLMD_LICENSE_FILE` poslaný v příkazu na Chronosu do skriptu stejně
+  nedorazil, všechny dávky běžely s nastavením clusteru). `run_item.sh` jen předá Fluentu případnou proměnnou z profilu
+  clusteru; report testu kontroluje, že se Fluent připojil k licenčnímu serveru (adresu nevypisuje).
+- **Export objemu (oprava 20. 12. 2026):** dřív se exportovaly vnitřní zóny sítě jako plochy. Settings API `interior--fluid`
+  odmítne a TUI ho přeskočí; bez dalších vnitřních zón zůstal prázdný seznam = celý objem (náhodou správně), ale
+  s mezní vrstvou FTM někdy vytvoří další vnitřní zóny (`hotend.1:21073`, `interior-19777.1` …) a export zapsal jen
+  ty (2. test: 889 uzlů místo 282 882; v dávce 19. 12. tak dopadly import_kratka_back_kapota, …_kapota_2 a
+  o2_platforma – objem na clusteru je neúplný). Teď prázdný seznam ploch (celý objem) a `cases[].volume_nodes`;
+  `cfd_results.volume_incomplete` (málo uzlů nebo vstup / výstup mimo obálku bodů) zablokuje proudnice a řezy z objemu,
+  report testu to hlásí jako CHYBA. Ověřeno 3. testem: síť měla 6 vnitřních zón (`hotend.1:21549`,
+  `interior-20329.1–4`) a objem má 284 317 uzlů.
+- Spuštění workeru (`cfd_batch.start_batch`): do 20. 12. 2026 `cd … && nohup … &` – bash poslal na pozadí celý
+  řetěz i s výstupem ssh, příkaz visel do konce workeru a po 40 s na uzel hlásil „Příkaz na clusteru trval příliš
+  dlouho“, ačkoli worker běžel (dávky mají v batch.json prázdné `nodes`). Teď `cd … || exit 1; … nohup … & echo
+  SPUSTENO $!` (vrátí se hned); když odpověď nepřijde, `worker_running` ověří workers/<uzel>.json a `kill -0`.
+  Ověřeno 3. testem (worker začal ve stejné sekundě, kdy se příkaz vrátil).
 - Fluent 2025 R1: `surface_integrals.get_*` přes víc zón vrací navíc i součet / průměr (další klíč) – `solve.py` bere jen požadované zóny (`_only`, výsledky mají `thermal.sum_fixed`). Dávky bez `sum_fixed` (do 15. 12. 2026) mají `q_hot` a `area_hot_m2` dvojnásobné; aplikace je opraví podle součtu `q_zones` (`cfd_results.thermal_metrics`, poměr ~2).
+- **Síť v řezech (od 20. 12. 2026):** `solve.py` po založení řezů (`export_slice_mesh`) vezme z field data PyFluentu
+  (`session.fields.field_data`; zkouší `get_field_data`, `get_surface_data` nové i starší podoby a `new_transaction`)
+  vrcholy a propojení řezů, nechá mnohoúhelníky (průřezy buněk) do 30 mm od středu heatboxu v jeho osách a zapíše
+  `results/slicemesh_<osa>.npz` (points [m], counts, conn) a `summary.json` → `slice_mesh` (soubory, počty, použité
+  API, chyby). Chyba výpočet nezastaví (jen log a `slice_mesh.errors`); testovací dávka pak uloží ukázku Tecplot
+  exportu. Výsledky kreslí síť jednou cestou ze společných hran (`cfd_results.mesh_path`, `add_artist` – `add_patch`
+  počítal meze os přes každý segment, 5 s), řezy dopočtené z objemu síť nemají. **Ověřeno 4. testem (20. 12. 2026):**
+  `get_surface_data`, 13–18 tis. buněk na řez za 1,3 s; uzly sítě leží v bodech řezu z CSV (shoda ~1e-6 mm), uzly na
+  hranicích paralelních oddílů se opakují. Pole se proto kreslí přímo na buňkách sítě (`mesh_triangles` vějířem,
+  `mesh_values` spáruje uzly s body řezu do 1e-3 mm) – černé jsou jen díly a stěny; bez sítě trojúhelníkování bodů
+  s maskou dlouhých hran (`_gap_triangles`, 2,5 mm), která na hrubé síti zakryla tekutinu v hexcore buňkách ~3 mm
+  (se sítí mez 1,2 × p99 nejdelší hrany buňky – jen pro šipky). Kreslení 3 řezů ~1 s.
 - Výsledky (`summary.json` → `cases[].thermal`): `q_hot` [W] = výkon topení (to měří pravidla), `q_air`
   (bilance), plocha hotendu; v aplikaci G = Q/ΔT, h̄, ε = Q/(ṁ·cp·ΔT), T výstupu, odhad odporu vnitřního proudění
   D = ṁ·v∞ − Σ(ṁ·u + p·A) a Q/D. Export `hotend_<případ>.csv` (heat-flux, y-plus), teplota v řezech i objemu.
@@ -89,6 +166,26 @@ mm; x podélně (**předek auta = −x**), y příčně (levý bok −y, pravý 
   starší dávky je nemají = **starší výpočet průtoku se starým heatboxem s prázdnou dutinou** – zůstávají jen pro
   prohlížení (průtokové sloupce), nové dávky jsou vždy tepelné. Oba druhy nejsou přímo srovnatelné.
 
+## Boční obrys (od 21. 12. 2026)
+- Krajní body horní a spodní křivky jsou nezávislé: kratší křivka se u čela / zádě protáhne úsečkou ke krajnímu bodu
+  druhé (šikmý konec na obě strany; `_build_ends`). `xf` / `xr` = skutečná špička karoserie, `ztop` / `zbot` obsahují
+  úsečku konce i zaoblení, `ztop_ctrl` / `zbot_ctrl` jen řídicí body. Zaoblení konců = skutečné oblouky R v rozích
+  obrysu (`_fillet`) + zúžení v půdorysu (`_plan_round`); svislé konce bez zaoblení dávají stejnou síť jako dřív.
+- Meze bodů (`editor2d.move_side_point` + `side_bounds`) při tažení, v polích x / z, u Přidat bod i dvojkliku: x v mezích
+  přesahu ±20 mm, nic pod spodní plochu podvozku (horní body aspoň +1 mm). Sousední body nejméně `SIDE_GAP` 0,2 mm.
+- Přilepený spodek (`side["glue_bottom"]`, `side["glue_plate"]` = deska [x od, x do, z spodní, z horní]; v datech obrysu,
+  takže stejný tvar i v `cfd_batch.design_of`): nad deskou leží spodní body na její spodní ploše (pole z zamčené, body
+  klouzají v x), v přesahu za deskou jdou zvednout (`_glued_knots` přidá uzel na hraně desky), krajní spodní body jen
+  ven za hranu desky, zaoblení nesmí spodek zvednout nad deskou. Průřezy pak končí na hraně podvozku
+  (`_plate_corner`: spodek rovný do plné šířky, bok svisle, nad deskou aspoň k její horní ploše).
+- Podběhy: Bok kreslí obrys v ose (y = 0), ale podběh tvaruje jen bok vně stopy kola (|y| > ~67 mm), kde je průřez
+  nižší (výchozí ~18 %) – proto nad kolem někdy nic nezůstalo. Bok teď čárkovaně ukazuje skutečnou výšku boku u kola
+  (`Design.arch_track`) a upozorní „nad kolem bez materiálu“ / „kolo shora odkryté“. Parametr Lem blatníku
+  (`arches["fender"]`, mm, `_fender`): do R_vnější + lem zůstane karoserie v plné šířce z půdorysu (přechod
+  `FENDER_BLEND` 8 mm).
+- `default_design` je beze změny (základ i pro staré projekty: bez přilepení, bez lemu). Nové modely dostanou
+  `fresh_defaults` (přilepený spodek, lem 5 mm) do kořenového uzlu (`Controller._seed_fresh`).
+
 ## Kolize dílů
 - Heatbox, interiér a podvozek se nesmí protínat: `Controller.move_part` / `rotate_part` jdou přes `collision.move_limit` / `rotate_limit` (tažení v 2D editoru a kroužky ve 3D spojitě, pole a nabídky skokem na nejbližší volnou polohu). Díl, který už koliduje (starší projekt, jiná platforma), se smí hýbat jen tak, aby se průnik nezvětšil; panel Rozmístění pak ukáže upozornění a tlačítko Odsunout díly z kolize. Pravidlo Uložení dílů hlásí přesné kolize. Interiér jde posouvat i ve výšce (pole „posun z“ v Boku, tažení
   v Boku a Čele) – dolů ho zastaví deska nebo kola; odsunutí z kolize ho posouvá jen vodorovně.
@@ -96,8 +193,9 @@ mm; x podélně (**předek auta = −x**), y příčně (levý bok −y, pravý 
 
 ## Zásady pro práci na projektu
 - Netestovat v lokálním Fluentu. Výpočty běží jen na clusteru Chronos.
-- Hesla jen v systémové klíčence (keyring), nikdy do souborů, logů ani nastavení. Adresa clusteru a licenčního
-  serveru ANSYS se zadává v aplikaci a ukládá jen lokálně (ne do kódu ani repozitáře).
+- Hesla jen v systémové klíčence (keyring), nikdy do souborů, logů ani nastavení. Adresa clusteru se zadává
+  v aplikaci a ukládá jen lokálně (ne do kódu ani repozitáře). Licenční server ANSYS se v aplikaci nezadává (bere ho
+  Fluent z nastavení clusteru) a do kódu ani repozitáře nepatří.
 - Projektové soubory uživatele (`chladici_soustavy/*.acd`) neměnit, pokud o to výslovně nežádá.
 - Výkon: nepoužívat `QPainterPath.simplified()` na sítích (zamrzne); nepřepočítávat drahé věci během tažení myší;
   kontrola pravidel běží ve vlákně, nejvýš jedna naráz.

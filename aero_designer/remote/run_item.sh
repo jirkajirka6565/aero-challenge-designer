@@ -24,11 +24,12 @@ write_state() {   # stage [code] [message]
 }
 fail() {   # chyba: stav + logy do results/ (stahnou se s vysledky, i kdyz sit nebo vypocet spadl)
     write_state failed "${2:-1}" "$1"; echo ">> CHYBA: $1"
-    mkdir -p results; cp -f log.mesh log.solve mesh_info.json case.json state.json results/ 2>/dev/null
+    mkdir -p results; cp -f log.mesh log.solve mesh_info.json case.json state.json env.txt results/ 2>/dev/null
     exit "${2:-1}"
 }
 
 # ---------------------- PROSTREDI CHRONOSU ---------------------------
+# licenci ANSYS bere Fluent z nastaveni clusteru (aplikace zadnou neposila)
 shopt -s expand_aliases
 source /etc/profile > /dev/null 2>&1
 [ -f ~/.bashrc ] && source ~/.bashrc > /dev/null 2>&1
@@ -47,10 +48,19 @@ else
     done
 fi
 [ -z "$FLUENT_RUN" ] && fail "Fluent nenalezen ('$FLUENT_CMD' neni alias, funkce ani program)"
-# licencni server ANSYS posila aplikace (Odeslani -> Licence ANSYS); bez nej plati nastaveni Fluentu na clusteru
-if [ -n "$ANSYSLMD_LICENSE_FILE" ]; then export ANSYSLMD_LICENSE_FILE
-else echo ">> POZOR: licencni server ANSYS neni zadany v aplikaci - Fluent pouzije sve vychozi nastaveni"; fi
+[ -n "${ANSYSLMD_LICENSE_FILE:-}" ] && export ANSYSLMD_LICENSE_FILE   # pripadne nastaveni z profilu clusteru
 run_fluent() { eval "$FLUENT_RUN" '"$@"'; }
+
+# prostredi uzlu pro rozbor (env.txt)
+{
+    echo "uzel: $(hostname -s)"; echo "datum: $(date '+%F %T')"; echo "jader: $(nproc 2>/dev/null) (pouzito $NP)"
+    echo "fluent: $FLUENT_RUN"
+    echo "limity: sit ${MESH_TIMEOUT} s, vypocet ${SOLVE_TIMEOUT} s"
+    echo "python3: $(command -v python3 2>/dev/null) $(python3 -c 'import numpy; print("numpy", numpy.__version__)' 2>&1 | tail -1)"
+    echo "zatez: $(cat /proc/loadavg 2>/dev/null)"
+    echo "pamet [GB]:"; free -g 2>/dev/null | head -2
+    echo "disk:"; df -h . 2>/dev/null | tail -1
+} > env.txt 2>&1
 
 stop_fluent() {
     local pid=$1 cleanup
@@ -138,6 +148,6 @@ np.savez_compressed(f[:-4] + ".npz", **cols)
 PY
     then rm -f "$f"; else gzip -f "$f"; fi
 done
-cp -f log.mesh log.solve mesh_info.json case.json results/ 2>/dev/null
+cp -f log.mesh log.solve mesh_info.json case.json env.txt results/ 2>/dev/null
 write_state done 0 "$(grep -c '"converged": true' results/summary.json) ustalenych pripadu"
 echo ">> $(date '+%F %T') HOTOVO za $(( $(date +%s) - T0 )) s"

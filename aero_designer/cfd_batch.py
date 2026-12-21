@@ -54,14 +54,20 @@ OBSTACLE_ZONES = ("hb_wires", "hb_bolt")
 ITER = {"max": 2000, "min": 400, "check": 50, "tol": 5e-3, "imbalance": 5e-3, "avg": 6,
         "tol_q": 5e-3, "energy_imbalance": 0.02}     # + ustálení odvedeného tepla a energetická bilance
 TURB = {"intensity": 0.02, "ratio": 10.0}
-# nestacionární dopočet (remote/solve.py): krok = tau / steps_per_tau (tau = doba průchodu soustavou), náběh spinup·tau,
-# průměr window·tau (z nastavení), nejvýš max_steps kroků po inner iteracích; nesouměrné = zrcadlené výstupy liší > asym.
+# nestacionární dopočet (remote/solve.py): krok = tau / steps_per_tau (tau = doba průchodu soustavou, krok z nastavení),
+# náběh spinup·tau, průměr nejméně window·tau (z nastavení), dokud se průměr průtoku / tepla mezi polovinami okna liší
+# o víc než avg_tol, prodlužuje se po 1 tau až do window_max·tau; nejvýš max_steps kroků po inner iteracích.
+# Spřažení Coupled s explicitní relaxací relax (Fluent ho při přepnutí do času sám mění na SIMPLE – do 20. 12. 2026
+# dopočet běžel se SIMPLE a 6 iteracemi na krok; když Coupled nejde, inner_simple iterací). Nesouměrné = zrcadlené
+# výstupy se liší o víc než asym.
 # Divergence (průtok / teplo není číslo nebo uletí o víc než diverge): obnoví se ustálené řešení a dopočet se jednou
 # zopakuje opatrněji (retry: krok ×dt, víc iterací, omezený 2. řád v čase, relaxace, kratší náběh a okno) v rámci
 # časového rozpočtu budget_s od startu výpočtu; když diverguje i tak, platí ustálený výsledek (s upozorněním).
-TRANSIENT = {"spinup": 1.0, "steps_per_tau": 80, "inner": 6, "dt_min": 5e-5, "dt_max": 2e-3, "asym": 0.15,
+TRANSIENT = {"spinup": 1.0, "steps_per_tau": 80, "inner": 10, "inner_simple": 20, "relax": 0.75,
+             "window_max": 8.0, "avg_tol": 0.01, "dt_min": 5e-5, "dt_max": 2e-3, "asym": 0.15,
              "max_steps": 1500, "diverge": 0.35, "budget_s": 20 * 3600,
-             "retry": {"dt": 0.5, "inner": 10, "spinup": 0.5, "window": 2.0, "relax": 0.5}}
+             "retry": {"dt": 0.5, "inner": 15, "spinup": 0.5, "window": 2.0, "relax": 0.5}}
+TRANSIENT_BATCH_KEYS = ("mode", "window", "steps_per_tau")     # z nastavení dávky; ostatní je numerika skriptu
 ITER_BEFORE_TRANSIENT = 1000      # s dopočtem stačí kratší ustálená fáze – co se do té doby neustálí, dopočítá se v čase
 
 
@@ -255,20 +261,22 @@ def heatbox_tag(platform):
 
 
 def prepare_item(design, platform, setup, cand, folder, mesh_preset="standard", geo=None, progress=None,
-                 cancel=None):
+                 cancel=None, solve_extra=None):
     """Složka jednoho návrhu pro cluster. Vrací popis (dict) pro batch.json."""
     if geo is None:
         geo = cc.build_geometry(design, platform, progress, cancel)
     inner = geo.get("hb_inner")
     return write_item(geo, platform, setup, cand, folder, mesh_preset,
                       material_point(design, geo, platform), cc.system_summary(design),
-                      None if inner is not None else material_point(design, geo))
+                      None if inner is not None else material_point(design, geo), solve_extra=solve_extra)
 
 
-def write_item(geo, platform, setup, cand, folder, mesh_preset, mat_point, channels, hb_center=None):
+def write_item(geo, platform, setup, cand, folder, mesh_preset, mat_point, channels, hb_center=None,
+               solve_extra=None):
     """Zapíše složku návrhu z hotové geometrie (geo jako z cooling_cfd.build_geometry): system.stl, mesh.py,
     solve.py, run_item.sh a case.json. mat_point: bod tekutiny pro síťovač; channels: přehled kanálů do case.json;
-    hb_center: střed heatboxu, když geometrie nemá dutinu. Vrací popis (dict) pro batch.json."""
+    hb_center: střed heatboxu, když geometrie nemá dutinu; solve_extra: parametry solve.py, které přepíšou
+    vypočtené (testovací dávka: ITER, TRANSIENT, TEST). Vrací popis (dict) pro batch.json."""
     os.makedirs(os.path.join(folder, "geometry"), exist_ok=True)
     parts = write_stl(geo, os.path.join(folder, "geometry", "system.stl"))
     if not any(t == "pressure-inlet" for _, t in parts) or not any(t == "pressure-outlet" for _, t in parts):
@@ -310,7 +318,8 @@ def write_item(geo, platform, setup, cand, folder, mesh_preset, mat_point, chann
                     "THERMAL": {"t_inf": air["t_inf"] + 273.15, "t_hot": air["t_hot"] + 273.15,
                                 "hot": hot_names if hot_area > 0 else [], "obstacles": obst_names},
                     "ITER": ITER if s["transient"]["mode"] == "off" else dict(ITER, max=ITER_BEFORE_TRANSIENT),
-                    "TRANSIENT": dict(TRANSIENT, mode=s["transient"]["mode"], window=s["transient"]["window"]),
+                    "TRANSIENT": dict(TRANSIENT, mode=s["transient"]["mode"], window=s["transient"]["window"],
+                                      steps_per_tau=s["transient"].get("steps_per_tau", TRANSIENT["steps_per_tau"])),
                     "A_REF": cc.A_REF * 1e-6,
                     "INLETS": [n for n, t in parts if t == "pressure-inlet"],
                     "OUTLETS": [n for n, t in parts if t == "pressure-outlet"],
@@ -318,6 +327,7 @@ def write_item(geo, platform, setup, cand, folder, mesh_preset, mat_point, chann
                     "CASES": solve_cases, "HB_CENTER": hb_center, "EXPORT_VOLUME": True,
                     # otočený heatbox: řezy rovinami jeho vlastních os (jinak rovinami os auta)
                     "HB_AXES": hb_frame["axes"] if hb_frame and hb_frame.get("rotated") else None}
+    solve_params.update(solve_extra or {})
     with open(os.path.join(folder, "mesh.py"), "w", encoding="utf-8", newline="\n") as fh:
         fh.write(_template("mesh.py", mesh_params))
     with open(os.path.join(folder, "solve.py"), "w", encoding="utf-8", newline="\n") as fh:
@@ -343,6 +353,8 @@ def write_item(geo, platform, setup, cand, folder, mesh_preset, mat_point, chann
             "warnings": geo.get("warnings", [])}
     if cand.get("source"):
         info["source"] = cand["source"]
+    if solve_extra and solve_extra.get("TEST"):
+        info["test"] = solve_extra["TEST"]
     with open(os.path.join(folder, "case.json"), "w", encoding="utf-8") as fh:
         json.dump(info, fh, ensure_ascii=False, indent=1)
     return info
@@ -424,27 +436,51 @@ def upload_batch(cl, batch, progress=None, root=None):
                "worker.sh": worker}, batch["remote_dir"])
 
 
-def start_batch(cl, batch, nodes, np_per_node=12, license=None):
-    """Spustí worker na každém zvoleném uzlu (Chronos nemá plánovač: ssh nXX nohup ...).
-    license: licenční server ANSYS (port@server) – předá se výpočtu jako ANSYSLMD_LICENSE_FILE."""
+def start_batch(cl, batch, nodes, np_per_node=12, env=None):
+    """Spustí worker na každém zvoleném uzlu (Chronos nemá plánovač: ssh nXX nohup ...). Licenci ANSYS bere Fluent
+    z nastavení clusteru (aplikace ji neposílá).
+    env: další proměnné prostředí pro run_item.sh (testovací dávka: kratší MESH_TIMEOUT, SOLVE_TIMEOUT)."""
     bd = cl.abspath(batch["remote_dir"])
     started, errors = [], []
-    env = ("ANSYSLMD_LICENSE_FILE=%s " % _q(license)) if license else ""
+    env = "".join("%s=%s " % (k, _q(str(v))) for k, v in (env or {}).items() if re.fullmatch(r"[A-Z_][A-Z0-9_]*", k))
     for node in nodes:
-        cmd = ("cd %s && %snohup bash worker.sh %s %d > worker_%s.log 2>&1 < /dev/null &" %
-               (bd, env, batch["id"], int(np_per_node), node))
+        # na pozadí jen worker (výstup do logu) – ssh se hned vrátí. Do 20. 12. 2026 tu bylo `cd ... && nohup ... &`:
+        # bash poslal na pozadí celý řetěz i s výstupem ssh, příkaz visel až do konce workeru a po 40 s hlásil
+        # „trval příliš dlouho“, i když worker běžel (dávky pak měly v batch.json prázdné "nodes")
+        cmd = ("cd %s || exit 1; %snohup bash worker.sh %s %d > worker_%s.log 2>&1 < /dev/null & echo SPUSTENO $!" %
+               (_q(bd), env, batch["id"], int(np_per_node), node))
+        why = None
         try:
             code, o, e = cl.node_run(node, "bash -c %s" % _q(cmd), timeout=40)
-            if code == 0:
+            if code == 0 and "SPUSTENO" in o:
                 started.append(node)
-            else:
-                errors.append("%s: %s" % (node, (e or o).strip()[:200]))
+                continue
+            why = (e or o).strip()[:200] or "kód %s" % code
         except Exception as ex:  # noqa: BLE001
-            errors.append("%s: %s" % (node, ex))
+            why = str(ex)
+        if worker_running(cl, bd, node):         # odpověď nepřišla, ale worker na uzlu běží
+            started.append(node)
+        else:
+            errors.append("%s: %s" % (node, why))
     batch["nodes"] = started
     batch["started"] = time.strftime("%Y-%m-%d %H:%M:%S")
     batch["np"] = int(np_per_node)
     return started, errors
+
+
+def worker_running(cl, bd, node, wait=4.0):
+    """Běží na uzlu worker dávky (bd = absolutní složka řízení dávky)? Podle workers/<uzel>.json, který worker
+    zapíše hned po startu, a kill -0 jeho pid na uzlu."""
+    time.sleep(wait)
+    try:
+        code, out, _e = cl.run("cat %s 2>/dev/null" % _q("%s/workers/%s.json" % (bd, node)), timeout=20)
+        w = json.loads(out or "{}")
+        if not w.get("start") or not w.get("pid"):
+            return False
+        code, o, _e = cl.node_run(node, "kill -0 %d 2>/dev/null && echo ANO || echo NE" % int(w["pid"]), timeout=20)
+        return "ANO" in o
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def diverged_item(s):
@@ -471,9 +507,24 @@ def retry_items(status):
     return out
 
 
+def _refresh_transient(line):
+    """Řádek TRANSIENT = {...} starší dávky: nastavení dávky (TRANSIENT_BATCH_KEYS) zůstane, numerika dopočtu
+    (iterace na krok, relaxace, okno, rozpočet, opakování po divergenci) z aktuální verze."""
+    import ast
+    try:
+        old = ast.literal_eval(line.split("=", 1)[1].strip())
+    except (ValueError, SyntaxError, IndexError):
+        return line
+    if not isinstance(old, dict):
+        return line
+    new = dict(TRANSIENT, **{k: old[k] for k in TRANSIENT_BATCH_KEYS if k in old})
+    return _params({"TRANSIENT": new})
+
+
 def regenerate_script(text, name):
     """Skript návrhu (mesh.py / solve.py) z aktuální šablony se zachovanými parametry návrhu (řádky NAME = ... za
-    úvodní hlavičkou). Vrací nový text, nebo None, když parametry nejde najít."""
+    úvodní hlavičkou; u solve.py numerika nestacionárního dopočtu z aktuální verze). Vrací nový text, nebo None,
+    když parametry nejde najít."""
     lines = text.splitlines(keepends=True)
     i = next((k for k, ln in enumerate(lines) if re.match(r"[A-Z][A-Z0-9_]* = ", ln)), None)
     if i is None:
@@ -481,7 +532,10 @@ def regenerate_script(text, name):
     j = i
     while j < len(lines) and re.match(r"[A-Z][A-Z0-9_]* = ", lines[j]):
         j += 1
-    params = "".join(lines[i:j])
+    block = lines[i:j]
+    if name == "solve.py" and not any(ln.startswith("TEST = ") for ln in block):   # test si nechá svou numeriku
+        block = [_refresh_transient(ln) if ln.startswith("TRANSIENT = ") else ln for ln in block]
+    params = "".join(block)
     with open(os.path.join(REMOTE_DIR, name), encoding="utf-8") as fh:
         tpl = fh.read()
     if "#@@PARAMS@@\n" not in tpl:
@@ -518,7 +572,7 @@ def refresh_item_scripts(cl, batch, slug_, root=None):
     return sorted(done)
 
 
-def resume_batch(cl, batch, nodes, np_per_node=12, license=None, retry=()):
+def resume_batch(cl, batch, nodes, np_per_node=12, retry=()):
     """Spustí existující dávku na dalších uzlech: chybí-li na clusteru (nahrání se dřív nepovedlo), nahraje ji,
     smaže STOP, uvolní návrhy `retry` (spočítají se znovu, hotová síť se použije) a spustí workery. Každý návrh si
     worker bere atomickým mkdir, takže rozběhnuté návrhy se nezdvojí. Skripty dávky (worker.sh) se znovu
@@ -536,7 +590,7 @@ def resume_batch(cl, batch, nodes, np_per_node=12, license=None, retry=()):
     if code not in (0, None):
         raise RuntimeError("dávku nejde připravit ke spuštění: %s" % (err or "").strip()[:200])
     before = list(batch.get("nodes") or [])
-    started, errors = start_batch(cl, batch, nodes, np_per_node, license)
+    started, errors = start_batch(cl, batch, nodes, np_per_node)
     batch["nodes"] = before + [n for n in started if n not in before]
     return started, errors
 
@@ -558,7 +612,7 @@ while read -r item dir; do
   [ -z "$st" ] && st='null'
   it=$(grep -oE '^>>   iterace [0-9]+' "$dir/log.solve" 2>/dev/null | tail -1 | grep -oE '[0-9]+$')
   ph=$(grep -E '^>> FAZE' "$dir/log.mesh" "$dir/log.solve" 2>/dev/null | tail -1 | sed 's/.*FAZE: //' | tr -cd '[:alnum:] ._:/()+=,-' | head -c 120)
-  bad=$(grep -cE '"diverged": true|"mdot_avg": (NaN|-?Infinity)' "$dir/results/summary.json" 2>/dev/null)
+  bad=$(grep -cE '"diverged": true|"mdot_avg": (NaN|-?Infinity|-?[0-9.]+e\+[0-9]{2,})|"q_hot": (NaN|-?Infinity)' "$dir/results/summary.json" 2>/dev/null)
   [ $first = 1 ] || echo ','
   first=0
   printf '"%%s":{"state":%%s,"claimed":"%%s","iter":"%%s","phase":"%%s","bad":"%%s"}' "$item" "$st" "$node" "$it" "$ph" "$bad"
@@ -633,7 +687,75 @@ def stop_batch(cl, batch):
     cl.run("touch %s/STOP" % _q(cl.abspath(batch["remote_dir"])), timeout=20)
 
 
-ITEM_LOGS = ("log.mesh", "log.solve", "mesh_info.json", "run.log", "state.json")
+ITEM_LOGS = ("log.mesh", "log.solve", "mesh_info.json", "run.log", "state.json", "env.txt")
+
+_RES_HEAD = re.compile(r"^\s*iter\s+continuity\s")
+_RES_ROW = re.compile(r"^\s*\d+\s+((?:[-+]?\d\.\d+e[-+]\d+\s+)+)\d+:\d\d:\d\d\s+\d+\s*$")
+RES_SHORT = {"continuity": "kontinuita", "x-velocity": "rychlost x", "y-velocity": "rychlost y",
+             "z-velocity": "rychlost z", "energy": "energie", "k": "k", "omega": "ω"}
+
+
+def step_residuals(text):
+    """Pokles reziduí uvnitř časových kroků z výpisu iterací Fluentu (log.solve). V journalu solve.py rezidua
+    přečíst nejdou (session.monitors nemá žádné sady – ověřeno testovací dávkou 20. 12. 2026), výpis ano.
+    Pokles v kroku = největší reziduum v kroku / reziduum na konci kroku (první řádek kroku je konec předchozího).
+    Vrací [{"case", "robust", "steps", "inner", "drop": {veličina: medián}, "worst": {veličina: nejmenší pokles}}]
+    pro každý dopočet zvlášť (běžný i opatrný, každá rychlost)."""
+    import statistics
+    runs, cur, names, block, case = [], None, None, None, None
+    for ln in text.splitlines():
+        if ln.startswith(">> FAZE: Pripad "):
+            case = ln.split()[3]
+        elif ln.startswith(">> Nestacionarni dopocet"):
+            cur = {"case": case, "robust": "(opatrne)" in ln, "blocks": []}
+            runs.append(cur)
+        elif ln.startswith(">> FAZE:") or ln.startswith(">> HOTOVO"):
+            cur = None
+        if cur is None:
+            continue
+        if ln.startswith("Updating solution at time levels"):
+            block = []
+        elif _RES_HEAD.match(ln):
+            names = ln.split()[1:-1]                  # bez "iter" a "time/iter"
+        elif block is not None and names:
+            m = _RES_ROW.match(ln)
+            if m:
+                vals = [float(x) for x in m.group(1).split()]
+                if len(vals) == len(names):
+                    block.append(vals)
+            elif ln.startswith("Flow time ="):
+                if len(block) >= 3:
+                    cur["blocks"].append(block)
+                block = None
+    out = []
+    for r in runs:
+        bs = r.pop("blocks")
+        if not bs:
+            continue
+        drop, worst = {}, {}
+        for j, n in enumerate(names or []):
+            ds = [max(b[i][j] for i in range(1, len(b))) / b[-1][j] for b in bs if b[-1][j] > 0]
+            if ds:
+                drop[n], worst[n] = statistics.median(ds), min(ds)
+        out.append(dict(r, steps=len(bs), inner=int(statistics.median(len(b) - 1 for b in bs)), drop=drop,
+                        worst=worst))
+    return out
+
+
+def residual_text(run):
+    """Krátký popis poklesu reziduí v kroku (do nápovědy a vyhodnocení testu)."""
+    d = run.get("drop") or {}
+    vel = [d[k] for k in ("x-velocity", "y-velocity", "z-velocity") if k in d]
+    parts = []
+    if "continuity" in d:
+        parts.append("kontinuita %.1f× (nejhůř %.1f×)" % (d["continuity"], run["worst"]["continuity"]))
+    if vel:
+        parts.append("rychlosti %.1f×" % (sum(vel) / len(vel)))
+    if "energy" in d:
+        parts.append("energie %.1f×" % d["energy"])
+    if "k" in d and "omega" in d:
+        parts.append("k / ω %.1f× / %.1f×" % (d["k"], d["omega"]))
+    return ", ".join(parts)
 
 
 def results_plan(cl, batch, slug_, with_volume="none", root=None):

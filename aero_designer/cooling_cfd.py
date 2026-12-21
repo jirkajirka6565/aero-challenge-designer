@@ -34,6 +34,7 @@ OUTLET_TYPES = {"cp": "Cp · q∞", "p": "Pa"}
 DEFAULT_OUT = {"type": "cp", "value": 0.0}
 
 
+STEPS_PER_TAU = {40: "krok τ/40", 80: "krok τ/80", 160: "krok τ/160"}
 TRANSIENT_MODES = {"off": "vypnuto – jen ustálený výpočet",
                    "auto": "jen nestabilní návrhy (doporučeno)",
                    "always": "vždy"}
@@ -48,8 +49,8 @@ def default_setup():
         "inlet": {"type": "total", "cp0": 1.0},
         "outlets": {},            # zóna výstupu -> {"type": "cp"|"p", "value": float}
         # nestacionární dopočet s průměrováním: "off" | "auto" (neustálené, nesouměrné, výstup nasává) | "always";
-        # window = délka průměrování v dobách průchodu soustavou
-        "transient": {"mode": "auto", "window": 3.0},
+        # window = nejmenší délka průměrování v dobách průchodu soustavou τ, steps_per_tau = časový krok τ/N
+        "transient": {"mode": "auto", "window": 3.0, "steps_per_tau": 80},
     }
 
 
@@ -67,6 +68,8 @@ def merged_setup(s):
             d["transient"]["mode"] = tr["mode"]
         if tr.get("window") is not None:
             d["transient"]["window"] = float(min(max(float(tr["window"]), 1.0), 10.0))
+        if tr.get("steps_per_tau") in STEPS_PER_TAU:
+            d["transient"]["steps_per_tau"] = int(tr["steps_per_tau"])
     return d
 
 
