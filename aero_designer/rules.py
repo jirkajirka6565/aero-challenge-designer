@@ -91,15 +91,24 @@ def check(design, plat):
     G = d.body_grid()
     V = G.reshape(-1, 3)
 
-    # ---- obrys: horní nad spodním
-    xs = np.linspace(d.xf, d.xr, 400)
-    h = d.ztop(xs) - d.zbot(xs)
-    bad = h < 1.0
+    # ---- obrys: horní nad spodním (křivky z řídicích bodů). Konec smí být špičatý (horní křivka sejde ke spodní,
+    # šikmá úsečka konce) – u konců jen nesmí obrys protnout, jinde je výška aspoň 1 mm.
+    xa = max(d.top[0, 0], d.bottom[0, 0])
+    xb = min(d.top[-1, 0], d.bottom[-1, 0])
+    xs = np.linspace(xa, xb, 400) if xb > xa else np.zeros(0)
+    h = d.ztop_ctrl(xs) - d.zbot_ctrl(xs)
+    inner = (xs > xa + 3.0) & (xs < xb - 3.0)
+    bad = np.where(inner, h < 1.0, h < -0.3)
+    xe = np.concatenate([np.linspace(d.xf, xa, 40)[1:-1], np.linspace(xb, d.xr, 40)[1:-1]])
+    he = d.ztop(xe) - d.zbot(xe)
+    bad_e = he < -0.3
+    xs_bad = np.concatenate([xs[bad], xe[bad_e]])
+    nbad = len(xs_bad)
     res.append(RuleResult(
-        "obrys", "Obrys", FAIL if bad.any() else OK,
-        "výška min " + mm(h.min()),
-        "Horní obrys boku musí být všude nad spodním." if bad.any() else "Horní obrys je všude nad spodním.",
-        _thin(np.column_stack([xs[bad], np.zeros(bad.sum()), d.zbot(xs[bad])]))))
+        "obrys", "Obrys", FAIL if nbad else OK,
+        "výška min " + mm(h[inner].min() if inner.any() else 0.0),
+        "Horní obrys boku musí být všude nad spodním." if nbad else "Horní obrys je všude nad spodním.",
+        _thin(np.column_stack([xs_bad, np.zeros(nbad), d.zbot(xs_bad)]))))
 
     # ---- délka: přesah dopředu a dozadu max 20 mm
     for key, title, over, sel in (

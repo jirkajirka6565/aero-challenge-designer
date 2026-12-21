@@ -12,7 +12,7 @@ import uuid
 
 from PySide6.QtCore import QObject, Signal
 
-from .geometry import Design, default_design, migrate_sections
+from .geometry import Design, default_design, fresh_defaults, migrate_sections
 
 STAGES = [
     ("side", "Boční obrys"),
@@ -156,6 +156,9 @@ class Controller(QObject):
         if with_draft and nid is None and self.draft:
             for k, v in self.draft["data"].items():
                 data[k] = copy.deepcopy(v)
+        side = data.get("side") or {}
+        if side.get("glue_bottom") and len(side.get("glue_plate") or []) == 3:     # přilepeno verzí bez horní plochy
+            side["glue_plate"] = list(side["glue_plate"]) + [round(self.platform.z_top, 2)]
         from .channels import heatbox_ports
         data["_platform"] = {"wheels": [(w.cx, w.cz, w.r, w.y_in) for w in self.platform.wheels],
                              "ports": heatbox_ports(self.platform), "hb_box": self.platform.bbox_of("heatbox")}
@@ -290,6 +293,22 @@ class Controller(QObject):
         col = collision.get(self.platform) if self.platform is not None else None
         return collision.default_layout(col) if col is not None else None
 
+    def _is_fresh(self, m):
+        """Nový, ještě neupravený model (v kořenovém uzlu nanejvýš výchozí etapy nového modelu)."""
+        root = m["nodes"].get("1") or {}
+        return (m["id"] in self._fresh and len(m["nodes"]) == 1 and set(root.get("data") or {}) <= {"side", "arches"}
+                and not (m.get("draft") or {}).get("data"))
+
+    def _seed_fresh(self):
+        """Nové modely dostanou výchozí etapy nového modelu (přilepený spodek, lem blatníku) – jen s platformou."""
+        if self.platform is None:
+            return
+        for m in self.models:
+            root = m["nodes"].get("1") or {}
+            if self._is_fresh(m) and not root.get("data"):
+                root["data"] = fresh_defaults(self.platform)
+                self._cache.clear()
+
     def _place_fresh(self):
         """Nové, ještě neupravené modely dostanou výchozí rozmístění bez kolizí (v dodané platformě leží
         interiér kousek v držáku nápravy). Vrací, zda se něco změnilo."""
@@ -301,9 +320,8 @@ class Controller(QObject):
         changed = False
         for m in self.models:
             root = m["nodes"].get("1") or {}
-            if (m["id"] in self._fresh and len(m["nodes"]) == 1 and not root.get("data")
-                    and not (m.get("draft") or {}).get("data")):
-                root["data"] = {"layout": copy.deepcopy(lay)}
+            if self._is_fresh(m):
+                root.setdefault("data", {})["layout"] = copy.deepcopy(lay)
                 changed = True
         self._fresh.clear()
         if changed:
@@ -545,6 +563,7 @@ class Controller(QObject):
         self.models.append(m)
         if model is None:
             self._fresh.add(m["id"])
+            self._seed_fresh()
             self._place_fresh()
         self.active = len(self.models) - 1
         self.modelsChanged.emit()
@@ -589,6 +608,7 @@ class Controller(QObject):
     # ------------------------------------------------------------ platforma a soubory
     def set_platform(self, plat):
         self.platform = plat
+        self._seed_fresh()
         self.platformChanged.emit()
         self.historyChanged.emit()
         self.designChanged.emit()
@@ -604,6 +624,7 @@ class Controller(QObject):
         self.blueprintsChanged.emit()
         self.models = [new_model("Model A")]
         self._fresh = {self.models[0]["id"]}
+        self._seed_fresh()
         self._place_fresh()
         self.active = 0
         self.file_path = None

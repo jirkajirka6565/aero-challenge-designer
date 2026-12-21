@@ -637,11 +637,18 @@ class Editor2D(QWidget):
             path.addPolygon(self._poly(list(zip(sx, np.maximum(smax, d.ztop(sx)))) + bot[::-1]))
             path.closeSubpath()
             s_ = self._t()[0]
-            for cx, cz, rin, rout, yt in d.arch_params():
+            for xs_t, z_t, z_o, (cx, cz, rin, rout, yt) in d.arch_track():
+                # podběh tvaruje jen bok vně stopy kola (|y| > y_cíl): oblouk se kreslí jen pod výškou boku v místě
+                # kola – obrys v ose bývá výš, průřez je u kraje nižší
+                floor = cz - rout - 30
+                zt_ = np.where(np.isfinite(z_t), z_t, floor)
+                band = QPainterPath()
+                band.addPolygon(self._poly([(xs_t[0], floor)] + list(zip(xs_t, zt_)) + [(xs_t[-1], floor)]))
+                band.closeSubpath()
                 c = QPainterPath()
                 c.addEllipse(self.S(cx, cz), rin * s_, rin * s_)
                 p.save()
-                p.setClipPath(path)
+                p.setClipPath(path.intersected(band))
                 p.setPen(QPen(qcolor(K["acc"], 0.35), 1, Qt.DashLine))
                 p.setBrush(Qt.NoBrush)
                 p.drawEllipse(self.S(cx, cz), rout * s_, rout * s_)
@@ -649,6 +656,22 @@ class Editor2D(QWidget):
                 p.drawEllipse(self.S(cx, cz), rin * s_, rin * s_)
                 p.restore()
                 path = path.subtracted(c)
+                ok = np.isfinite(z_t)
+                if ok.sum() > 1:
+                    p.setPen(self._dash(K["acc"], 1.1, 0.55, (3, 3)))
+                    p.setBrush(Qt.NoBrush)
+                    p.drawPolyline(self._poly(np.column_stack([xs_t[ok], z_t[ok]])))
+                mid = np.abs(xs_t - cx) < 0.35 * rin
+                zc_ = np.where(np.isfinite(z_t[mid]), z_t[mid], floor).min() if mid.any() else floor
+                zo_ = np.where(np.isfinite(z_o[mid]), z_o[mid], floor).min() if mid.any() else floor
+                txt = None
+                if zc_ < cz + rout:
+                    txt = ("nad kolem bez materiálu (bok do z %s)" % fmt(zc_) if zc_ > floor
+                           else "nad kolem bez materiálu")
+                elif zo_ < cz + rout:                 # materiál jen u vnitřního boku pneumatiky
+                    txt = "kolo shora odkryté – Lem blatníku (Podběhy kol)"
+                if txt:
+                    self._label(p, self.S(cx - rin - 6, cz - rout - 8), txt, K["amber"], 0.9)    # pod kolem
             p.fillPath(path, qcolor(K["acc"], 0.07 * self.vs.car_opacity))
             if np.any(smax > d.ztop(sx) + 0.5):
                 p.setPen(QPen(qcolor(K["secc"], 0.45), 1.2))
@@ -751,9 +774,12 @@ class Editor2D(QWidget):
         p.drawPath(path)
         ctrl = d.station_controls(i)
         iw = d.stations[i]["iw"]
+        low = d.plate_corner              # spodek na hraně podvozku: body pod napojením na půdorys tvar nemění
         p.setPen(self._dash(K["amber"], 1, 0.35, (2, 3)))
-        p.drawPolyline(self._poly(ctrl))
+        p.drawPolyline(self._poly(ctrl[iw:] if low else ctrl))
         for j, (yy, zz) in enumerate(ctrl):
+            if low and 0 < j < iw:
+                continue
             fixed = j == 0 or j == len(ctrl) - 1
             for sgn in (1, -1):
                 c = self.S(sgn * yy, zz)
@@ -1267,8 +1293,9 @@ class Editor2D(QWidget):
             i = self._sel_station()
             if i is not None:
                 ctrl = d.station_controls(i)
+                iw = d.stations[i]["iw"]
                 for j, (yy, zz) in enumerate(ctrl):
-                    if j == 0 or j == len(ctrl) - 1:
+                    if j == 0 or j == len(ctrl) - 1 or (d.plate_corner and j < iw):
                         continue
                     chk(("sec", i, j, 1), self.S(yy, zz))
                     chk(("sec", i, j, -1), self.S(-yy, zz))
@@ -1394,10 +1421,19 @@ class Editor2D(QWidget):
             curve = "top" if abs(b - float(d.ztop(a))) <= abs(b - float(d.zbot(a))) else "bottom"
             pts = (d.top if curve == "top" else d.bottom)[:, 0]
             k = int(np.searchsorted(pts, a))
-            if k <= 0 or k >= len(pts) or a - pts[k - 1] < 1 or pts[k] - a < 1:
+            if k <= 0 or k >= len(pts):
+                self.message.emit("Bod musí ležet mezi krajními body %s křivky."
+                                  % ("horní" if curve == "top" else "spodní"))
+                return
+            if a - pts[k - 1] < 1 or pts[k] - a < 1:
                 self.message.emit("Příliš blízko existujícímu bodu.")
                 return
-            self.ctrl.edit("side", lambda data: data[curve].insert(k, [round(a, 1), round(b, 1)]))
+            bd = side_bounds(self.ctrl.platform)
+
+            def fn(data):
+                data[curve].insert(k, [round(a, 1), round(b, 1)])
+                move_side_point(data, curve, k, a, b, **bd)          # meze (podvozek, přilepený spodek)
+            self.ctrl.edit("side", fn)
             self.vs.set(side_sel=(curve, k))
         elif self.mode == "plan":
             u = float(d.u_of(a))
@@ -1606,8 +1642,8 @@ class Editor2D(QWidget):
             return
         if hit[0] == "side":
             _, curve, i = hit
-            lim = tuple(self.ctrl.platform.x_lim) if self.ctrl.platform is not None else None
-            self.ctrl.edit("side", lambda data: move_side_point(data, curve, i, a, b, lim), key=key)
+            bd = side_bounds(self.ctrl.platform)
+            self.ctrl.edit("side", lambda data: move_side_point(data, curve, i, a, b, **bd), key=key)
         elif hit[0] == "plan":
             _, i, _sgn = hit
             u = float(d.u_of(a))
@@ -1636,45 +1672,84 @@ class Editor2D(QWidget):
 
 
 # ---------------------------------------------------------------- funkce úprav dat (sdílené s panely)
-def move_side_point(d, curve, i, x, z, lim=None):
-    """Posun bodu boční křivky. Body jdou zleva doprava; vnitřní bod smí až k limitu délky auta (lim = (x
-    předního, x zadního limitu)) – body za ním včetně krajního (přední/zadní hrana, společná oběma křivkám)
-    se odsunou s ním, ať se dá zadní/přední stěna dotáhnout až k limitu."""
+def side_bounds(plat):
+    """Meze bočního obrysu z platformy: {"lim": (x přední, x zadní meze délky), "plate": (x přední hrany,
+    x zadní hrany, z spodní plochy, z horní plochy podvozku)} – nebo prázdné bez platformy."""
+    if plat is None:
+        return {}
+    return {"lim": tuple(map(float, plat.x_lim)),
+            "plate": (float(plat.x_min), float(plat.x_max), float(plat.z_bottom), float(plat.z_top))}
+
+
+ZTOP_MIN = 1.0        # horní obrys nejméně o tolik nad spodní plochou podvozku [mm]
+SIDE_GAP = 0.2        # nejmenší vzdálenost sousedních bodů křivky v x [mm] (křivka je funkcí x)
+
+
+def move_side_point(d, curve, i, x, z, lim=None, plate=None):
+    """Posun bodu boční křivky (d = data etapy "side"). Body jdou zleva doprava (nejméně SIDE_GAP od sebe); krajní
+    body horní a spodní křivky jsou nezávislé (čelo i záď mohou být šikmé). Posouvaný bod odsune body před / za sebou
+    (i krajní bod, ať jde od meze odtáhnout). Bod se zastaví na mezích:
+    lim = (x přední, x zadní meze délky auta) – bod smí až k mezi, ostatní body se k ní stáhnou s ním;
+    plate = (x přední hrany, x zadní hrany, z spodní a horní plochy podvozku) – nic nejde pod podvozek. Přilepený spodek
+    (d["glue_bottom"]): spodní body nad deskou leží na její spodní ploše (posouvají se jen v x), v přesahu za deskou
+    jdou zvednout; krajní spodní body jdou jen ven za hranu desky (spodek kryje celou desku, roztáhnout jde do meze
+    přesahu). Deska, ke které je spodek přilepený, se zapíše do d["glue_plate"] (geometrie z ní drží spodek rovný)."""
     cur = d[curve]
-    other = d["bottom" if curve == "top" else "top"]
     n = len(cur)
-    x, z = round(float(x), 1), round(float(z), 1)
-    if i == 0:
-        x = min(x, cur[1][0] - 2, other[1][0] - 2)
-        cur[0][0] = other[0][0] = x
-    elif i == n - 1:
-        x = max(x, cur[-2][0] + 2, other[-2][0] + 2)
-        cur[-1][0] = other[-1][0] = x
-    else:
-        # mez: limit délky auta (nebo hrana karoserie, pokud už leží za ním) s místem pro body za/před bodem
-        if lim:
-            hi, lo = max(lim[1], cur[-1][0]), min(lim[0], cur[0][0])
-            x = min(max(x, lo + (i - 1) + 2), hi - (n - 2 - i) - 2)
-        else:                                          # bez platformy jen mezi sousedy jako dřív
-            x = min(max(x, cur[i - 1][0] + (2 if i == 1 else 1)), cur[i + 1][0] - (2 if i == n - 2 else 1))
-        cur[i][0] = x
-        for j in range(i + 1, n):                      # odsunout body za bodem (krajní o 2 mm)
-            gap = 2 if j == n - 1 else 1
-            if cur[j][0] < cur[j - 1][0] + gap:
-                cur[j][0] = round(cur[j - 1][0] + gap, 1)
-        for j in range(i - 1, -1, -1):                 # ... a před ním
-            gap = 2 if j == 0 else 1
-            if cur[j][0] > cur[j + 1][0] - gap:
-                cur[j][0] = round(cur[j + 1][0] - gap, 1)
-        # krajní body jsou společné oběma křivkám
-        for e, nb in ((0, 1), (-1, -2)):
-            if other[e][0] != cur[e][0]:
-                other[e][0] = cur[e][0]
-                if e == 0 and other[nb][0] < cur[0][0] + 2:
-                    other[nb][0] = round(cur[0][0] + 2, 1)
-                if e == -1 and other[nb][0] > cur[-1][0] - 2:
-                    other[nb][0] = round(cur[-1][0] - 2, 1)
-    cur[i][1] = z
+    x, z = float(x), float(z)
+    lo, hi = (float(lim[0]), float(lim[1])) if lim else (-np.inf, np.inf)
+    glue = curve == "bottom" and plate is not None and bool(d.get("glue_bottom"))
+
+    def gap(j):                                       # mezera bodu j k předchozímu
+        return SIDE_GAP
+
+    room_before = sum(gap(j) for j in range(1, i + 1))
+    room_after = sum(gap(j) for j in range(i + 1, n))
+    x = min(max(x, lo + room_before), hi - room_after)
+    if glue and i == 0:
+        x = min(x, plate[0])
+    if glue and i == n - 1:
+        x = max(x, plate[1])
+    cur[i][0] = round(x, 1)
+    for j in range(i + 1, n):                         # odsunout body za bodem ...
+        if cur[j][0] < cur[j - 1][0] + gap(j):
+            cur[j][0] = round(cur[j - 1][0] + gap(j), 1)
+    for j in range(i - 1, -1, -1):                    # ... a před ním
+        if cur[j][0] > cur[j + 1][0] - gap(j + 1):
+            cur[j][0] = round(cur[j + 1][0] - gap(j + 1), 1)
+    if plate is not None:
+        zb = float(plate[2])
+        if curve == "bottom":
+            z = zb if glue and on_plate(plate, cur[i][0]) else max(z, zb)
+        else:
+            z = max(z, zb + ZTOP_MIN)
+    cur[i][1] = round(z, 1)
+    if glue:
+        d["glue_plate"] = [round(float(v), 2) for v in plate]
+        for q in cur:                                 # body, které posun dostal nad desku, na ni lehnou
+            if on_plate(plate, q[0]):
+                q[1] = round(float(plate[2]), 1)
+
+
+def on_plate(plate, x):
+    """Leží x nad deskou podvozku (ne v přesahu před / za ní)?"""
+    return plate[0] - 1e-6 <= float(x) <= plate[1] + 1e-6
+
+
+def glue_bottom(d, on, lim=None, plate=None):
+    """Zapnutí / vypnutí přilepeného spodku (d = data etapy "side"). Zapnutí položí spodní body nad deskou na její
+    spodní plochu (v přesahu zůstanou, jen ne pod ní) a krajní spodní body posune aspoň na hrany desky (nejvýš na mez
+    přesahu)."""
+    d["glue_bottom"] = bool(on)
+    if not on or plate is None:
+        return
+    d["glue_plate"] = [round(float(v), 2) for v in plate]
+    b = d["bottom"]
+    lo, hi = (float(lim[0]), float(lim[1])) if lim else (-np.inf, np.inf)
+    b[0][0] = round(max(min(b[0][0], plate[0]), lo), 1)
+    b[-1][0] = round(min(max(b[-1][0], plate[1]), hi), 1)
+    for q in b:
+        q[1] = round(float(plate[2]) if on_plate(plate, q[0]) else max(q[1], float(plate[2])), 1)
 
 
 def move_plan_point(d, i, u, y):

@@ -151,7 +151,8 @@ def make_profile(zw=0.12, n=3.0, tumble=0.15, flat=0.85):
 
 
 def default_design(plat):
-    """Výchozí tvar odvozený z rozměrů platformy."""
+    """Výchozí tvar odvozený z rozměrů platformy – základ pro etapy, které model ještě neupravil (i u starších
+    projektů, proto se nemění). Nové modely dostanou navíc fresh_defaults v kořenovém uzlu."""
     xf, xr = plat.x_lim
     L = xr - xf
     zb = plat.z_bottom
@@ -178,6 +179,19 @@ def default_design(plat):
         "layout": {"interier": [0.0, 0.0, 0.0], "heatbox": [0.0, 0.0, 0.0]},
         "channels": {"items": []},
     }
+
+
+def fresh_defaults(plat):
+    """Výchozí etapy nového modelu (zapíšou se do jeho kořenového uzlu): spodek přilepený k podvozku (celý na spodní
+    ploše desky, průřezy končí na její hraně) a lem blatníku nad podběhy."""
+    d = default_design(plat)
+    zb = round(plat.z_bottom, 1)
+    side = d["side"]
+    for q in side["bottom"]:
+        q[1] = zb
+    side["glue_bottom"] = True
+    side["glue_plate"] = [round(plat.x_min, 2), round(plat.x_max, 2), round(plat.z_bottom, 2), round(plat.z_top, 2)]
+    return {"side": side, "arches": dict(DEFAULT_ARCHES, fender=5.0)}
 
 
 def migrate_sections(sec):
@@ -212,7 +226,107 @@ def _smoothstep(t):
     return t * t * (3 - 2 * t)
 
 
-DEFAULT_ARCHES = {"enabled": True, "gap": 2.0, "extra": 3.0, "lip": 5.0}
+# ---------------------------------------------------------------- konce bočního obrysu (čelo, záď)
+# Krajní body horní a spodní křivky jsou nezávislé: konec obrysu je úsečka mezi nimi (svislá i šikmá).
+# Kratší křivka se k ní protáhne – v místech před (za) jejím krajním bodem je obrys tvořen úsečkou konce.
+# Zaoblení konců = oblouky o poloměru r v rozích bočního obrysu (úsečka konce / křivka) a zaoblení
+# v půdorysu (bok se u konce stáhne dovnitř o čtvrtkruh podle vodorovné vzdálenosti od úsečky konce).
+ROUND_MIN = 0.1        # menší poloměr zaoblení se nebere
+
+
+def _fillet(P, E, C, r):
+    """Oblouk o poloměru r v rohu P mezi úsečkou P–E a křivkou C (C[0] = P, hustě od rohu dál).
+    -> ("ok", oblouk od dotyku na úsečce k dotyku na křivce, vzdálenost dotyku od P po úsečce),
+    ("rovny", ...) když roh není, ("nevejde", ...) když se oblouk nevejde (úsečka nebo okno křivky krátké)."""
+    d = E - P
+    Ld = float(np.hypot(d[0], d[1]))
+    if Ld < 1e-6 or len(C) < 3:
+        return "rovny", None, 0.0
+    d = d / Ld
+    t = np.gradient(C, axis=0)
+    t /= np.maximum(np.linalg.norm(t, axis=1, keepdims=True), 1e-12)
+    c0 = t[0]
+    if abs(d[0] * c0[1] - d[1] * c0[0]) < 1e-4 and np.dot(d, c0) < 0:
+        return "rovny", None, 0.0
+    n = np.column_stack([-t[:, 1], t[:, 0]])
+    n0 = n[0] if np.dot(n[0], d) > 0 else -n[0]
+    n *= np.sign(n @ n0)[:, None]                  # normála křivky do vnitřku rohu (k úsečce)
+    m = np.array([-d[1], d[0]])
+    if np.dot(m, c0) < 0:                          # normála úsečky do vnitřku rohu (ke křivce)
+        m = -m
+    O = C + r * n                                  # kandidáti středu: r od křivky ...
+    s = (O - P) @ m - r                            # ... a vzdálenost od úsečky − r
+    k = np.nonzero(s >= 0)[0]
+    if not len(k) or k[0] == 0:
+        return "nevejde", None, 0.0
+    k = int(k[0])
+    f = -s[k - 1] / max(s[k] - s[k - 1], 1e-12)
+    ctr = O[k - 1] + f * (O[k] - O[k - 1])
+    Qc = C[k - 1] + f * (C[k] - C[k - 1])
+    tl = float(np.dot(ctr - P, d))
+    if tl <= 0 or tl > Ld:
+        return "nevejde", None, 0.0
+    Ql = P + tl * d
+    a0 = np.arctan2(Ql[1] - ctr[1], Ql[0] - ctr[0])
+    a1 = np.arctan2(Qc[1] - ctr[1], Qc[0] - ctr[0])
+    da = (a1 - a0 + np.pi) % (2 * np.pi) - np.pi
+    a = a0 + da * np.linspace(0.0, 1.0, max(8, int(abs(da) * r / 0.2) + 1))
+    arc = ctr + r * np.column_stack([np.cos(a), np.sin(a)])
+    arc[0], arc[-1] = Ql, Qc
+    return "ok", arc, tl
+
+
+def _front_end(top, bot, r, bot_room=np.inf):
+    """Přední konec obrysu (konec vlevo). -> (horní kus, spodní kus, poloměr, x špičky); kus = body vzestupně v x
+    (platí od špičky po poslední bod, dál je křivka), None = konec křivku nemění.
+    bot_room: jak daleko od krajního spodního bodu smí sahat oblouk na spodní křivce (přilepený spodek ho nesmí
+    zvednout nad deskou podvozku)."""
+    T0, B0 = top[0], bot[0]
+    tip = float(min(T0[0], B0[0]))
+    if r < ROUND_MIN or np.hypot(*(T0 - B0)) < 1e-6:
+        if abs(T0[0] - B0[0]) < 1e-9:
+            return None, None, 0.0, tip
+        if B0[0] < T0[0]:
+            return np.array([B0, T0]), None, 0.0, tip
+        return None, np.array([T0, B0]), 0.0, tip
+
+    def samples(pts, x0):
+        w = min(0.45 * (pts[-1, 0] - x0), max(12.0 * r, 30.0))
+        xs = x0 + np.linspace(0.0, max(w, 1.0), 700)
+        return np.column_stack([xs, hermite(pts[:, 0], pts[:, 1], xs)])
+
+    Ct, Cb = samples(top, T0[0]), samples(bot, B0[0])
+    L = float(np.hypot(*(T0 - B0)))
+    flat = ("rovny", None, 0.0)
+    rt, rb = r, min(r, max(bot_room, 0.0))
+    for _ in range(30):
+        ft = _fillet(T0, B0, Ct, rt) if rt >= ROUND_MIN else flat
+        fb = _fillet(B0, T0, Cb, rb) if rb >= ROUND_MIN else flat
+        if fb[0] == "ok" and fb[1][-1, 0] - B0[0] > bot_room + 1e-6:
+            rb *= 0.8                                   # oblouk by zvedl přilepený spodek nad deskou
+            continue
+        bad_t, bad_b = ft[0] == "nevejde", fb[0] == "nevejde"
+        if not bad_t and not bad_b and ft[2] + fb[2] <= 0.98 * L:
+            break
+        if bad_t or not bad_b:
+            rt *= 0.8
+        if bad_b or not bad_t:
+            rb *= 0.8
+    else:
+        ft = fb = flat
+        rt = rb = 0.0
+    rr = max(rt, rb)
+    chain = np.vstack([fb[1][::-1] if fb[0] == "ok" else B0[None], ft[1] if ft[0] == "ok" else T0[None]])
+    xs = chain[:, 0]
+    at = np.nonzero(xs <= xs.min() + 1e-9)[0]
+    lower, upper = chain[: at[0] + 1][::-1].copy(), chain[at[-1]:].copy()
+    for piece in (lower, upper):
+        piece[:, 0] = np.maximum.accumulate(piece[:, 0])
+    return (upper if len(upper) > 1 else None, lower if len(lower) > 1 else None, rr, float(xs.min()))
+
+
+DEFAULT_ARCHES = {"enabled": True, "gap": 2.0, "extra": 3.0, "lip": 5.0, "fender": 0.0}
+FENDER_BLEND = 8.0     # přechod lemu blatníku do tvaru podle průřezů [mm]
 
 
 class Design:
@@ -224,9 +338,11 @@ class Design:
         self.data = data
         self.top = np.array(data["side"]["top"], float)
         self.bottom = np.array(data["side"]["bottom"], float)
+        self._bot_knots = self._glued_knots(data["side"], self.bottom)
         self.plan = np.array(data["plan"]["pts"], float)
         self.round_front = float(data["side"].get("round_front", 0.0))
         self.round_rear = float(data["side"].get("round_rear", 0.0))
+        self._build_ends()
         sec = migrate_sections(data["sections"])
         st = sorted(sec["stations"], key=lambda s: s["u"])
         self.stations = st
@@ -291,26 +407,109 @@ class Design:
                                             pl.get("hb_box"), surface=self.surface_point_normal, body_sig=body_sig)
         return self._channels
 
+    # --- konce obrysu (čelo, záď) ---
+    @staticmethod
+    def _glued_knots(side, B):
+        """Uzly spodní křivky. Přilepený spodek (side["glue_bottom"], deska side["glue_plate"] = [x od, x do, z]):
+        nad deskou leží body na spodní ploše podvozku, v přesahu za deskou smí být výš; když je tam bod, přidá se uzel
+        na hraně desky – křivka nad deskou zůstane rovná a za hranou plynule (vodorovně) naváže."""
+        plate = side.get("glue_plate")
+        if not side.get("glue_bottom") or not plate or len(B) < 2:
+            return B
+        x0, x1, zb = map(float, plate[:3])
+        K = B.copy()
+        over = (K[:, 0] < x0 - 1e-6) | (K[:, 0] > x1 + 1e-6)
+        K[:, 1] = np.where(over, np.maximum(K[:, 1], zb), zb)
+        extra = [[xe, zb] for xe, outside in ((x0, K[:, 0] < x0 - 0.05), (x1, K[:, 0] > x1 + 0.05))
+                 if outside.any() and not (np.abs(K[:, 0] - xe) < 0.05).any()]
+        if extra:
+            K = np.vstack([K, extra])
+            K = K[np.argsort(K[:, 0], kind="stable")]
+        return K
+
+    def _build_ends(self):
+        """Kusy horní a spodní křivky u konců (úsečka konce, oblouky zaoblení) a skutečný začátek a konec karoserie."""
+        T, B = self.top, self._bot_knots
+        plate = self.data["side"].get("glue_plate")
+        room_f = room_r = np.inf
+        if plate and self.data["side"].get("glue_bottom"):
+            room_f, room_r = max(plate[0] - B[0, 0], 0.0), max(B[-1, 0] - plate[1], 0.0)
+        fu, fl, self.round_front_eff, tip_f = _front_end(T, B, self.round_front, room_f)
+        M = np.array([-1.0, 1.0])
+        ru, rl, self.round_rear_eff, tip_r = _front_end(T[::-1] * M, B[::-1] * M, self.round_rear, room_r)
+        back = (lambda p: None if p is None else p[::-1] * M)
+        self._pieces = {"top": (fu, back(ru)), "bottom": (fl, back(rl))}
+        self._xf, self._xr = tip_f, -tip_r
+        # rozsah parametru u (půdorys, průřezy): krajní řídicí body, nezávisle na zaoblení
+        self._u0 = float(min(T[0, 0], B[0, 0]))
+        self._u1 = float(max(T[-1, 0], B[-1, 0]))
+
+    def _end_line_x(self, Z, rear):
+        """x úsečky konce (čela / zádě) ve výškách Z – pro zaoblení v půdorysu."""
+        P, Q = (self.top[-1], self._bot_knots[-1]) if rear else (self.top[0], self._bot_knots[0])
+        if abs(P[1] - Q[1]) < 1e-6:
+            return np.full(np.shape(Z), max(P[0], Q[0]) if rear else min(P[0], Q[0]))
+        lo, hi = (Q, P) if Q[1] < P[1] else (P, Q)
+        return np.interp(Z, [lo[1], hi[1]], [lo[0], hi[0]])
+
+    def end_zones(self):
+        """[(x od, x do)] úseků u čela a zádě, kde obrys tvoří úsečka konce nebo zaoblení (zhuštění sítě)."""
+        out = []
+        for k, (rear, r) in enumerate(((False, self.round_front), (True, self.round_rear))):
+            r = r if r >= ROUND_MIN else 0.0
+            ends = [p[0 if rear else -1, 0] for p in (self._pieces["top"][k], self._pieces["bottom"][k]) if p is not None]
+            if rear:
+                a = min(ends + [min(self.top[-1, 0], self.bottom[-1, 0]) - r])
+                if self._xr - a > 0.05:
+                    out.append((a, self._xr))
+            else:
+                b = max(ends + [max(self.top[0, 0], self.bottom[0, 0]) + r])
+                if b - self._xf > 0.05:
+                    out.append((self._xf, b))
+        return out
+
     # --- rozměry ---
     @property
     def xf(self):
-        return float(self.top[0, 0])
+        """Skutečný začátek karoserie (špička čela)."""
+        return self._xf
 
     @property
     def xr(self):
-        return float(self.top[-1, 0])
+        """Skutečný konec karoserie (špička zádě)."""
+        return self._xr
 
     def u_of(self, x):
-        return (np.asarray(x, float) - self.xf) / max(self.xr - self.xf, 1e-6)
+        return (np.asarray(x, float) - self._u0) / max(self._u1 - self._u0, 1e-6)
 
     def x_of(self, u):
-        return self.xf + np.asarray(u, float) * (self.xr - self.xf)
+        return self._u0 + np.asarray(u, float) * (self._u1 - self._u0)
+
+    def _curve(self, which, x):
+        pts = self.top if which == "top" else self._bot_knots
+        x = np.asarray(x, float)
+        z = hermite(pts[:, 0], pts[:, 1], x)
+        f, r = self._pieces[which]
+        if f is not None:
+            z = np.where(x < f[-1, 0], np.interp(x, f[:, 0], f[:, 1]), z)
+        if r is not None:
+            z = np.where(x > r[0, 0], np.interp(x, r[:, 0], r[:, 1]), z)
+        return z
 
     def ztop(self, x):
-        return hermite(self.top[:, 0], self.top[:, 1], x)
+        """Horní obrys v ose (i s úsečkou konce a zaoblením)."""
+        return self._curve("top", x)
 
     def zbot(self, x):
-        return hermite(self.bottom[:, 0], self.bottom[:, 1], x)
+        """Spodní obrys v ose (i s úsečkou konce a zaoblením)."""
+        return self._curve("bottom", x)
+
+    def ztop_ctrl(self, x):
+        """Horní křivka jen z řídicích bodů (bez konců a zaoblení) – pro kontrolu obrysu."""
+        return hermite(self.top[:, 0], self.top[:, 1], x)
+
+    def zbot_ctrl(self, x):
+        return hermite(self._bot_knots[:, 0], self._bot_knots[:, 1], x)
 
     def bhalf(self, x):
         return np.maximum(hermite(self.plan[:, 0], self.plan[:, 1], self.u_of(x)), 0.5)
@@ -366,14 +565,61 @@ class Design:
         return (W @ flat).reshape(P.shape)
 
     def profiles(self, xs):
-        """Normované průřezy (len(xs), PROFILE_N, 2) v místech xs."""
+        """Normované průřezy (len(xs), PROFILE_N, 2) v místech xs (u přilepeného spodku se spodním rohem na hraně
+        podvozku)."""
         xs = np.atleast_1d(np.asarray(xs, float))
         ug, P = self._profile_grid()
         u = np.clip(self.u_of(xs), 0, 1)
         f = u * (len(ug) - 1)
         i0 = np.clip(np.floor(f).astype(int), 0, len(ug) - 2)
         t = (f - i0)[:, None, None]
-        return P[i0] * (1 - t) + P[i0 + 1] * t
+        return self._plate_corner(xs, P[i0] * (1 - t) + P[i0 + 1] * t)
+
+    def _plate_corner(self, xs, P):
+        """Přilepený spodek: průřez končí na hraně podvozku. Spodek je rovný až k boku (plná šířka z půdorysu) a bok
+        jde svisle nahoru k bodu napojení na půdorys – nad deskou aspoň k její horní ploše, takže bok karoserie lícuje
+        s bokem desky. Tvar průřezu nad bodem napojení se nemění."""
+        side = self.data["side"]
+        plate = side.get("glue_plate")
+        if not side.get("glue_bottom") or not plate or len(plate) < 4:
+            return P
+        xs = np.atleast_1d(np.asarray(xs, float))
+        zb = self.zbot(xs)
+        h = np.maximum(self.ztop(xs) - zb, 0.2)
+        over = (xs >= plate[0] - 1e-6) & (xs <= plate[1] + 1e-6)
+        zj = np.where(over, np.clip((plate[3] - zb) / h, 0.0, 0.9), 0.0)
+        P = np.array(P, float, copy=True)
+        j = N_LOW - 1
+        zw = P[:, j, 1].copy()
+        k1 = (3 * j) // 4                                  # vzorky po spodku, zbytek po svislém boku
+        P[:, : k1 + 1, 0] = np.linspace(0.0, 1.0, k1 + 1)
+        P[:, : k1 + 1, 1] = 0.0
+        P[:, k1: j + 1, 0] = 1.0
+        P[:, k1: j + 1, 1] = np.linspace(0.0, 1.0, j - k1 + 1)[None, :] * zw[:, None]
+        zv = np.maximum(zw, zj)                            # bod napojení pod horní plochou desky: bok svisle až k ní
+        hi = P[:, j:]
+        hi[..., 0] = np.where(hi[..., 1] < zv[:, None], 1.0, hi[..., 0])
+        return P
+
+    def _fender(self, xs, P, zb, h):
+        """Lem blatníku (arches["fender"] mm): v pásu kolem oblouku podběhu (do poloměru R_vnější + lem) zůstane
+        karoserie v plné šířce z půdorysu, dál plynule přejde do tvaru podle průřezů – kolo je shora zakryté.
+        Mění jen část průřezu nad bodem napojení na půdorys (šířku, ne výšku)."""
+        T = float(self.arches.get("fender", 0.0) or 0.0)
+        arches = self.arch_params()
+        if T <= 0 or not arches:
+            return P
+        P = np.array(P, float, copy=True)
+        j = N_LOW - 1
+        E = P[:, j:, 0]
+        Z = zb[:, None] + P[:, j:, 1] * h[:, None]
+        X = np.asarray(xs, float)[:, None]
+        w = np.zeros_like(E)
+        for cx, cz, rin, rout, yt in arches:
+            t = np.clip((np.hypot(X - cx, Z - cz) - (rout + T)) / FENDER_BLEND, 0.0, 1.0)
+            w = np.maximum(w, 1.0 - t * t * (3 - 2 * t))
+        P[:, j:, 0] = E + (1.0 - E) * w
+        return P
 
     def to_world(self, x, prof):
         """Normovaný průřez -> (y, z) pravé poloviny v místě x."""
@@ -395,7 +641,14 @@ class Design:
 
     def station_half(self, i):
         x = self.station_x(i)
-        return self.to_world(x, profile_samples(self.stations[i]["pts"], self.stations[i]["iw"]))
+        prof = profile_samples(self.stations[i]["pts"], self.stations[i]["iw"])
+        return self.to_world(x, self._plate_corner([x], prof[None])[0])
+
+    @property
+    def plate_corner(self):
+        """Průřezy končí na hraně podvozku (přilepený spodek) – body pod bodem napojení na půdorys tvar nemění."""
+        side = self.data["side"]
+        return bool(side.get("glue_bottom")) and len(side.get("glue_plate") or []) >= 4
 
     def station_controls(self, i):
         x = self.station_x(i)
@@ -458,9 +711,9 @@ class Design:
         s = np.linspace(0, 1, nx)
         xs = self.xf + (self.xr - self.xf) * (1 - np.cos(np.pi * s)) / 2
         extra = [self.station_x(i) for i in range(len(self.st_u))]
-        for r, x0, sgn in ((self.round_front, self.xf, 1), (self.round_rear, self.xr, -1)):
-            if r > 0.1:
-                extra.extend(x0 + sgn * r * (1 - np.cos(np.linspace(0, np.pi / 2, 14 if coarse else 28))))
+        k = 1 - np.cos(np.linspace(0, np.pi / 2, 14 if coarse else 28))       # hustě u špičky
+        for a, b_ in self.end_zones():
+            extra.extend(a + (b_ - a) * k if a <= self.xf + 1e-6 else b_ - (b_ - a) * k)
         for cx, cz, rin, rout, yt in self.arch_params():
             extra.extend(np.linspace(cx - rout - 3, cx + rout + 3, 30 if coarse else 110))
             if not coarse:              # svislé části obruby: hustší řezy (hrana podběhu bez zubů)
@@ -474,15 +727,15 @@ class Design:
             xs = np.delete(xs, -2)
         return xs
 
-    def body_grid(self, xs=None, coarse=False):
-        """Body karoserie jako mřížka (len(xs), R, 3) – prstence průřezů po délce."""
+    def body_grid(self, xs=None, coarse=False, arches=True):
+        """Body karoserie jako mřížka (len(xs), R, 3) – prstence průřezů po délce (arches=False: bez podběhů)."""
         xs = self.mesh_xs(coarse=coarse) if xs is None else np.asarray(xs, float)
         zt, zb, b = self.ztop(xs), self.zbot(xs), self.bhalf(xs)
-        prof = self.profiles(xs)
+        h = np.maximum(zt - zb, 0.2)
+        prof = self._fender(xs, self.profiles(xs), zb, h)
         if coarse:
             keep = np.unique(np.r_[np.arange(0, PROFILE_N, 2), N_LOW - 1, PROFILE_N - 1])
             prof = prof[:, keep]
-        h = np.maximum(zt - zb, 0.2)
         prof = self._refine_arch_band(xs, prof, zb, h, b, 2 if coarse else 3)
         half_y = prof[:, :, 0] * b[:, None]
         half_z = zb[:, None] + prof[:, :, 1] * h[:, None]
@@ -491,15 +744,12 @@ class Design:
         Y = np.hstack([half_y, left_y])
         Z = np.hstack([half_z, left_z])
         X = np.repeat(xs[:, None], Y.shape[1], axis=1)
-        # zaoblení konců: prstenec se odsadí dovnitř o δ (čtvrtkruh o poloměru r) – čelo zůstane rovné
-        delta = np.zeros(len(xs))
-        for r, dist in ((self.round_front, xs - self.xf), (self.round_rear, self.xr - xs)):
-            if r > 0.1:
-                t = np.clip(dist / r, 0, 1)
-                delta = np.maximum(delta, r * (1 - np.sqrt(np.clip(1 - (1 - t) ** 2, 0, 1))))
-        if delta.max() > 1e-6:
-            Y, Z = self._inset_rings(Y, Z, delta)
+        # zaoblení konců v půdorysu: bok se u čela / zádě stáhne dovnitř o δ (čtvrtkruh o poloměru r podle vodorovné
+        # vzdálenosti od úsečky konce); zaoblení v boku dělají oblouky v obrysu (ztop / zbot)
+        Y = self._plan_round(X, Y, Z)
         G = np.stack([X, Y, Z], axis=-1)
+        if not arches:
+            return G
         # podběhy: přesný přechod (síť je v pásu oblouku zhuštěná, vyhlazování by hranu zubilo)
         G = self.apply_arches(G)
         # vyhlazení nesmí vrátit body do 2mm obálky kola: tvrdé omezení uvnitř r + mezera
@@ -537,16 +787,21 @@ class Design:
         f = (pos - j)[None, :, None]
         return prof[:, j] * (1 - f) + prof[:, j + 1] * f
 
-    @staticmethod
-    def _inset_rings(Y, Z, delta):
-        """Prstence (nx, R) zmenšené tak, aby šířka i výška klesla o 2·delta (tvar průřezu se zachová)."""
-        zc = 0.5 * (Z.max(axis=1) + Z.min(axis=1))[:, None]
+    def _plan_round(self, X, Y, Z):
+        """Zaoblení konců v půdorysu: prstence (nx, R) zúžené u konce o δ (čtvrtkruh o poloměru r) podle vodorovné
+        vzdálenosti bodu od úsečky konce ve své výšce (u svislého konce = vzdálenost od čela)."""
+        delta = np.zeros_like(Y)
+        for r, rear in ((self.round_front, False), (self.round_rear, True)):
+            if r < ROUND_MIN:
+                continue
+            xe = self._end_line_x(Z, rear)
+            dist = (xe - X) if rear else (X - xe)
+            t = np.clip(dist / r, 0, 1)
+            delta = np.maximum(delta, r * (1 - np.sqrt(np.clip(1 - (1 - t) ** 2, 0, 1))))
+        if delta.max() < 1e-6:
+            return Y
         hw = np.maximum(np.abs(Y).max(axis=1), 1e-6)[:, None]
-        hh = np.maximum((Z.max(axis=1) - Z.min(axis=1)) / 2, 1e-6)[:, None]
-        d = delta[:, None]
-        sy = np.clip((hw - d) / hw, 0.04, 1.0)
-        sz = np.clip((hh - d) / hh, 0.04, 1.0)
-        return Y * sy, zc + (Z - zc) * sz
+        return Y * np.clip((hw - delta) / hw, 0.04, 1.0)
 
     def body_mesh(self, xs=None, coarse=False):
         G = self.body_grid(xs, coarse=coarse)
@@ -582,9 +837,41 @@ class Design:
         pts = np.vstack([pts] + extra)
         return pts, np.concatenate(faces)
 
+    def outline_xs(self, n):
+        """x pro kreslení obrysu: rovnoměrně, v řídicích bodech (i strmý úsek mezi blízkými body u konce) a v bodech
+        úseček konců a oblouků zaoblení."""
+        xs = [np.linspace(self.xf, self.xr, n), self.top[:, 0], self._bot_knots[:, 0]]
+        for pair in self._pieces.values():
+            xs.extend(p[:, 0] for p in pair if p is not None)
+        return np.unique(np.clip(np.concatenate(xs), self.xf, self.xr))
+
     def side_samples(self, n=240):
-        xs = np.linspace(self.xf, self.xr, n)
+        """Boční obrys (x, horní, spodní)."""
+        xs = self.outline_xs(n)
         return xs, self.ztop(xs), self.zbot(xs)
+
+    def arch_track(self, n=56):
+        """Výška boku karoserie v místě kol (i s lemem blatníku, bez vtlačení podběhu):
+        [(xs, z_in, z_out, (cx, cz, rin, rout, yt))]; z_in = nejvyšší bod vně vnitřního boku pneumatiky − mezera
+        (|y| > y_cíl), z_out = nejvyšší bod v plné šířce z půdorysu (nad vnějším bokem kola), NaN = bok tam nesahá.
+        Boční obrys je v ose auta; průřez bývá u kraje nižší, takže nad kolem zůstane materiál jen pod z_in a shora
+        je kolo zakryté jen pod z_out."""
+        cache = self.__dict__.setdefault("_track", {})
+        if n not in cache:
+            out = []
+            for a in self.arch_params():
+                cx, cz, rin, rout, yt = a
+                xs = np.linspace(max(cx - rout - 6, self.xf), min(cx + rout + 6, self.xr), n)
+                if len(xs) < 2 or xs[-1] <= xs[0]:
+                    continue
+                G = self.body_grid(xs, arches=False)
+                ay = np.abs(G[..., 1])
+                zin = np.where(ay > yt + 0.3, G[..., 2], -np.inf).max(axis=1)
+                zout = np.where(ay > self.bhalf(xs)[:, None] - 1.0, G[..., 2], -np.inf).max(axis=1)
+                nan = (lambda z: np.where(np.isfinite(z), z, np.nan))
+                out.append((xs, nan(zin), nan(zout), a))
+            cache[n] = out
+        return cache[n]
 
     def body_key(self):
         """Podpis tvaru karoserie (obrys, půdorys, průřezy, podběhy, kola) – pro paměť odvozených tvarů."""
@@ -601,7 +888,7 @@ class Design:
         Pamatuje se podle tvaru karoserie – úpravy kanálů ji nemění."""
         key = (self.body_key(), n)
         if key not in _SIL:
-            xs = np.linspace(self.xf, self.xr, n)
+            xs = self.outline_xs(n)
             prof = self.profiles(xs)
             zt, zb = self.ztop(xs), self.zbot(xs)
             zmax = zb + prof[:, :, 1].max(axis=1) * np.maximum(zt - zb, 0.2)

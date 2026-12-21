@@ -8,8 +8,8 @@ from PySide6.QtWidgets import (QAbstractButton, QAbstractSpinBox, QCheckBox, QCo
                                QWidget)
 
 from . import channels as CH
-from .editor2d import (fmt, move_plan_point, move_side_point, section_target, set_channel_sec_t,
-                       set_section_point, set_station_u)
+from .editor2d import (fmt, glue_bottom, move_plan_point, move_side_point, on_plate, section_target,
+                       set_channel_sec_t, set_section_point, set_station_u, side_bounds)
 from .geometry import make_profile
 from .model import STAGES
 from .platform_step import CATEGORY_LABELS
@@ -942,7 +942,11 @@ class ArchesBlock(QWidget):
         self.f_extra = Field("Rozšíření oblouku", "mm", 0, 60, step=0.5)
         self.f_gap = Field("Mezera u kola", "mm", 2, 30, step=0.5)
         self.f_lip = Field("Zaoblení hrany", "mm", 0.5, 30, step=0.5)
-        for key, f in (("extra", self.f_extra), ("gap", self.f_gap), ("lip", self.f_lip)):
+        self.f_fender = Field("Lem blatníku", "mm", 0, 40, step=0.5)
+        self.f_fender.setToolTip("Pás kolem oblouku podběhu, ve kterém zůstane karoserie v plné šířce z půdorysu – kolo "
+                                 "je pak zakryté i shora a zepředu. Dál od oblouku přejde tvar plynule do průřezů. "
+                                 "0 = karoserie jen podle průřezů (bok nad kolem bývá užší než kolo).")
+        for key, f in (("extra", self.f_extra), ("gap", self.f_gap), ("lip", self.f_lip), ("fender", self.f_fender)):
             f.edited.connect(lambda val, k=key: self._set(k, round(val, 1)))
             v.addWidget(f)
 
@@ -954,7 +958,8 @@ class ArchesBlock(QWidget):
         self.f_extra.set_value(a["extra"])
         self.f_gap.set_value(a["gap"])
         self.f_lip.set_value(a["lip"])
-        for f in (self.f_extra, self.f_gap, self.f_lip):
+        self.f_fender.set_value(float(a.get("fender", 0.0) or 0.0))
+        for f in (self.f_extra, self.f_gap, self.f_lip, self.f_fender):
             f.set_active(bool(a.get("enabled", True)))
 
     def _set(self, k, val):
@@ -972,6 +977,20 @@ class SidePanel(PanelPage):
         self.add = text_button("Přidat bod", "plus")
         self.rem = text_button("Smazat bod", "trash")
         self.buttons(self.add, self.rem)
+        self.glue = QCheckBox("Spodek přilepený k podvozku")
+        self.glue.setToolTip("Nad deskou leží spodek na spodní ploše podvozku a spodní body se posouvají jen podélně "
+                             "(v x). V přesahu před a za deskou jdou spodní body zvednout (náběh, difuzor) – křivka "
+                             "u hrany desky naváže vodorovně. Krajní spodní body jdou jen ven za hranu desky, nejvýš "
+                             "na mez přesahu – spodek kryje celou desku a nejde pod ni.")
+        self.glue.setStyleSheet("padding: 2px 14px 8px 14px;")
+        self.glue.toggled.connect(self._set_glue)
+        self.v.addWidget(self.glue)
+        hint = QLabel("Body se zastaví na mezích: přesah nejvýš 20 mm před a za hranu podvozku, nic pod spodní plochu "
+                      "podvozku. Krajní body horní a spodní křivky jsou nezávislé – čelo i záď mohou být šikmé. "
+                      "Přilepený spodek jde zvednout jen v přesahu před a za deskou.")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: %s; font-size: 11px; padding: 0 14px 6px 14px;" % K["dim"])
+        self.v.addWidget(hint)
         self.v.addWidget(hline())
         self.v.addWidget(sub_header("Zaoblení konců"))
         self.f_rf = Field("Čelo", "mm", 0, 60, step=0.5)
@@ -995,6 +1014,10 @@ class SidePanel(PanelPage):
         self.arches.refresh(d)
         self.f_rf.set_value(d.round_front)
         self.f_rr.set_value(d.round_rear)
+        glued = bool(d.data["side"].get("glue_bottom"))
+        self.glue.blockSignals(True)
+        self.glue.setChecked(glued)
+        self.glue.blockSignals(False)
         sel = self.vs.side_sel
         pts = None
         if sel:
@@ -1003,7 +1026,11 @@ class SidePanel(PanelPage):
                 sel = None
         on = sel is not None
         self.fx.set_active(on)
-        self.fz.set_active(on)
+        plate = side_bounds(self.ctrl.platform).get("plate")
+        locked = bool(on and glued and sel[0] == "bottom" and plate and on_plate(plate, pts[sel[1]][0]))
+        self.fz.set_active(on and not locked)
+        self.fz.setToolTip("Nad deskou leží přilepený spodek na spodní ploše podvozku; zvednout jde jen v přesahu "
+                           "před a za deskou." if locked else "")
         self.rem.setEnabled(bool(on and 0 < sel[1] < len(pts) - 1))
         if on:
             x, z = pts[sel[1]]
@@ -1021,10 +1048,14 @@ class SidePanel(PanelPage):
         d = self.ctrl.design()
         pts = d.top if curve == "top" else d.bottom
         cx, cz = pts[i]
-        lim = tuple(self.ctrl.platform.x_lim) if self.ctrl.platform is not None else None
+        bd = side_bounds(self.ctrl.platform)
         self.ctrl.edit("side", lambda data: move_side_point(data, curve, i, cx if x is None else x,
-                                                            cz if z is None else z, lim),
-                       key="side-field-%s-%d" % (curve, i))
+                                                            cz if z is None else z, **bd),
+                       key="side-field-%s-%d" % (curve, i))     # bod na mezi: pole ukáže skutečnou hodnotu
+
+    def _set_glue(self, on):
+        bd = side_bounds(self.ctrl.platform)
+        self.ctrl.edit("side", lambda data: glue_bottom(data, on, **bd))
 
     def _add(self):
         d = self.ctrl.design()
@@ -1033,7 +1064,12 @@ class SidePanel(PanelPage):
         i = min(i, len(pts) - 2)
         x = (pts[i][0] + pts[i + 1][0]) / 2
         z = float(d.ztop(x) if curve == "top" else d.zbot(x))
-        self.ctrl.edit("side", lambda data: data[curve].insert(i + 1, [round(x, 1), round(z, 1)]))
+        bd = side_bounds(self.ctrl.platform)
+
+        def fn(data):
+            data[curve].insert(i + 1, [round(x, 1), round(z, 1)])
+            move_side_point(data, curve, i + 1, x, z, **bd)
+        self.ctrl.edit("side", fn)
         self.vs.set(side_sel=(curve, i + 1))
 
 
