@@ -781,13 +781,16 @@ class Field(QWidget):
 
 
 class PanelPage(QWidget):
-    def __init__(self, title):
+    def __init__(self, title, scroll=False):
+        """scroll: obsah pod hlavičkou v posuvné oblasti (self.v je pak rozvržení obsahu). Bez ní se vyšší obsah než
+        okno stlačí a pole se překryjí (Boční obrys po přidání přilepeného spodku a lemu blatníku, 21. 12. 2026)."""
         super().__init__()
         self.setObjectName("Panel")
         self.setAttribute(Qt.WA_StyledBackground, True)
-        self.v = QVBoxLayout(self)
-        self.v.setContentsMargins(0, 0, 0, 0)
-        self.v.setSpacing(0)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        self.v = outer
         head = QWidget()
         head.setFixedHeight(48)
         h = QHBoxLayout(head)
@@ -799,8 +802,20 @@ class PanelPage(QWidget):
         h.addWidget(self.title)
         h.addStretch(1)
         h.addWidget(self.right)
-        self.v.addWidget(head)
-        self.v.addWidget(hline())
+        outer.addWidget(head)
+        outer.addWidget(hline())
+        if scroll:
+            sa = QScrollArea()
+            sa.setWidgetResizable(True)
+            sa.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+            body = QWidget()
+            body.setObjectName("Panel")
+            body.setAttribute(Qt.WA_StyledBackground, True)
+            self.v = QVBoxLayout(body)
+            self.v.setContentsMargins(0, 0, 0, 0)
+            self.v.setSpacing(0)
+            sa.setWidget(body)
+            outer.addWidget(sa, 1)
         self.v.addSpacing(8)
 
     def buttons(self, *btns):
@@ -968,7 +983,7 @@ class ArchesBlock(QWidget):
 
 class SidePanel(PanelPage):
     def __init__(self, ctrl, vs, editor):
-        super().__init__("Boční obrys")
+        super().__init__("Boční obrys", scroll=True)
         self.ctrl, self.vs, self.editor = ctrl, vs, editor
         self.fx = Field("x", "mm", -2000, 2000)
         self.fz = Field("z", "mm", -2000, 2000)
@@ -1075,7 +1090,7 @@ class SidePanel(PanelPage):
 
 class PlanPanel(PanelPage):
     def __init__(self, ctrl, vs, editor):
-        super().__init__("Půdorys")
+        super().__init__("Půdorys", scroll=True)
         self.ctrl, self.vs, self.editor = ctrl, vs, editor
         self.fx = Field("x", "mm", -2000, 2000)
         self.fy = Field("Pološířka", "mm", 0, 2000)
@@ -1130,7 +1145,7 @@ class SectionsPanel(PanelPage):
     clipboard = None
 
     def __init__(self, ctrl, vs, editor):
-        super().__init__("Průřez")
+        super().__init__("Průřez", scroll=True)
         self.ctrl, self.vs, self.editor = ctrl, vs, editor
         self.fx = Field("Poloha x", "mm", -2000, 2000)
         self.v.addWidget(self.fx)

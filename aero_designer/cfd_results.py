@@ -45,7 +45,19 @@ def load_item(batch, slug_):
                     out[key] = json.load(fh)
             except Exception:  # noqa: BLE001
                 traceback.print_exc()
+    try:                                # stav při stažení (run_item.sh): rozpracovaný výpočet nehlásit jako spadlý
+        with open(os.path.join(out["dir"], "state.json"), encoding="utf-8") as fh:
+            out["state"] = json.load(fh)
+    except (OSError, ValueError):
+        out["state"] = None
+    if (out["state"] or {}).get("stage") in RUNNING_STAGES and out["summary"]:
+        for c in out["summary"].get("cases", []):
+            if c.get("transient_running"):
+                c["_running"] = True
     return out
+
+
+RUNNING_STAGES = ("meshing", "solving", "packing")     # state.json z run_item.sh: výpočet ještě běží
 
 
 HB_KIND_LABEL = {"hotend": "s hotendem (nový heatbox)", "dutina": "prázdná dutina (starý heatbox)"}
@@ -214,7 +226,8 @@ def effective_case(c):
     kde solve.py divergenci nehlídal, a nové výpočty, u kterých nešlo obnovit ustálené řešení); "retried_steady" =
     divergoval i opakovaný opatrný dopočet, výsledek i pole jsou z obnoveného ustáleného řešení; "crashed" =
     výpočet spadl během dopočtu (Fluent skončil, časový limit) – hodnoty z ustáleného výpočtu, které solve.py zapsal
-    před dopočtem (od 20. 12. 2026), pole se neuložila; "invalid" = divergoval už ustálený výpočet."""
+    před dopočtem (od 20. 12. 2026), pole se neuložila; "running" = totéž, ale výsledky se stáhly během výpočtu
+    (state.json: dopočet ještě běží, load_item označí případ "_running"); "invalid" = divergoval už ustálený výpočet."""
     th = c.get("thermal") or {}
 
     def ok(cc):
@@ -231,8 +244,8 @@ def effective_case(c):
         return c, "steady_fallback"
     if not ok(c):
         return c, "invalid"
-    if c.get("transient_running"):           # předběžný zápis solve.py před dopočtem, výpočet pak spadl
-        return dict(c, yplus=None), "crashed"
+    if c.get("transient_running"):           # předběžný zápis solve.py před dopočtem: dopočet běží, nebo spadl
+        return dict(c, yplus=None), "running" if c.get("_running") else "crashed"
     if c.get("diverged"):
         return dict(c, yplus=None), "steady_fallback"
     if c.get("transient_failed") and c.get("mode") != "transient":
@@ -243,7 +256,8 @@ def effective_case(c):
 FIELDS_WHY = {"steady_fallback": "nestacionární dopočet divergoval a uložená pole jsou z divergovaného řešení",
               "invalid": "výpočet diverguje",
               "crashed": "výpočet spadl během nestacionárního dopočtu a pole se neuložila (soubory ve složce jsou "
-                         "ze staršího výpočtu)"}
+                         "ze staršího výpočtu)",
+              "running": "při stažení ještě běžel nestacionární dopočet, pole se uloží až na konci výpočtu"}
 
 
 def fields_invalid(item, case):
@@ -307,6 +321,9 @@ def metrics(item):
         elif div == "crashed":
             warn.insert(0, "výpočet spadl během nestacionárního dopočtu – Q a průtok z ustáleného výpočtu (bez průměru "
                            "v čase, Q obvykle o 0–6 % nižší); řezy, mapa hotendu a objem se neuložily")
+        elif div == "running":
+            warn.insert(0, "při stažení ještě běžel nestacionární dopočet – zatím Q a průtok z ustáleného výpočtu (bez "
+                           "průměru v čase, Q obvykle o 0–6 % nižší); po dokončení výsledky stáhni znovu")
         elif div == "retried_steady" and any(f.get("error") for f in c0.get("transient_failed") or []):
             warn.insert(0, "nestacionární dopočet skončil chybou (%s) – výsledek z ustáleného výpočtu (bez průměru "
                            "v čase, Q obvykle o 0–6 %% nižší)" % next(
@@ -469,6 +486,28 @@ def _project(P, proj):
     return np.column_stack([(P - o) @ eu, (P - o) @ ev])
 
 
+def _valid_tris(Q, tris):
+    """Jen trojúhelníky s platnou topologií pro matplotlib: síť řezu ze standardní sítě (dávka 20. 12. 2026) má
+    desítky zdvojených mnohoúhelníků, opakované vrcholy a nulové plochy; hrana, kterou sdílí dva trojúhelníky ve stejném
+    směru (nebo víc než dva), rozbije sousednost a tricontourf se v ní zacyklí (okno CFD zamrzlo). Trojúhelníky se
+    otočí proti směru hodinových ručiček (jako v matplotlib) a vypustí se ty, jejichž orientovaná hrana se opakuje –
+    zůstane po nich díra o velikosti buňky."""
+    tris = np.asarray(tris, np.int64)
+    if not len(tris):
+        return tris
+    t = tris[(tris[:, 0] != tris[:, 1]) & (tris[:, 1] != tris[:, 2]) & (tris[:, 0] != tris[:, 2])]
+    a = Q[t]
+    cross = (a[:, 1, 0] - a[:, 0, 0]) * (a[:, 2, 1] - a[:, 0, 1]) - (a[:, 2, 0] - a[:, 0, 0]) * (a[:, 1, 1] - a[:, 0, 1])
+    ok = np.abs(cross) > max(1e-9 * float(np.median(np.abs(cross))) if len(cross) else 0.0, 1e-14)
+    t, cross = t[ok], cross[ok]
+    t = np.where((cross < 0)[:, None], t[:, [0, 2, 1]], t)
+    n = np.int64(len(Q))
+    de = np.concatenate([t[:, 0] * n + t[:, 1], t[:, 1] * n + t[:, 2], t[:, 2] * n + t[:, 0]])
+    _, inv, cnt = np.unique(de, return_inverse=True, return_counts=True)
+    bad = (cnt[inv] > 1).reshape(3, -1).any(axis=0)
+    return t[~bad]
+
+
 def mesh_triangles(mesh, proj, box=None):
     """Mnohoúhelníky sítě řezu rozložené na trojúhelníky (vějířem z prvního vrcholu; průřezy buněk jsou konvexní):
     (uzly v souřadnicích panelu (N, 2), trojúhelníky (M, 3) – indexy uzlů, nejdelší hrana buňky p99 [mm])."""
@@ -479,7 +518,7 @@ def mesh_triangles(mesh, proj, box=None):
     nt = n - 2
     first = np.repeat(s, nt)
     off = np.arange(int(nt.sum())) - np.repeat(np.cumsum(nt) - nt, nt) + 1
-    tris = np.column_stack([conn[first], conn[first + off], conn[first + off + 1]])
+    tris = _valid_tris(Q, np.column_stack([conn[first], conn[first + off], conn[first + off + 1]]))
     nxt = np.arange(len(conn)) + 1                       # hrany mnohoúhelníků: vrchol -> další (poslední -> první)
     nxt[np.cumsum(cnt) - 1] = starts
     L = np.hypot(*(Q[conn[nxt]] - Q[conn]).T)
@@ -1056,6 +1095,7 @@ class ResultsTab(QWidget):
 
         # --- pravá část: podtaby
         self.sub = QTabWidget()
+        self._slices_dirty = True       # řezy se kreslí, až když je jejich tab vidět (update_slices)
         self.sub.setDocumentMode(True)
         self.sub.setStyleSheet(TAB_CSS)
         root.addWidget(self.sub, 1)
@@ -1378,9 +1418,8 @@ class ResultsTab(QWidget):
             combo.blockSignals(False)
         self._fill_cases(self.sl_item, self.sl_case)
         self._fill_cases(self.st_item, self.st_case, volume=True)
-        self._fill_cases(self.ht_item, self.ht_case)
+        self._fill_cases(self.ht_item, self.ht_case)        # _fill_cases(sl_…) už řezy překreslil
         self.update_compare()
-        self.update_slices()
 
     def _fill_cases(self, item_combo, case_combo, volume=False):
         d = self.items.get(item_combo.currentData())
@@ -1400,6 +1439,8 @@ class ResultsTab(QWidget):
                     avail += "  (diverguje)"
                 elif st_ == "crashed":
                     avail += "  (dopočet spadl)"
+                elif st_ == "running":
+                    avail += "  (dopočet běží)"
                 case_combo.addItem("%s · %g m/s%s" % (c["name"], c["v"], avail), c["name"])
         i = case_combo.findData(cur)
         case_combo.setCurrentIndex(max(0, i))
@@ -1429,6 +1470,8 @@ class ResultsTab(QWidget):
             if self.ht_view is None:
                 self.ht_view = self._view3d(self.ht_holder)
             self.update_hotend()
+        elif tab == "Řezy heatboxem" and self._slices_dirty:
+            self.update_slices()
 
     # ------------------------------------------------------------ stažení
     def download(self):
@@ -1828,6 +1871,12 @@ class ResultsTab(QWidget):
         return panels, note
 
     def update_slices(self, *_):
+        # Jen ve viditelném tabu Řezy heatboxem: se standardní sítí (dávka 20. 12. 2026) trvá načtení CSV řezů a
+        # šipek jednoho návrhu ~5 s a dřív se kreslilo hned při otevření okna (i dvakrát). Jinak se jen poznamená.
+        if self.sub.tabText(self.sub.currentIndex()) != "Řezy heatboxem":
+            self._slices_dirty = True
+            return
+        self._slices_dirty = False
         fig = self.plot_sl.fig
         fig.clear()
         d = self.items.get(self.sl_item.currentData())

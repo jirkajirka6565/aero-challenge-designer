@@ -153,7 +153,12 @@ mm; x podélně (**předek auta = −x**), y příčně (levý bok −y, pravý 
   hranicích paralelních oddílů se opakují. Pole se proto kreslí přímo na buňkách sítě (`mesh_triangles` vějířem,
   `mesh_values` spáruje uzly s body řezu do 1e-3 mm) – černé jsou jen díly a stěny; bez sítě trojúhelníkování bodů
   s maskou dlouhých hran (`_gap_triangles`, 2,5 mm), která na hrubé síti zakryla tekutinu v hexcore buňkách ~3 mm
-  (se sítí mez 1,2 × p99 nejdelší hrany buňky – jen pro šipky). Kreslení 3 řezů ~1 s.
+  (se sítí mez 1,2 × p99 nejdelší hrany buňky – jen pro šipky). Kreslení 3 řezů ~1 s. Standardní síť (dávka
+  20. 12. 2026, ~25–35 tis. buněk na řez) má v síti řezu desítky zdvojených mnohoúhelníků a nulových ploch – tricontourf
+  se na hraně sdílené ve stejném směru zacyklil a okno CFD při otevření zamrzlo; `_valid_tris` takové trojúhelníky
+  vypustí. Řezy se kreslí, až když je jejich tab vidět (okno se otevře za ~2 s, řezy standardní sítě ~4 s).
+  Návrh stažený během výpočtu (state.json `meshing` / `solving` / `packing`) s průběžným zápisem má stav `running`
+  („dopočet běží“), ne `crashed`.
 - Výsledky (`summary.json` → `cases[].thermal`): `q_hot` [W] = výkon topení (to měří pravidla), `q_air`
   (bilance), plocha hotendu; v aplikaci G = Q/ΔT, h̄, ε = Q/(ṁ·cp·ΔT), T výstupu, odhad odporu vnitřního proudění
   D = ṁ·v∞ − Σ(ṁ·u + p·A) a Q/D. Export `hotend_<případ>.csv` (heat-flux, y-plus), teplota v řezech i objemu.
@@ -165,6 +170,22 @@ mm; x podélně (**předek auta = −x**), y příčně (levý bok −y, pravý 
   na platformě. Od 13. 12. 2026 se do `case.json` zapisuje `"heatbox": {"model": "hotend"|"dutina"}` a `"thermal"`;
   starší dávky je nemají = **starší výpočet průtoku se starým heatboxem s prázdnou dutinou** – zůstávají jen pro
   prohlížení (průtokové sloupce), nové dávky jsou vždy tepelné. Oba druhy nejsou přímo srovnatelné.
+
+## Rozpracováno (stav 22. 12. 2026) – odsud navázat
+- **Běží dávka `20261220_232338`** = Přepočítat dávky 19. 12. (27 návrhů, standardní síť, 35 m/s, dopočet auto, τ/80,
+  okno 3 τ, skripty z 429fed9 s pojistkami). Staženo během výpočtu 21. 12. ~15:50: 12 hotových, 13 počítá (7 z nich
+  už má průběžný ustálený výsledek – ve Výsledcích „dopočet běží“), 2 ve frontě (`import_dlouha_side`,
+  `model_a_platforma`). Žádný hotový dopočet nedivergoval, ani model_c / model_c_wide a další sítě se stair-step
+  prizmaty (minule divergovaly) – všechny Coupled, `avg_converged`. U sítí se stair-step prizmaty zkrátil časový rozpočet
+  okno pod 3 τ (c3 2,4 τ, dlouha_side_kapota 2,8 τ; ustálený výpočet ~5 h, pak „zbývá 15 h → nejvýš 258 kroků“).
+- Průběžné pořadí (Q s účinností šroubu, W): O1_up 19,5, O1 19,25, O2 19,2, O2_up 19,1, dlouha_side_kapota 18,6,
+  C3 17,2, Model A 16,7 … kratka_jen_kapota 11,7. Q/D nejlepší Model C 188 a Model B 185 (O1_up 59). ε 0,04–0,09
+  (vzduch se ohřeje o 2–3,5 K; ε ≈ 1 − exp(−h·A/(ṁ·cp)), hotend má jen ~20–25 cm²).
+- Další kroky: (1) po doběhnutí stáhnout znovu a rozebrat (pořadí Q, Q/D, ε, srovnání s dávkou 19. 12. – tam dopočty
+  běžely se SIMPLE; jejich ustálené Q je proti dnešnímu časovému průměru jen o 0–2 % nižší, např. O1_up 19,50 / 19,51,
+  O2 18,85 / 19,17; okna kratší než 3 τ); (2) studie kroku τ/40 proti τ/80 (O1_up, O2_up,
+  C1_up) – při rozdílu Q < 1–2 % výchozí τ/40 (poloviční cena, okno se vejde do rozpočtu); (3) případně úprava sítě
+  u šikmo seříznutých výstupů (stair-step prizmata); (4) fáze 2: vnější obtékání karoserie.
 
 ## Boční obrys (od 21. 12. 2026)
 - Krajní body horní a spodní křivky jsou nezávislé: kratší křivka se u čela / zádě protáhne úsečkou ke krajnímu bodu
@@ -193,6 +214,18 @@ mm; x podélně (**předek auta = −x**), y příčně (levý bok −y, pravý 
 
 ## Zásady pro práci na projektu
 - Netestovat v lokálním Fluentu. Výpočty běží jen na clusteru Chronos.
+- Dávky spouští a výsledky stahuje uživatel v aplikaci (tab Odeslání / Výsledky); asistent se na cluster nepřipojuje
+  a rozebírá stažená data v `cfd_batches/<id>/` a `cfd_tests/<id>/` – číst ano, neměnit (zkoušky na kopii mimo
+  projekt). Před ostrou dávkou s novými skripty Testovací dávka a rozbor jejího `report.txt` a logů.
+- Vydání (commit + push na `main`, uživatelům se nahraje samo) jen na výslovný pokyn uživatele („Ano, vydej“).
+  `examples/model_ds.acd` je netrackovaný soubor uživatele – necommitovat.
+- Skripty pro cluster (`remote/*.py`, `*.sh`) jen ASCII (bez diakritiky i v komentářích a logu). V UI se divergence
+  píše „diverguje“ / „divergoval“, nikdy „rozešlo se“.
+- Ověření GUI bez okna: `QT_QPA_PLATFORM=offscreen` (+ `QT_QPA_FONTDIR=C:/Windows/Fonts`, jinak jsou na snímcích
+  čtverečky místo písmen), `MainWindow` počká na `ctrl.platform`, snímek `widget.grab().save(...)`. Na skutečných
+  datech dávek zkoušet na kopii (`cfd_batch.LOCAL_ROOT` přesměrovat).
+- Panely vpravo (Boční obrys, Půdorys, Průřez) mají posuvnou oblast (`PanelPage(..., scroll=True)`): bez ní se obsah
+  vyšší než okno stlačí a pole se překryjí.
 - Hesla jen v systémové klíčence (keyring), nikdy do souborů, logů ani nastavení. Adresa clusteru se zadává
   v aplikaci a ukládá jen lokálně (ne do kódu ani repozitáře). Licenční server ANSYS se v aplikaci nezadává (bere ho
   Fluent z nastavení clusteru) a do kódu ani repozitáře nepatří.
