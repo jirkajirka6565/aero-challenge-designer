@@ -16,18 +16,54 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog,
 
 from . import cfd_batch as cb
 from . import cluster as clmod
+from . import local_settings as ls
 from .theme import K
 from .widgets import mono_font, ui_font
 
 CONN = {"cluster": None}      # spojení sdílené taby (a dalším otevřením okna)
 
-STAGE_LABEL = {None: "čeká", "meshing": "síť", "solving": "výpočet", "packing": "balí výsledky", "done": "hotovo",
-               "failed": "chyba", "stopped": "zastaveno"}
+STAGE_LABEL = {None: "čeká", "meshing": "síť", "solving": "výpočet", "nodes": "zkouší víc uzlů",
+               "packing": "balí výsledky", "done": "hotovo", "failed": "chyba", "stopped": "zastaveno"}
 
 
 def connection():
     c = CONN["cluster"]
     return c if (c is not None and c.connected) else None
+
+
+def account(ctrl):
+    """(server, uživatel, pamatovat heslo) z nastavení tohoto počítače. Starší projekty mají připojení ještě v sobě:
+    když v počítači nic není, předvyplní se z nich, a při uložení se z projektu vypustí (Controller.save)."""
+    old = ctrl.cooling_cfd.get("cluster") or {}
+    host = ls.get("cluster/host") or old.get("host") or clmod.DEFAULT_HOST
+    user = ls.get("cluster/user") or old.get("user") or ""
+    keep = ls.get("cluster/remember") or ("1" if old.get("remember", True) else "0")
+    return host, user, keep != "0"
+
+
+def keep_account(host, user, remember):
+    """Uloží připojení do nastavení tohoto počítače – do projektu (a tím do repozitáře) nepatří."""
+    ls.put("cluster/host", host)
+    ls.put("cluster/user", user)
+    ls.put("cluster/remember", "1" if remember else "0")
+
+
+def login(host, user, pw, save_pw):
+    """Funkce pro vlákno (Job): připojí se a heslo případně uloží do správce hesel Windows. Vrací Cluster."""
+    def work(progress):
+        c = clmod.Cluster(host, user, pw)
+        c.connect()
+        if save_pw:
+            clmod.save_password(host, user, pw)
+        return c
+    return work
+
+
+def logout():
+    c = CONN["cluster"]
+    CONN["cluster"] = None
+    if c is not None:
+        threading.Thread(target=c.logout, daemon=True).start()
 
 
 class Job(QObject):
@@ -94,7 +130,6 @@ class SendTab(QWidget):
         self.batches = []
         self._closing = False
         self._test_busy = False
-        cs = self.settings.setdefault("cluster", {})
         root = QVBoxLayout(self)
         root.setContentsMargins(18, 10, 18, 12)
         root.setSpacing(8)
@@ -103,12 +138,12 @@ class SendTab(QWidget):
         root.addWidget(section("Připojení na Chronos"))
         cr = QHBoxLayout()
         cr.setSpacing(8)
-        from . import local_settings as ls
         ls.remove("cluster/ansys_license")       # licenci už aplikace neposílá (bere ji Fluent z nastavení clusteru)
-        self.host = QLineEdit(cs.get("host") or ls.get("cluster/host") or clmod.DEFAULT_HOST)
+        host, user, keep = account(ctrl)
+        self.host = QLineEdit(host)
         self.host.setPlaceholderText("adresa přihlašovacího uzlu")
         self.host.setMinimumWidth(220)
-        self.user = QLineEdit(cs.get("user") or "")
+        self.user = QLineEdit(user)
         self.user.setPlaceholderText("uživatel")
         self.user.setFixedWidth(130)
         self.pw = QLineEdit()
@@ -116,7 +151,7 @@ class SendTab(QWidget):
         self.pw.setFixedWidth(160)
         self.remember = QCheckBox("Uložit heslo do systému")
         self.remember.setToolTip("Heslo se uloží jen do správce hesel Windows (keyring), nikdy do souboru projektu.")
-        self.remember.setChecked(bool(cs.get("remember", True)))
+        self.remember.setChecked(keep)
         self.conn_btn = QPushButton("Připojit")
         self.conn_btn.setProperty("primary", True)
         self.disc_btn = QPushButton("Odpojit")
@@ -128,9 +163,9 @@ class SendTab(QWidget):
         root.addLayout(cr)
         lr = QHBoxLayout()
         lr.setSpacing(8)
-        lr.addWidget(hint("Je potřeba VPN fakulty. Server se ukládá jen v tomto počítači, heslo jen ve správci hesel "
-                          "Windows (načte se i z Fluent Configuratoru a HotWing Traineru). Licenci ANSYS bere Fluent "
-                          "z nastavení clusteru."), 1)
+        lr.addWidget(hint("Je potřeba VPN fakulty. Server a jméno se ukládají jen v tomto počítači, heslo jen ve správci "
+                          "hesel Windows (načte se i z Fluent Configuratoru a HotWing Traineru). Licenci ANSYS bere "
+                          "Fluent z nastavení clusteru."), 1)
         root.addLayout(lr)
 
         grid = QGridLayout()
@@ -148,9 +183,9 @@ class SendTab(QWidget):
         nr.addWidget(self.node_btn)
         nr.addStretch(1)
         col1.addLayout(nr)
-        col1.addWidget(hint("Zaškrtnutí nic nerezervuje – těsně před spuštěním se stav ověří znovu a obsazené uzly "
-                            "se vynechají. Každý uzel počítá jeden návrh na všech jádrech, další návrhy si bere "
-                            "postupně."))
+        col1.addWidget(hint("Zaškrtnutí nic nerezervuje – těsně před spuštěním se stav ověří znovu a místo uzlu, který "
+                            "už volný není, se použije jiný (nikdy %s ani uzly pro FEM). Každý uzel počítá jeden "
+                            "návrh na všech jádrech, další návrhy si bere postupně." % cb.FIRST_NODE))
         grid.addLayout(col1, 0, 0)
 
         # --- dávka
@@ -336,19 +371,9 @@ class SendTab(QWidget):
             QMessageBox.information(self, "Chronos", "Zadej heslo (uložené heslo pro tento účet není).")
             return
         remember = self.remember.isChecked() and bool(self.pw.text())
-        self.settings["cluster"] = {"host": host, "user": user, "remember": self.remember.isChecked()}
-        from . import local_settings as ls
-        ls.put("cluster/host", host)
-        self.changed.emit()
+        keep_account(host, user, self.remember.isChecked())
         self.conn_btn.setEnabled(False)
         self.say("Připojuji %s@%s…" % (user, host))
-
-        def work(progress):
-            c = clmod.Cluster(host, user, pw)
-            c.connect()
-            if remember:
-                clmod.save_password(host, user, pw)
-            return c
 
         def done(c, err):
             self.pw.clear()
@@ -362,13 +387,10 @@ class SendTab(QWidget):
                 self.refresh_status()
                 self.refresh_test()
             self._update_conn()
-        self.run_job(work, done)
+        self.run_job(login(host, user, pw, remember), done)
 
     def disconnect(self):
-        c = CONN["cluster"]
-        CONN["cluster"] = None
-        if c is not None:
-            threading.Thread(target=c.logout, daemon=True).start()
+        logout()
         self.say("Odpojeno.")
         self._update_conn()
 
@@ -392,11 +414,19 @@ class SendTab(QWidget):
             if err is not None:
                 self.say("Stav uzlů nejde načíst: %s" % err)
                 return
-            nodes, text, used = res
-            self.nodes = nodes
-            self._fill_nodes()
-            self.say("Stav uzlů (%s): %d volných z %d" % (used, sum(n["state"] == "free" for n in nodes), len(nodes)))
-        self.run_job(lambda p: c.node_status(), done)
+            self.set_nodes(res, c.user)
+            self.say("Stav uzlů: %d volných z %d" % (sum(n["state"] == "free" for n in res), len(res)))
+        self.run_job(lambda p: cb.node_status(c), done)
+
+    def set_nodes(self, nodes, user):
+        """Nový stav uzlů; místo zaškrtnutého uzlu, který má někdo jiný, se zaškrtne jiný volný."""
+        self.nodes = nodes
+        want, swap = cb.swap_checked(nodes, self.settings.get("nodes") or [], user)
+        if swap:
+            self.settings["nodes"] = want
+            self.changed.emit()
+            self.say(cb.swap_text(swap))
+        self._fill_nodes()
 
     def _fill_nodes(self):
         want = set(self.settings.get("nodes") or [])
@@ -452,23 +482,7 @@ class SendTab(QWidget):
             progress("Připravuji soubory (%d návrhů, síť %s)…" % (len(sel), cb.MESH_PRESETS[mesh]["label"]))
             batch = cb.prepare_batch(ctrl, sel, setup, mesh, progress=progress)
             progress("Dávka %s připravena lokálně: %s" % (batch["id"], cb.os.path.join(cb.LOCAL_ROOT, batch["id"])))
-            cb.upload_batch(c, batch, progress=progress)
-            progress("Nahráno do %s a %s/<model>/%s" % (batch["remote_dir"], cb.REMOTE_ROOT, batch["id"]))
-            # čerstvý stav uzlů těsně před spuštěním
-            fresh, _, _ = c.node_status()
-            free = {n["node"] for n in fresh if n["state"] == "free"}
-            use = [n for n in nodes if n in free]
-            skipped = [n for n in nodes if n not in free]
-            if skipped:
-                progress("Mezitím obsazené uzly vynechány: %s" % ", ".join(skipped))
-            if not use:
-                raise clmod.ClusterError("Žádný ze zvolených uzlů už není volný – dávka je nahraná. Spusť ji později "
-                                         "tlačítkem Spustit / dopočítat (vpravo), až se uzel uvolní.")
-            started, errors = cb.start_batch(c, batch, use, npn)
-            for e in errors:
-                progress("Uzel nespuštěn: %s" % e)
-            cb.save_batch(batch)
-            return batch, started
+            return batch, self._upload_start(c, batch, nodes, npn, progress)
 
         def done(res, err):
             self.send_btn.setEnabled(True)
@@ -627,11 +641,9 @@ class SendTab(QWidget):
             if "error" not in st:
                 st["alive"] = cb.alive_workers(c, b, st)
                 retry = cb.retry_items(st)
-            fresh, _, _ = c.node_status()
-            free = {n["node"] for n in fresh if n["state"] == "free"}
-            use = [n for n in nodes if n in free]
+            use, _rest = cb.free_nodes(c, nodes, progress)
             if not use:
-                raise clmod.ClusterError("Žádný ze zvolených uzlů není volný.")
+                raise clmod.ClusterError("Žádný uzel pro CFD není volný.")
             started, errors = cb.resume_batch(c, b, use, npn, retry=retry)
             for e in errors:
                 progress("Uzel nespuštěn: %s" % e)
@@ -676,7 +688,8 @@ class SendTab(QWidget):
         self._update_summary()
 
     def run_test(self):
-        """Testovací dávka: první zaškrtnutý návrh na prvním zaškrtnutém uzlu, který je těsně před spuštěním volný."""
+        """Testovací dávka: první zaškrtnutý návrh na prvním zaškrtnutém uzlu (když těsně před spuštěním volný není, na
+        jiném)."""
         from . import cfd_test
         c, sel = connection(), self.setup_tab.checked()
         if c is None or not sel or self.ctrl.platform is None:
@@ -694,8 +707,8 @@ class SendTab(QWidget):
                 "umělá divergence se zkouškou obnovy ustáleného řešení a opatrné opakování. Skripty jsou z této "
                 "verze aplikace.\n\nTrvá zhruba 1 h. Výsledek stáhneš tlačítkem Stáhnout výsledek testu (složka "
                 "cfd_tests/), do srovnání návrhů se nezapočítává."
-                % (nodes[0] if len(nodes) == 1 else "%s (nebo další zaškrtnutý, když bude obsazený)" % nodes[0], npn,
-                   cand["label"], " (z %d zaškrtnutých se testuje první)" % len(sel) if len(sel) > 1 else "",
+                % (nodes[0], npn, cand["label"],
+                   " (z %d zaškrtnutých se testuje první)" % len(sel) if len(sel) > 1 else "",
                    v, cb.MESH_PRESETS[cfd_test.MESH]["label"], cfd_test.ITER["max"])) != QMessageBox.Yes:
             return
         self._test_busy = True
@@ -703,14 +716,12 @@ class SendTab(QWidget):
         ctrl, setup = self.ctrl, self.settings
 
         def work(progress):
-            fresh, _, _ = c.node_status()
-            free = {n["node"] for n in fresh if n["state"] == "free"}
-            node = next((n for n in nodes if n in free), None)
-            if node is None:
-                raise clmod.ClusterError("Žádný ze zaškrtnutých uzlů (%s) není volný." % ", ".join(nodes))
+            use, _rest = cb.free_nodes(c, nodes[:1], progress)
+            if not use:
+                raise clmod.ClusterError("Žádný uzel pro CFD není volný.")
             batch = cfd_test.prepare_test(ctrl, cand, setup, progress=progress)
-            cfd_test.start_test(c, batch, node, npn, progress=progress)
-            return batch, node
+            cfd_test.start_test(c, batch, use[0], npn, progress=progress)
+            return batch, use[0]
 
         def done(res, err):
             self._test_busy = False
@@ -766,18 +777,15 @@ class SendTab(QWidget):
         self.run_job(work, done)
 
     def _upload_start(self, c, batch, nodes, npn, progress):
-        """Nahraje připravenou dávku a spustí ji na zvolených uzlech, které jsou těsně před spuštěním volné."""
+        """Nahraje připravenou dávku a spustí ji na zvolených uzlech; místo těch, které už těsně před spuštěním volné
+        nejsou, použije jiné."""
         cb.upload_batch(c, batch, progress=progress)
         progress("Nahráno do %s a %s/<model>/%s" % (batch["remote_dir"], cb.REMOTE_ROOT, batch["id"]))
-        fresh, _, _ = c.node_status()
-        free = {n["node"] for n in fresh if n["state"] == "free"}
-        use = [n for n in nodes if n in free]
-        if [n for n in nodes if n not in free]:
-            progress("Mezitím obsazené uzly vynechány: %s" % ", ".join(n for n in nodes if n not in free))
+        use, _rest = cb.free_nodes(c, nodes, progress)
         if not use:
             cb.save_batch(batch)
-            raise clmod.ClusterError("Žádný ze zvolených uzlů už není volný – dávka %s je nahraná. Spusť ji "
-                                     "později tlačítkem Spustit / dopočítat, až se uzel uvolní." % batch["id"])
+            raise clmod.ClusterError("Žádný uzel pro CFD už není volný – dávka %s je nahraná. Spusť ji později "
+                                     "tlačítkem Spustit / dopočítat, až se uzel uvolní." % batch["id"])
         started, errors = cb.start_batch(c, batch, use, npn)
         for e in errors:
             progress("Uzel nespuštěn: %s" % e)
@@ -1059,15 +1067,14 @@ class RerunDialog(QDialog):
             if err is not None:
                 self.tab.say("Stav uzlů nejde načíst: %s" % err)
             else:
-                self.tab.nodes = res[0]
-                self.tab._fill_nodes()
+                self.tab.set_nodes(res, c.user)
             try:                                   # dialog mezitím mohl být zavřený
                 self.node_btn.setEnabled(True)
                 if err is None:
-                    self._fill_nodes(res[0])
+                    self._fill_nodes(res)
             except RuntimeError:
                 pass
-        self.tab.run_job(lambda p: c.node_status(), done)
+        self.tab.run_job(lambda p: cb.node_status(c), done)
 
     def values(self):
         sel = [self.srcs[it.data(Qt.UserRole)] for it in self.items if it.checkState() == Qt.Checked]

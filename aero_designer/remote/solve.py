@@ -41,6 +41,7 @@ if TEST:
 os.makedirs("results", exist_ok=True)
 
 
+# --- BLOK zaklad (vklada se i do car_solve.py)
 def log(msg):
     print(">> " + str(msg), flush=True)
 
@@ -267,9 +268,11 @@ def probe(tag):
         _probe(tag)
     except Exception as e:
         log("Test: stav Fluentu '%s' nejde zapsat (%s)" % (tag, str(e)[:200]))
+# --- KONEC BLOKU zaklad
 
 
 # ======================= 1) SIT =====================================
+# --- BLOK sit (vklada se i do car_solve.py)
 log("FAZE: Nacteni site")
 mesh_file = os.path.abspath(MESH_FILE)
 if not os.path.isfile(mesh_file):
@@ -333,6 +336,7 @@ def retype(z, new):
         except Exception:
             pass
     warn("typ zony %s -> %s se nenastavil" % (z, new))
+# --- KONEC BLOKU sit
 
 
 IN_Z = {n: zones_for(n) for n in INLETS}
@@ -365,6 +369,7 @@ kw = child(viscous, "k_omega_model")
 if kw is not None:
     set_choice(kw, ["sst"], "k-omega varianta")
 log("Model: %s" % state(child(viscous, "model")))
+# --- BLOK vzduch (vklada se i do car_solve.py)
 if ENERGY:
     energy = path("setup", "models", "energy")
     ok = False
@@ -400,8 +405,10 @@ if air is not None:
             except Exception as e:
                 warn("vzduch: %s se nenastavilo (%s)" % (prop, e))
     SUMMARY["air_state"] = str(state(air))[:400]
+# --- KONEC BLOKU vzduch
 
 # ======================= 3) METODA RESENI ===========================
+# --- BLOK metoda (vklada se i do car_solve.py)
 pv = path("solution", "methods", "p_v_coupling")
 if pv is not None:
     set_choice(child(pv, "flow_scheme"), ["Coupled"], "p-v coupling")
@@ -430,6 +437,7 @@ for name, val in (("high_order_term_relaxation", True),):
             child(obj, "enable").set_state(val)
         except Exception:
             pass
+# --- KONEC BLOKU metoda
 probe("po_nastaveni")
 
 
@@ -460,6 +468,7 @@ def set_inlet(z, p0, p_init):
         set_value(child(th, "total_temperature", "t0", "temperature"), THERMAL["t_inf"], z + " teplota vstupu")
 
 
+# --- BLOK hranice (vklada se i do car_solve.py)
 def set_outlet(z, p):
     po = bc.pressure_outlet[z]
     mom = child(po, "momentum") or po
@@ -487,10 +496,12 @@ def set_hot_walls():
         if not ok:
             stop("teplota hotendu %s se nenastavila (%s)" % (z, str(state(th))[:300]))
         log("Tepla stena %s: %.2f K" % (z, THERMAL["t_hot"]))
+# --- KONEC BLOKU hranice
 
 
 # ======================= 5) VYHODNOCENI ============================
 # primo dotazy surface_integrals.get_* (setiny sekundy); report definice jen jako zaloha (pomale zakladani)
+# --- BLOK dotazy (vklada se i do car_solve.py)
 SI = path("results", "report", "surface_integrals")
 
 
@@ -573,6 +584,7 @@ def compute(names):
                 except Exception:
                     pass
     return out
+# --- KONEC BLOKU dotazy
 
 
 KINDS = (("mdot", "surface-massflowrate", None), ("p0", "surface-areaavg", "total-pressure"),
@@ -620,6 +632,7 @@ def flows(full=False):
     return res
 
 
+# --- BLOK teplo (vklada se i do car_solve.py)
 HEAT_MODE = [None]
 
 
@@ -672,6 +685,7 @@ def heat_zones():
                 warn("teplo po zonach nejde zjistit (%s)" % e)
             return {}, {}
     return q, a
+# --- KONEC BLOKU teplo
 
 
 def air_heat(fl):
@@ -716,6 +730,7 @@ def wall_yplus():
     return out
 
 
+# --- BLOK vypocet (vklada se i do car_solve.py)
 def check_scale():
     """Sit z Fluent Meshingu je v metrech. Kdyby nebyla (plocha vstupu vyjde 1e6x vetsi), preskaluje se mm -> m."""
     n0 = INLETS[0]
@@ -775,6 +790,7 @@ def initialize():
         except Exception:
             pass
     warn("inicializace selhala")
+# --- KONEC BLOKU vypocet
 
 
 def total_in(fl):
@@ -786,6 +802,7 @@ def total_out(fl):
 
 
 # ======================= 6) REZY A EXPORT ============================
+# --- BLOK rezy (vklada se i do car_solve.py)
 SURF = path("results", "surfaces")
 
 
@@ -870,6 +887,7 @@ def make_plane(name, point, normal):
     except Exception as e:
         warn("rovina %s pres TUI: %s" % (name, e))
     return False
+# --- KONEC BLOKU rezy
 
 
 def make_slices():
@@ -886,6 +904,7 @@ def make_slices():
 
 
 # ---- sit v rovinach rezu: mnohouhelniky = prurezy bunek (kontrola site ve Vysledcich) ----
+# --- BLOK sit_rezu (vklada se i do car_solve.py)
 SLICE_MESH = {"files": [], "polygons": {}, "api": None, "errors": []}
 SLICE_MESH_HALF = 0.030          # [m] okoli stredu heatboxu v jeho osach (vnejsi krychle 50 mm + 5 mm)
 SUMMARY["slice_mesh"] = SLICE_MESH
@@ -1066,6 +1085,7 @@ def export_slice_mesh():
                         break
                 except Exception as e:
                     SLICE_MESH["errors"].append("tecplot: %s" % str(e)[:200])
+# --- KONEC BLOKU sit_rezu
 
 
 FIELDS = ["velocity-magnitude", "x-velocity", "y-velocity", "z-velocity", "pressure", "total-pressure",
@@ -1080,6 +1100,7 @@ if ENERGY:
     FIELDS_MEAN = FIELDS_MEAN + ["mean-temperature"]
 
 
+# --- BLOK export (vklada se i do car_solve.py)
 def export_ascii(fname, surfaces, fields=None, location="node"):
     """ASCII export hodnot v uzlech na plochach `surfaces` (prazdny seznam = cely objem) - settings API, jinak TUI."""
     fields = fields or FIELDS
@@ -1108,6 +1129,7 @@ def write_data(name):
         except Exception:
             pass
     warn("zapis %s selhal" % fn)
+# --- KONEC BLOKU export
 
 
 # ======================= 6b) NESTACIONARNI DOPOCET ==================
@@ -1149,6 +1171,7 @@ def pv_scheme(wanted=None):
     return str(state(fs))
 
 
+# --- BLOK objem (vklada se i do car_solve.py)
 def fluid_volume():
     """Objem tekutiny [m3] (soucet bunkovych zon)."""
     try:
@@ -1158,6 +1181,7 @@ def fluid_volume():
     except Exception as e:
         warn("objem tekutiny nejde zjistit (%s)" % e)
         return None
+# --- KONEC BLOKU objem
 
 
 def sampling(on):
@@ -1180,6 +1204,7 @@ def sampling(on):
         return False
 
 
+# --- BLOK data (vklada se i do car_solve.py)
 def write_dat(fn):
     """Jen data (bez case) - zaloha ustaleneho reseni pred nestacionarnim dopoctem."""
     for attempt in (lambda: S.file.write(file_type="data", file_name=fn),
@@ -1206,6 +1231,7 @@ def read_dat(fn):
             err = e
     warn("zaloha %s nejde nacist (%s)" % (os.path.basename(fn), err))
     return False
+# --- KONEC BLOKU data
 
 
 RESTORED = []                    # stav po kazde obnove ustaleneho reseni (prutok, teplo) - kontrola obnovy
@@ -1227,12 +1253,14 @@ def restore_steady(fn):
     return False
 
 
+# --- BLOK cisla (vklada se i do car_solve.py)
 def finite(v, lim=1e6):
     try:
         v = float(v)
     except (TypeError, ValueError):
         return False
     return v == v and abs(v) < lim
+# --- KONEC BLOKU cisla
 
 
 def diverged(mi, m0, q=None, q0=None):

@@ -1,7 +1,9 @@
 """Nastavení jen pro tento počítač (registr Windows přes QSettings) – nepatří do projektu ani do repozitáře.
 
-Klíče: "cluster/host" (adresa přihlašovacího uzlu). Dřívější "cluster/ansys_license" (licenční server ANSYS) se
-už nepoužívá – licenci bere Fluent z nastavení clusteru – a tab Odeslání ho smaže.
+Klíče: "cluster/host", "cluster/user" a "cluster/remember" (připojení na Chronos, čte a ukládá cfd_send.account
+a keep_account; heslo jen ve správci hesel Windows), "cluster/nodes_auta" (zaškrtnuté uzly kroku CFD) a "view/…"
+(průhlednost ve 3D). Dřívější "cluster/ansys_license" (licenční server ANSYS) se už nepoužívá – licenci bere Fluent
+z nastavení clusteru – a tab Odeslání ho smaže.
 """
 from PySide6.QtCore import QSettings
 

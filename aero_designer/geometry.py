@@ -45,8 +45,9 @@ def hermite(xk, yk, xq, monotone=True):
             + (-2 * t3 + 3 * t2) * yk[i + 1] + (t3 - t2) * h * m[i + 1])
 
 
-def hermite_cols(xk, Y, xq):
-    """Catmull-Rom (nemonotónní) interpolace více sloupců najednou: Y (n, k) -> (len(xq), k)."""
+def hermite_cols(xk, Y, xq, tight=None):
+    """Catmull-Rom (nemonotónní) interpolace více sloupců najednou: Y (n, k) -> (len(xq), k). tight = váhy 0–1 bodů,
+    kolem kterých křivka nesmí překmitnout (1 = tečna PCHIP)."""
     xk = np.asarray(xk, float)
     Y = np.asarray(Y, float)
     xq = np.asarray(xq, float)
@@ -58,6 +59,12 @@ def hermite_cols(xk, Y, xq):
     if n > 2:
         h0, h1 = hk[:-1, None], hk[1:, None]
         m[1:-1] = (sec[:-1] * h1 + sec[1:] * h0) / (h0 + h1)
+        if tight is not None and np.any(tight[1:-1]):
+            w1, w2 = 2 * h1 + h0, h1 + 2 * h0
+            with np.errstate(divide="ignore", invalid="ignore"):
+                hm = (w1 + w2) / (w1 / sec[:-1] + w2 / sec[1:])
+            w = np.asarray(tight, float)[1:-1, None]
+            m[1:-1] = m[1:-1] * (1 - w) + np.where(sec[:-1] * sec[1:] > 0, hm, 0.0) * w
     xc = np.clip(xq, xk[0], xk[-1])
     i = np.clip(np.searchsorted(xk, xc, side="right") - 1, 0, n - 2)
     h = (xk[i + 1] - xk[i])[:, None]
@@ -73,6 +80,10 @@ def hermite_cols(xk, Y, xq):
 #   zeta = (z - spodek) / (vrch - spodek) (0 = spodní obrys, 1 = horní obrys v ose)
 # Body jdou od spodku v ose (0,0) přes bod napojení na půdorys (1, zeta_w) až na vrch v ose (0,1).
 # Pevné jsou jen body napojení na obrysy: (0,0), (0,1) a eta=1 u bodu napojení na půdorys.
+# Křivka jde body plynule. Nepovinné položky průřezu z ní dělají hrany (chybí nebo nesedí počet = vše plynulé):
+#   "sharp"[j] = 1  ostrá hrana v bodě j, křivky k sousedním bodům zůstanou
+#   "line"[j]  = 1  ostré spojení bodů j a j+1: rovná úsečka s rohy na obou koncích
+# Průřezy s u = 0 a u = 1 jsou koncové (příď, záď): dávají tvar čela a zádě (end_sections).
 ETA_MAX, ZETA_MAX = 1.0, 2.0
 N_LOW, N_HIGH = 36, 90          # počet vzorků pod a nad bodem napojení na půdorys
 PROFILE_N = N_LOW + N_HIGH - 1
@@ -117,6 +128,7 @@ def _resample(poly, n):
 
 
 _PS_CACHE = {}
+PER_SEG = 16                    # bodů husté křivky na úsek mezi řídicími body
 
 
 def profile_samples(pts, iw):
@@ -132,12 +144,223 @@ def profile_samples(pts, iw):
 
 
 def _profile_samples(pts, iw):
-    per = 16
-    dense = profile_dense(pts, per)
-    k = iw * per
+    dense = profile_dense(pts, PER_SEG)
+    k = iw * PER_SEG
     low = _resample(dense[: k + 1], N_LOW)
     high = _resample(dense[k:], N_HIGH)
     return np.vstack([low, high[1:]])
+
+
+# ---------------------------------------------------------------- ostré hrany a ostrá spojení
+def section_flags(st):
+    """(ostrá hrana v bodě, ostré spojení bodu s dalším) průřezu st – pole bool podle počtu bodů."""
+    n = len(st["pts"])
+    a, b = st.get("sharp") or [], st.get("line") or []
+    return (np.array(a, bool) if len(a) == n else np.zeros(n, bool),
+            np.array(b, bool) if len(b) == n - 1 else np.zeros(max(n - 1, 0), bool))
+
+
+def section_corners(st):
+    """Body průřezu, ve kterých je roh: ostrá hrana nebo konec ostrého spojení."""
+    sharp, line = section_flags(st)
+    c = sharp.copy()
+    c[:-1] |= line
+    c[1:] |= line
+    return c
+
+
+def store_flags(st, sharp, line):
+    """Zapíše ostré hrany a spojení do průřezu (bez nich položky zmizí – data jako dřív)."""
+    for key, v in (("sharp", sharp), ("line", line)):
+        v = [int(bool(q)) for q in v]
+        if any(v):
+            st[key] = v
+        else:
+            st.pop(key, None)
+
+
+def insert_point(st, j, p):
+    """Vloží do průřezu bod p na místo j (mezi body j−1 a j). Rozdělené ostré spojení zůstane rovné z obou stran."""
+    sharp, line = (list(v) for v in section_flags(st))
+    st["pts"].insert(j, [round(float(p[0]), 4), round(float(p[1]), 4)])
+    sharp.insert(j, False)
+    line.insert(j, line[j - 1])
+    store_flags(st, sharp, line)
+    if j <= st["iw"]:
+        st["iw"] += 1
+
+
+def remove_point(st, j):
+    """Odebere z průřezu bod j. Sousední body zůstanou ostře spojené, jen když byla ostrá obě spojení."""
+    sharp, line = (list(v) for v in section_flags(st))
+    st["pts"].pop(j)
+    sharp.pop(j)
+    line[j - 1] = line[j - 1] and line[j]
+    line.pop(j)
+    store_flags(st, sharp, line)
+    if j < st["iw"]:
+        st["iw"] -= 1
+
+
+def _corner_dense(pts, corner, line):
+    """Hustá křivka průřezu s rohy. Plynulé body mají stejnou tečnu jako profile_dense, v rohu se úsek narovná
+    (přirozený konec křivky) a mezi dvěma rohy je úsečka."""
+    P = np.asarray(pts, float)
+    E = np.vstack([[-P[1, 0], P[1, 1]], P, [-P[-2, 0], P[-2, 1]]])      # zrcadlení v ose: vodorovná tečna
+    D = np.diff(E, axis=0)
+    h = np.sqrt(np.maximum(np.linalg.norm(D, axis=1), 1e-6))
+    s = D / h[:, None]
+    V = s[:-1] - (E[2:] - E[:-2]) / (h[:-1] + h[1:])[:, None] + s[1:]
+    t = np.linspace(0.0, 1.0, PER_SEG, endpoint=False)[:, None]
+    t2, t3 = t * t, t * t * t
+    out = []
+    for j in range(len(P) - 1):
+        p0, p1, sec, hj = P[j], P[j + 1], s[j + 1], h[j + 1]
+        if line[j] or (corner[j] and corner[j + 1]):
+            out.append(p0 + t * (p1 - p0))
+            continue
+        va, vb = V[j], V[j + 1]
+        if corner[j]:
+            va = 1.5 * sec - 0.5 * vb
+        elif corner[j + 1]:
+            vb = 1.5 * sec - 0.5 * va
+        out.append((2 * t3 - 3 * t2 + 1) * p0 + (t3 - 2 * t2 + t) * hj * va
+                   + (-2 * t3 + 3 * t2) * p1 + (t3 - t2) * hj * vb)
+    out = np.vstack(out + [P[-1:]])
+    out[:, 0] = np.clip(out[:, 0], 0.0, ETA_MAX)
+    out[:, 1] = np.clip(out[:, 1], 0.0, ZETA_MAX)
+    return out
+
+
+CREASE_JUMP = 0.3     # hrany sousedních průřezů na sebe navážou, když se na obvodu liší nejvýš o tento podíl délky
+
+
+def _crease_tracks(cuts, us):
+    """Hrany průřezů spojené do čar podél auta. cuts[i] = vzestupné polohy hran průřezu i (podíl délky oblouku), us[i] =
+    jeho poloha na délce. -> (K, S) polohy K čar ve všech průřezech; čáry se nekříží, a kde průřez hranu nemá, vede čára
+    mezi sousedními průřezy (hrana tam plynule zmizí)."""
+    tracks = []                                   # [{průřez: poloha}] v pořadí po obvodu
+    for i, cut in enumerate(cuts):
+        pos = [t[max(t)] for t in tracks]         # poloha v posledním průřezu, který hranu má
+        pos = list(np.minimum.accumulate(pos[::-1])[::-1]) if pos else []
+        m, k = len(cut), len(pos)
+        # nejlevnější přiřazení se zachováním pořadí (nová čára stojí CREASE_JUMP)
+        C = np.zeros((m + 1, k + 1))
+        C[:, 0] = np.arange(m + 1) * CREASE_JUMP
+        for a in range(1, m + 1):
+            for b in range(1, k + 1):
+                C[a, b] = min(C[a - 1, b] + CREASE_JUMP, C[a, b - 1], C[a - 1, b - 1] + abs(cut[a - 1] - pos[b - 1]))
+        a, b, out = m, k, []
+        while a > 0 or b > 0:
+            d = abs(cut[a - 1] - pos[b - 1]) if a > 0 and b > 0 else np.inf
+            if d < CREASE_JUMP and C[a, b] == C[a - 1, b - 1] + d:
+                tracks[b - 1][i] = cut[a - 1]
+                out.append(tracks[b - 1])
+                a, b = a - 1, b - 1
+            elif b > 0 and C[a, b] == C[a, b - 1] and (a == 0 or pos[b - 1] >= cut[a - 1]
+                                                       or C[a, b] != C[a - 1, b] + CREASE_JUMP):
+                out.append(tracks[b - 1])
+                b -= 1
+            else:
+                out.append({i: cut[a - 1]})
+                a -= 1
+        tracks = out[::-1]
+    F = np.zeros((len(tracks), len(us)))
+    for k, t in enumerate(tracks):
+        i = sorted(t)
+        F[k] = np.interp(us, [us[q] for q in i], [t[q] for q in i])
+    K = len(tracks)
+    for i in range(len(us)):                      # pořadí čar v každém průřezu; skutečné hrany zůstanou na místě
+        fix = [-1] + [k for k in range(K) if i in tracks[k]] + [K]
+        val = (lambda k: 0.0 if k < 0 else (1.0 if k >= K else F[k, i]))
+        for a, b in zip(fix[:-1], fix[1:]):
+            m = b - a - 1
+            if m > 0:
+                lo, hi = val(a), val(b)
+                g = min(0.01, (hi - lo) / (m + 1))
+                f = np.clip(F[a + 1:b, i], lo + g * np.arange(1, m + 1), hi - g * np.arange(m, 0, -1))
+                for q in range(1, m):
+                    f[q] = max(f[q], f[q - 1] + g)
+                F[a + 1:b, i] = f
+    return F
+
+
+def section_profiles(stations):
+    """Všechny průřezy převzorkované na PROFILE_N bodů a indexy vzorků, na kterých leží hrany: (S, PROFILE_N, 2), [i].
+    Hrany, které na sebe v sousedních průřezech navazují, mají stejný index – jdou podél auta jednou ostrou čárou
+    a roh průřezu leží přesně na vzorku. Průřezy bez hran se vzorkují rovnoměrně jako vždy."""
+    if not stations:
+        return np.zeros((0, PROFILE_N, 2)), []
+    corners = [section_corners(s) for s in stations]
+    if not any(c.any() for c in corners):
+        return np.array([profile_samples(s["pts"], s["iw"]) for s in stations]), []
+    dense = [_corner_dense(s["pts"], c, section_flags(s)[1]) if c.any() else profile_dense(s["pts"], PER_SEG)
+             for s, c in zip(stations, corners)]
+    us = [float(s["u"]) for s in stations]
+    out, creases = [], []
+    for part, n in (("low", N_LOW - 1), ("high", N_HIGH - 1)):
+        polys, cuts = [], []
+        for s, c, D in zip(stations, corners, dense):
+            iw, last = int(s["iw"]), len(s["pts"]) - 1
+            j0, j1 = (0, iw) if part == "low" else (iw, last)
+            Q = D[j0 * PER_SEG: j1 * PER_SEG + 1]
+            a = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(Q, axis=0), axis=1))]
+            polys.append((Q, a))
+            cuts.append([float(a[(j - j0) * PER_SEG] / max(a[-1], 1e-9)) for j in range(j0 + 1, j1) if c[j]])
+        F = _crease_tracks(cuts, us)
+        K = len(F)
+        if K > n // 3:                             # víc hran než vzorků: zůstanou ty, které má nejvíc průřezů
+            F, K = F[np.linspace(0, K - 1, n // 3).astype(int)], n // 3
+        idx = np.rint(n * F.mean(axis=1)).astype(int) if K else np.zeros(0, int)
+        for k in range(K):
+            idx[k] = max(idx[k], (idx[k - 1] if k else 0) + 2)
+        for k in range(K - 1, -1, -1):
+            idx[k] = min(idx[k], (idx[k + 1] if k < K - 1 else n) - 2)
+        knots = np.r_[0, idx, n]
+        rows = []
+        for i, (Q, a) in enumerate(polys):
+            q = np.interp(np.arange(n + 1), knots, np.r_[0.0, F[:, i] * a[-1], a[-1]])
+            rows.append(np.column_stack([np.interp(q, a, Q[:, 0]), np.interp(q, a, Q[:, 1])]))
+        out.append(np.array(rows))
+        creases += [int(k) + (0 if part == "low" else N_LOW - 1) for k in idx]
+    # rohy v bodě napojení na půdorys a v ose auta leží na vzorku vždycky, jen se podle nich musí lomit i stínování
+    for k, at in ((0, lambda s: 0), (N_LOW - 1, lambda s: int(s["iw"])), (PROFILE_N - 1, lambda s: -1)):
+        if any(c[at(s)] for s, c in zip(stations, corners)):
+            creases.append(k)
+    return np.concatenate([out[0], out[1][:, 1:]], axis=1), sorted(creases)
+
+
+# ---------------------------------------------------------------- koncové průřezy (příď, záď)
+END_U = 0.002          # průřez blíž ke konci auta (podíl délky) je koncový
+
+
+def is_end(st):
+    """-1 = průřez na přídi, 1 = na zádi, 0 = kdekoli mezi nimi."""
+    return -1 if st["u"] <= END_U else (1 if st["u"] >= 1.0 - END_U else 0)
+
+
+def end_sections(stations):
+    """Průřezy seřazené po délce a doplněné o koncové. Koncový průřez, který návrh nemá, je automatický ("auto"): bere
+    tvar nejbližšího průřezu a na karoserii nic nemění, dokud ho někdo neupraví (Controller.edit). Do projektu se
+    automatické neukládají."""
+    st = sorted((s for s in stations if not s.get("auto")), key=lambda s: s["u"])
+    if not st:
+        return st
+
+    def auto(src, u):
+        s = {k: copy.deepcopy(src[k]) for k in ("pts", "iw", "sharp", "line") if k in src}
+        return dict(s, u=u, auto=True)
+    head = [] if is_end(st[0]) < 0 else [auto(st[0], 0.0)]
+    tail = [] if is_end(st[-1]) > 0 else [auto(st[-1], 1.0)]
+    return head + st + tail
+
+
+def section_name(stations, i):
+    """Jméno průřezu v aplikaci: Příď, S1, S2 …, Záď (číslují se jen průřezy mezi konci)."""
+    e = is_end(stations[i])
+    if e:
+        return "Příď" if e < 0 else "Záď"
+    return "S%d" % (1 + sum(not is_end(s) for s in stations[:i]))
 
 
 def make_profile(zw=0.12, n=3.0, tumble=0.15, flat=0.85):
@@ -178,15 +401,22 @@ def default_design(plat):
         "arches": dict(DEFAULT_ARCHES),
         "layout": {"interier": [0.0, 0.0, 0.0], "heatbox": [0.0, 0.0, 0.0]},
         "channels": {"items": []},
+        "experiments": {"vg": [], "curtain": {"on": False}},
     }
 
 
-def fresh_defaults(plat):
+def fresh_defaults(plat, lift=0.0):
     """Výchozí etapy nového modelu (zapíšou se do jeho kořenového uzlu): spodek přilepený k podvozku (celý na spodní
-    ploše desky, průřezy končí na její hraně) a lem blatníku nad podběhy."""
+    ploše desky, průřezy končí na její hraně), lem blatníku nad podběhy a střecha o lift mm výš – o tolik je interiér
+    ve výchozím rozmístění zvednutý (collision.default_layout). Střecha klesá k zádi nejvýš o 11°, ať proud zůstane
+    přilnutý až k její hraně (TAIL_MAX)."""
     d = default_design(plat)
     zb = round(plat.z_bottom, 1)
     side = d["side"]
+    roof = max(q[1] for q in side["top"])
+    side["top"][-1][1] = round(roof - 0.25 * (roof - plat.z_top), 1)
+    for q in side["top"][1:]:                  # krajní bod vpředu je dolní roh čela
+        q[1] = round(q[1] + lift, 1)
     for q in side["bottom"]:
         q[1] = zb
     side["glue_bottom"] = True
@@ -209,16 +439,26 @@ def migrate_sections(sec):
     return res
 
 
-def fit_controls(prof):
-    """Převod průběhu průřezu (PROFILE_N vzorků) na řídicí body – použito při úpravě sítě ve 3D."""
-    low = [0, N_LOW // 3, 2 * N_LOW // 3, N_LOW - 1]
-    high = [N_LOW - 1 + int(round(k * (N_HIGH - 1) / 6)) for k in range(1, 7)]
-    idx = low + high
+def fit_controls(prof, creases=()):
+    """Převod průběhu průřezu (PROFILE_N vzorků) na řídicí body – použito při úpravě sítě ve 3D. creases = indexy
+    vzorků na hranách (Design.creases): kde se průřez opravdu lomí, bude ostrý bod."""
+    j = N_LOW - 1
+    idx = [0, N_LOW // 3, 2 * N_LOW // 3, j] + [j + int(round(k * (N_HIGH - 1) / 6)) for k in range(1, 7)]
+    sharp = []
+    for c in creases:
+        a, b = prof[c] - prof[max(c - 1, 0)], prof[min(c + 1, PROFILE_N - 1)] - prof[c]
+        turn = abs(np.degrees(np.arctan2(a[0] * b[1] - a[1] * b[0], float(np.dot(a, b)))))
+        if 0 < c < PROFILE_N - 1 and turn > 6.0:
+            sharp.append(c)
+            idx = [k for k in idx if abs(k - c) > 5 or k in (0, j, PROFILE_N - 1)] + [c]
+    idx = sorted(set(idx))
     pts = [[round(float(prof[k, 0]), 4), round(float(prof[k, 1]), 4)] for k in idx]
-    pts[0] = [0.0, 0.0]
-    pts[-1] = [0.0, 1.0]
-    pts[3][0] = 1.0
-    return {"pts": pts, "iw": 3}
+    pts[0], pts[-1] = [0.0, 0.0], [0.0, 1.0]
+    iw = idx.index(j)
+    pts[iw][0] = 1.0
+    st = {"pts": pts, "iw": iw}
+    store_flags(st, [k in sharp for k in idx], [False] * (len(idx) - 1))
+    return st
 
 
 def _smoothstep(t):
@@ -231,7 +471,12 @@ def _smoothstep(t):
 # Kratší křivka se k ní protáhne – v místech před (za) jejím krajním bodem je obrys tvořen úsečkou konce.
 # Zaoblení konců = oblouky o poloměru r v rozích bočního obrysu (úsečka konce / křivka) a zaoblení
 # v půdorysu (bok se u konce stáhne dovnitř o čtvrtkruh podle vodorovné vzdálenosti od úsečky konce).
+# Úsečka konce je v prostoru rovná plocha a její obrys je koncový průřez. Karoserie se staví z prstenců – průřezů
+# po délce: mimo šikmé konce jsou svislé, k šikmému konci se jejich rovina plynule natáčí, až poslední prstenec leží
+# celý v rovině konce (ring_frame). Bez natáčení by se svislé průřezy pod úsečkou jen zplošťovaly v plné šířce a na
+# konci zůstal tenký hrot s přehybem.
 ROUND_MIN = 0.1        # menší poloměr zaoblení se nebere
+TILT_LEN = 4.0         # délka úseku natáčení prstenců = násobek šikmosti konce (rozdílu x horního a spodního rohu)
 
 
 def _fillet(P, E, C, r):
@@ -277,18 +522,19 @@ def _fillet(P, E, C, r):
 
 
 def _front_end(top, bot, r, bot_room=np.inf):
-    """Přední konec obrysu (konec vlevo). -> (horní kus, spodní kus, poloměr, x špičky); kus = body vzestupně v x
-    (platí od špičky po poslední bod, dál je křivka), None = konec křivku nemění.
+    """Přední konec obrysu (konec vlevo). -> (horní kus, spodní kus, poloměr, x špičky, (horní oblouk, spodní oblouk));
+    kus = body vzestupně v x (platí od špičky po poslední bod, dál je křivka), None = konec křivku nemění. Oblouky
+    zaoblení (nebo None) jdou od dotyku na úsečce konce k dotyku na křivce.
     bot_room: jak daleko od krajního spodního bodu smí sahat oblouk na spodní křivce (přilepený spodek ho nesmí
     zvednout nad deskou podvozku)."""
     T0, B0 = top[0], bot[0]
     tip = float(min(T0[0], B0[0]))
     if r < ROUND_MIN or np.hypot(*(T0 - B0)) < 1e-6:
         if abs(T0[0] - B0[0]) < 1e-9:
-            return None, None, 0.0, tip
+            return None, None, 0.0, tip, (None, None)
         if B0[0] < T0[0]:
-            return np.array([B0, T0]), None, 0.0, tip
-        return None, np.array([T0, B0]), 0.0, tip
+            return np.array([B0, T0]), None, 0.0, tip, (None, None)
+        return None, np.array([T0, B0]), 0.0, tip, (None, None)
 
     def samples(pts, x0):
         w = min(0.45 * (pts[-1, 0] - x0), max(12.0 * r, 30.0))
@@ -322,8 +568,18 @@ def _front_end(top, bot, r, bot_room=np.inf):
     lower, upper = chain[: at[0] + 1][::-1].copy(), chain[at[-1]:].copy()
     for piece in (lower, upper):
         piece[:, 0] = np.maximum.accumulate(piece[:, 0])
-    return (upper if len(upper) > 1 else None, lower if len(lower) > 1 else None, rr, float(xs.min()))
+    return (upper if len(upper) > 1 else None, lower if len(lower) > 1 else None, rr, float(xs.min()),
+            tuple(q[1] if q[0] == "ok" else None for q in (ft, fb)))
 
+
+# Odtržení proudu na zádi: na ploše, která se od proudu odklání nejvýš o TAIL_MAX, zůstane proud přilnutý až k hraně
+# konce. Podle měření zužujících se zádí je nejmenší odpor při 12–15° a nad 16° se proud trhá už na začátku zúžení,
+# na místě, které se mění s rychlostí. Boky za zadním kolem mají přísnější mez SIDE_MAX: v úplavu kola se proud trhá
+# dřív (ve výpočtech C1 a C4 do 10° nikde, při 10–13° na 3–6 % plochy, při 16–20° na 31–46 %). Rovná plocha konce musí
+# být naopak dost strmá: pod FACE_MIN (0 = vodorovná) na ní proud může chvílemi držet (u Ahmedova tělesa je zlom u 30°)
+# a místo odtržení přeskakuje.
+TAIL_MAX, SIDE_MAX = 12.0, 10.0
+FACE_MIN = 45.0
 
 DEFAULT_ARCHES = {"enabled": True, "gap": 2.0, "extra": 3.0, "lip": 5.0, "fender": 0.0}
 FENDER_BLEND = 8.0     # přechod lemu blatníku do tvaru podle průřezů [mm]
@@ -333,6 +589,7 @@ class Design:
     """Vyhodnocený stav návrhu (výsledek průchodu historií)."""
 
     GRID_N = 321   # vzorky po délce pro interpolaci a zjemnění průřezů
+    CROWD = 9.0    # poměr sousedních rozestupů průřezů, od kterého se hlídá překmit
 
     def __init__(self, data):
         self.data = data
@@ -343,13 +600,14 @@ class Design:
         self.round_front = float(data["side"].get("round_front", 0.0))
         self.round_rear = float(data["side"].get("round_rear", 0.0))
         self._build_ends()
-        sec = migrate_sections(data["sections"])
-        st = sorted(sec["stations"], key=lambda s: s["u"])
-        self.stations = st
+        # průřezy i s koncovými; automatické koncové (auto) do tvaru nevstupují a kopírují souseda
+        self.stations = st = end_sections(migrate_sections(data["sections"])["stations"])
         self.smooth = float(data["sections"].get("smooth", 0.0))
         self.st_u = np.array([s["u"] for s in st], float)
         self.st_blend = np.array([float(s.get("blend", 0.0)) for s in st], float)
-        self.st_prof = np.array([profile_samples(s["pts"], s["iw"]) for s in st]) if st else np.zeros((0, PROFILE_N, 2))
+        self.real = np.array([i for i, s in enumerate(st) if not s.get("auto")], int)
+        prof, self.creases = section_profiles([st[i] for i in self.real])
+        self.st_prof = prof[[int(np.argmin(np.abs(self.real - i))) for i in range(len(st))]] if st else prof
         lay = data.get("layout") or {}
         self.layout = {k: np.array(lay.get(k, [0, 0, 0]), float) for k in ("interier", "heatbox")}
         self.hb_rot = np.array(lay.get("heatbox_rot", [0, 0, 0]), float)
@@ -360,6 +618,7 @@ class Design:
         self.channel_data = data.get("channels") or {"items": []}
         self._channels = None
         self._grid = None
+        self._halves = {}
 
     def surface_point_normal(self, P):
         """Nejbližší bod povrchu karoserie v řezu x bodu P a vnější normála v něm."""
@@ -369,7 +628,7 @@ class Design:
         if kx not in cache:
             if len(cache) > 64:
                 cache.clear()
-            cache[kx] = self.body_grid([kx - 1.0, kx, kx + 1.0])
+            cache[kx] = self.slice_grid([kx - 1.0, kx, kx + 1.0])
         G = cache[kx]
         ring = G[1]
         k = int(np.argmin(np.hypot(ring[:, 1] - P[1], ring[:, 2] - P[2])))
@@ -407,6 +666,32 @@ class Design:
                                             pl.get("hb_box"), surface=self.surface_point_normal, body_sig=body_sig)
         return self._channels
 
+    # --- experimentální prvky (experiments.py): vířiče a vzduchové clony
+    @property
+    def vg_rows(self):
+        """Vyhodnocené řady vířičů [experiments.Row] ve stejném pořadí jako v datech."""
+        from .experiments import rows_of
+        if self.__dict__.get("_vg_rows") is None:
+            self._vg_rows = rows_of(self)
+        return self._vg_rows
+
+    @property
+    def vanes(self):
+        """Všechny lamely vířičů, které na karoserii opravdu jsou."""
+        return [v for r in self.vg_rows for v in r.vanes]
+
+    @property
+    def curtain(self):
+        """Vzduchová clona jako kanál (souměrný, channels.Channel) nebo None (vypnutá, na karoserii se nevejde)."""
+        from .experiments import curtain_of
+        return curtain_of(self).channel
+
+    @property
+    def tubes(self):
+        """Trubice, které se vyříznou z karoserie: kanály chlazení a za nimi vzduchová clona."""
+        c = self.curtain
+        return self.channels + ([c] if c is not None else [])
+
     # --- konce obrysu (čelo, záď) ---
     @staticmethod
     def _glued_knots(side, B):
@@ -434,15 +719,96 @@ class Design:
         room_f = room_r = np.inf
         if plate and self.data["side"].get("glue_bottom"):
             room_f, room_r = max(plate[0] - B[0, 0], 0.0), max(B[-1, 0] - plate[1], 0.0)
-        fu, fl, self.round_front_eff, tip_f = _front_end(T, B, self.round_front, room_f)
+        fu, fl, self.round_front_eff, tip_f, arc_f = _front_end(T, B, self.round_front, room_f)
         M = np.array([-1.0, 1.0])
-        ru, rl, self.round_rear_eff, tip_r = _front_end(T[::-1] * M, B[::-1] * M, self.round_rear, room_r)
+        ru, rl, self.round_rear_eff, tip_r, arc_r = _front_end(T[::-1] * M, B[::-1] * M, self.round_rear, room_r)
         back = (lambda p: None if p is None else p[::-1] * M)
         self._pieces = {"top": (fu, back(ru)), "bottom": (fl, back(rl))}
         self._xf, self._xr = tip_f, -tip_r
         # rozsah parametru u (půdorys, průřezy): krajní řídicí body, nezávisle na zaoblení
         self._u0 = float(min(T[0, 0], B[0, 0]))
         self._u1 = float(max(T[-1, 0], B[-1, 0]))
+        self._build_tilt((arc_f, tuple(back(a) for a in arc_r)))
+
+    # --- natáčení prstenců k šikmému konci ---
+    def _build_tilt(self, arcs):
+        """Úseky u šikmých konců, kde se rovina prstenců natáčí: self._tilt = [(délka, podíl plynulého náběhu)] pro příď
+        a záď (délka 0 = konec je svislý) nebo None. arcs[konec] = (horní, spodní oblouk zaoblení)."""
+        T, B, u0, u1 = self.top, self._bot_knots, self._u0, self._u1
+        L = max(u1 - u0, 1e-6)
+        D = [abs(float(T[k, 0] - B[k, 0])) for k in (0, -1)]
+        self._tilt, self._arcs = None, {"top": [None, None], "bottom": [None, None]}
+        self.ring_range = (self._xf, self._xr)
+        if max(D) < 1e-6:
+            return
+        want, need = [0.0, 0.0], [0.0, 0.0]
+        for k, (end, u, sg) in enumerate(((0, u0, 1.0), (-1, u1, -1.0))):
+            if D[k] < 1e-6:
+                continue
+            reach = 0.0                            # jak daleko od konce sahají oblouky zaoblení
+            for which, pts, arc in zip(("top", "bottom"), (T, B), arcs[k]):
+                if arc is None:
+                    continue
+                A = arc if sg > 0 else arc[::-1]                 # od dotyku na úsečce konce k dotyku na křivce
+                e = sg * (A[:, 0] - self._end_line_x(A[:, 1], sg < 0))
+                xc, xp = float(A[-1, 0]), float(pts[end, 0])     # dotyk na křivce, roh obrysu
+                q = xp + (xc - xp) * np.maximum.accumulate(np.maximum(e, 0.0)) / max(float(e.max()), 1e-9)
+                self._arcs[which][k] = (q, A) if sg > 0 else (q[::-1], A[::-1])
+                reach = max(reach, sg * (xc - u))
+            want[k] = max(TILT_LEN * D[k], 2.0 * reach, 12.0)
+            need[k] = max(1.9 * D[k], 1.2 * reach)
+        lam = 1.0
+        if sum(want) > L:
+            if sum(need) <= L:
+                f = (L - sum(need)) / max(sum(want) - sum(need), 1e-9)
+                want = [n + (w - n) * f for w, n in zip(want, need)]
+            else:                                  # skoro celé auto tvoří konce: prstence se natáčejí rovnoměrně
+                want, lam = [L if d >= 1e-6 else 0.0 for d in D], 0.0
+        self._tilt = [(w, lam) for w in want]
+        self.ring_range = (u0 if want[0] else self._xf, u1 if want[1] else self._xr)
+
+    def _on_path(self, which, q):
+        """Bod (x, z) horní / spodní křivky pro parametr q: na křivce q = x, na oblouku zaoblení šikmého konce ubývá
+        q úměrně vzdálenosti od úsečky konce."""
+        pts = self.top if which == "top" else self._bot_knots
+        x, z = np.array(q, float), hermite(pts[:, 0], pts[:, 1], q)
+        for k in (0, 1):
+            tilted, arc, piece = self._tilt[k][0] > 0, self._arcs[which][k], self._pieces[which][k]
+            if tilted and arc is not None:
+                m = q < arc[0][-1] if k == 0 else q > arc[0][0]
+                x = np.where(m, np.interp(q, arc[0], arc[1][:, 0]), x)
+                z = np.where(m, np.interp(q, arc[0], arc[1][:, 1]), z)
+            elif not tilted and piece is not None:
+                m = q < piece[-1, 0] if k == 0 else q > piece[0, 0]
+                z = np.where(m, np.interp(q, piece[:, 0], piece[:, 1]), z)
+        return x, z
+
+    def ring_frame(self, s):
+        """Horní a spodní bod prstenců v ose auta (x, z, x, z) pro jmenovité polohy s. Mimo šikmé konce je prstenec
+        svislý v x = s; k šikmému konci se natáčí, poslední (s = krajní x karoserie) leží v úsečce konce."""
+        s = np.asarray(s, float)
+        if self._tilt is None:
+            return s, self.ztop(s), s, self.zbot(s)
+        qt, qb = s, s
+        for (Z, lam), k, u in zip(self._tilt, (0, -1), (self._u0, self._u1)):
+            if Z > 0:
+                t = np.clip(1.0 - np.abs(s - u) / Z, 0.0, 1.0)
+                w = (1.0 - lam) * t + lam * _smoothstep(t)
+                qt = qt + w * (self.top[k, 0] - u)
+                qb = qb + w * (self._bot_knots[k, 0] - u)
+        return self._on_path("top", qt) + self._on_path("bottom", qb)
+
+    def ring_x(self, s, z):
+        """x bodů ve výšce z na prstenci s (rovina prstence; nad horním a pod spodním rohem svisle)."""
+        xt, zt, xb, zb = self.ring_frame(s)
+        return xb + np.clip((np.asarray(z, float) - zb) / np.maximum(zt - zb, 0.2), 0.0, 1.0) * (xt - xb)
+
+    def ring_of(self, x, z):
+        """Jmenovitá poloha prstence, který prochází bodem (x, z)."""
+        if self._tilt is None:
+            return float(x)
+        s = np.linspace(*self.ring_range, 1500)
+        return float(np.interp(x, np.maximum.accumulate(self.ring_x(s, z)), s))
 
     def _end_line_x(self, Z, rear):
         """x úsečky konce (čela / zádě) ve výškách Z – pro zaoblení v půdorysu."""
@@ -522,15 +888,24 @@ class Design:
         if self._grid is not None:
             return self._grid
         ug = np.linspace(0, 1, self.GRID_N)
-        S = len(self.st_u)
+        su, prof = self.st_u[self.real], self.st_prof[self.real]
+        S = len(su)
         if S == 0:
             base = profile_samples(make_profile()["pts"], 2)
             P = np.repeat(base[None], len(ug), axis=0)
         elif S == 1:
-            P = np.repeat(self.st_prof[:1], len(ug), axis=0)
+            P = np.repeat(prof[:1], len(ug), axis=0)
         else:
-            uc = np.clip(ug, self.st_u[0], self.st_u[-1])
-            out = hermite_cols(self.st_u, self.st_prof.reshape(S, -1), uc)
+            uc = np.clip(ug, su[0], su[-1])
+            # Krátký úsek s jiným tvarem by křivku v dlouhém sousedním úseku vychýlil na opačnou stranu. Nesmí to
+            # udělat vlastní průřez zádě a přídě (leží těsně za S7 / před S1) ani průřezy nahuštěné přes CROWD.
+            hk = np.maximum(np.diff(su), 1e-9)
+            tight = np.zeros(S)
+            tight[1:-1] = np.clip(np.maximum(hk[1:] / hk[:-1], hk[:-1] / hk[1:]) / self.CROWD - 1.0, 0.0, 1.0)
+            for k, j in ((0, 1), (-1, S - 2)):
+                if S > 2 and is_end(self.stations[self.real[k]]):
+                    tight[j] = 1.0
+            out = hermite_cols(su, prof.reshape(S, -1), uc, tight)
             P = out.reshape(len(ug), PROFILE_N, 2)
             P = self._smooth_grid(ug, P)
         P[:, :, 0] = np.clip(P[:, :, 0], 0, ETA_MAX)
@@ -544,11 +919,11 @@ class Design:
     def _smooth_grid(self, ug, P):
         """Zjemnění po délce: celkové (smooth) a pro jednotlivé přechody mezi průřezy (blend)."""
         sig = np.full(len(ug), 0.06 * self.smooth)
-        for i in range(len(self.st_u) - 1):
+        for i, k in zip(self.real[:-1], self.real[1:]):
             b = self.st_blend[i]
             if b <= 0:
                 continue
-            u0, u1 = self.st_u[i], self.st_u[i + 1]
+            u0, u1 = self.st_u[i], self.st_u[k]
             gap = u1 - u0
             inside = (ug >= u0) & (ug <= u1)
             bump = np.sin(np.pi * np.clip((ug - u0) / max(gap, 1e-9), 0, 1))
@@ -583,10 +958,9 @@ class Design:
         plate = side.get("glue_plate")
         if not side.get("glue_bottom") or not plate or len(plate) < 4:
             return P
-        xs = np.atleast_1d(np.asarray(xs, float))
-        zb = self.zbot(xs)
-        h = np.maximum(self.ztop(xs) - zb, 0.2)
-        over = (xs >= plate[0] - 1e-6) & (xs <= plate[1] + 1e-6)
+        _xt, zt, xb, zb = self.ring_frame(np.atleast_1d(np.asarray(xs, float)))
+        h = np.maximum(zt - zb, 0.2)
+        over = (xb >= plate[0] - 1e-6) & (xb <= plate[1] + 1e-6)
         zj = np.where(over, np.clip((plate[3] - zb) / h, 0.0, 0.9), 0.0)
         P = np.array(P, float, copy=True)
         j = N_LOW - 1
@@ -601,10 +975,10 @@ class Design:
         hi[..., 0] = np.where(hi[..., 1] < zv[:, None], 1.0, hi[..., 0])
         return P
 
-    def _fender(self, xs, P, zb, h):
+    def _fender(self, X, P, zb, h):
         """Lem blatníku (arches["fender"] mm): v pásu kolem oblouku podběhu (do poloměru R_vnější + lem) zůstane
         karoserie v plné šířce z půdorysu, dál plynule přejde do tvaru podle průřezů – kolo je shora zakryté.
-        Mění jen část průřezu nad bodem napojení na půdorys (šířku, ne výšku)."""
+        Mění jen část průřezu nad bodem napojení na půdorys (šířku, ne výšku). X = x bodů (nx, 1 nebo PROFILE_N)."""
         T = float(self.arches.get("fender", 0.0) or 0.0)
         arches = self.arch_params()
         if T <= 0 or not arches:
@@ -613,7 +987,7 @@ class Design:
         j = N_LOW - 1
         E = P[:, j:, 0]
         Z = zb[:, None] + P[:, j:, 1] * h[:, None]
-        X = np.asarray(xs, float)[:, None]
+        X = X[:, j:] if X.shape[1] > 1 else X
         w = np.zeros_like(E)
         for cx, cz, rin, rout, yt in arches:
             t = np.clip((np.hypot(X - cx, Z - cz) - (rout + T)) / FENDER_BLEND, 0.0, 1.0)
@@ -622,9 +996,16 @@ class Design:
         return P
 
     def to_world(self, x, prof):
-        """Normovaný průřez -> (y, z) pravé poloviny v místě x."""
-        b, zb, zt = float(self.bhalf(x)), float(self.zbot(x)), float(self.ztop(x))
+        """Normovaný průřez -> (y, z) pravé poloviny prstence s jmenovitou polohou x."""
+        xt, zt, xb, zb = (float(v) for v in self.ring_frame(x))
+        b = float(self.bhalf(x)) if xt == xb else self.bhalf(xb + np.clip(prof[:, 1], 0.0, 1.0) * (xt - xb))
         return np.column_stack([prof[:, 0] * b, zb + prof[:, 1] * max(zt - zb, 0.2)])
+
+    def from_world(self, x, y, z):
+        """Bod (y, z) na prstenci x -> (eta, zeta): opak to_world, ořezaný na meze průřezu."""
+        _xt, zt, _xb, zb = (float(v) for v in self.ring_frame(x))
+        eta = abs(float(y)) / float(self.bhalf(self.ring_x(x, z)))
+        return min(eta, ETA_MAX), min(max((float(z) - zb) / max(zt - zb, 1e-6), 0.0), ZETA_MAX)
 
     @staticmethod
     def ring(half):
@@ -640,9 +1021,20 @@ class Design:
         return self.to_world(x, self.profiles([x])[0])
 
     def station_half(self, i):
-        x = self.station_x(i)
-        prof = profile_samples(self.stations[i]["pts"], self.stations[i]["iw"])
-        return self.to_world(x, self._plate_corner([x], prof[None])[0])
+        """Pravá polovina tvaru průřezu i. Pamatuje se: při každém tažení ji kreslí Čelo i pás průřezů."""
+        half = self._halves.get(i)
+        if half is None:
+            x = self.station_x(i)
+            half = self._halves[i] = self.to_world(x, self._plate_corner([x], self.st_prof[i][None])[0])
+        return half
+
+    def station_name(self, i):
+        return section_name(self.stations, i)
+
+    def station_envelope(self, i):
+        """Největší průřez, který v místě i dovolí obrysy (šířka z půdorysu, výška z bočního obrysu), pravá polovina."""
+        side = [[1.0, z] for z in np.linspace(0.0, 1.0, 5)]
+        return self.to_world(self.station_x(i), np.array([[0.0, 0.0]] + side + [[0.0, 1.0]]))
 
     @property
     def plate_corner(self):
@@ -709,17 +1101,24 @@ class Design:
         if coarse:
             nx = 80
         s = np.linspace(0, 1, nx)
-        xs = self.xf + (self.xr - self.xf) * (1 - np.cos(np.pi * s)) / 2
+        x0, x1 = self.ring_range
+        xs = x0 + (x1 - x0) * (1 - np.cos(np.pi * s)) / 2
         extra = [self.station_x(i) for i in range(len(self.st_u))]
         k = 1 - np.cos(np.linspace(0, np.pi / 2, 14 if coarse else 28))       # hustě u špičky
         for a, b_ in self.end_zones():
-            extra.extend(a + (b_ - a) * k if a <= self.xf + 1e-6 else b_ - (b_ - a) * k)
+            extra.extend(a + (b_ - a) * k if a <= x0 + 1e-6 else b_ - (b_ - a) * k)
+        for (Z, _lam), u, sg in zip(self._tilt or [], (self._u0, self._u1), (1.0, -1.0)):
+            if Z > 0:                   # natáčení prstenců k šikmému konci
+                extra.extend(u + sg * np.linspace(0.0, Z, 10 if coarse else max(24, int(Z / 3.0))))
         for cx, cz, rin, rout, yt in self.arch_params():
-            extra.extend(np.linspace(cx - rout - 3, cx + rout + 3, 30 if coarse else 110))
+            n = 30 if coarse else 110
+            for a, b_ in self._ring_spans(cx - rout - 3, cx + rout + 3, cz + rout):
+                extra.extend(np.linspace(a, b_, int(round(n * np.clip((b_ - a) / (2 * rout + 6), 1.0, 2.0)))))
             if not coarse:              # svislé části obruby: hustší řezy (hrana podběhu bez zubů)
                 for a, b_ in ((cx - rout - 0.5, cx - rin + 0.5), (cx + rin - 0.5, cx + rout + 0.5)):
-                    extra.extend(np.linspace(a, b_, 24))
-        xs = np.sort(np.concatenate([xs, np.clip(extra, self.xf, self.xr)]))
+                    for c, d in self._ring_spans(a, b_, cz + 0.7 * rin):
+                        extra.extend(np.linspace(c, d, int(round(24 * np.clip((d - c) / (b_ - a), 1.0, 2.0)))))
+        xs = np.sort(np.concatenate([xs, np.clip(extra, x0, x1)]))
         keep = np.r_[True, np.diff(xs) > 0.12]
         keep[-1] = True
         xs = xs[keep]
@@ -727,29 +1126,62 @@ class Design:
             xs = np.delete(xs, -2)
         return xs
 
+    def _ring_spans(self, a, b, z):
+        """[(od, do)] jmenovitých poloh prstenců, které v pásu od spodku do výšky z procházejí úsekem x a–b. Mimo
+        natáčení je to a–b."""
+        if self._tilt is None:
+            return [(a, b)]
+        s = np.linspace(*self.ring_range, 1500)
+        lo, hi = self.ring_x(s, -1e3), self.ring_x(s, z)
+        m = np.nonzero((np.minimum(lo, hi) <= b) & (np.maximum(lo, hi) >= a))[0]
+        if not len(m):
+            return []
+        c, d = float(s[m[0]]), float(s[m[-1]])
+        return [(a, b)] if max(abs(c - a), abs(d - b)) < 0.5 else [(c, d)]
+
     def body_grid(self, xs=None, coarse=False, arches=True):
-        """Body karoserie jako mřížka (len(xs), R, 3) – prstence průřezů po délce (arches=False: bez podběhů)."""
+        """Body karoserie jako mřížka (len(xs), R, 3) – prstence průřezů po délce (arches=False: bez podběhů). xs jsou
+        jmenovité polohy prstenců (u šikmého konce jsou natočené); svislé řezy v daných x dává slice_grid."""
+        return self._rings(xs, coarse, arches)[0]
+
+    def _rings(self, xs=None, coarse=False, arches=True, fender=True):
+        """(mřížka jako body_grid, indexy hran v prstenci); fender=False: i bez lemu blatníku"""
         xs = self.mesh_xs(coarse=coarse) if xs is None else np.asarray(xs, float)
-        zt, zb, b = self.ztop(xs), self.zbot(xs), self.bhalf(xs)
-        h = np.maximum(zt - zb, 0.2)
-        prof = self._fender(xs, self.profiles(xs), zb, h)
+        xt, zt, xb, zb = self.ring_frame(xs)
+        h, b, tilt = np.maximum(zt - zb, 0.2), self.bhalf(xs), np.abs(xt - xb) > 1e-9
+
+        def place(P):
+            """x a pološířka z půdorysu v bodech průřezů P (u svislých prstenců stačí jedna hodnota na prstenec)."""
+            if not tilt.any():
+                return xs[:, None], b[:, None]
+            X, W = (np.repeat(v[:, None], P.shape[1], axis=1) for v in (xs, b))
+            X[tilt] = xb[tilt, None] + np.clip(P[tilt, :, 1], 0.0, 1.0) * (xt - xb)[tilt, None]
+            W[tilt] = self.bhalf(X[tilt])
+            return X, W
+        prof = self.profiles(xs)
+        if fender:
+            prof = self._fender(place(prof)[0], prof, zb, h)
+        crease = np.array(self.creases, int)
         if coarse:
-            keep = np.unique(np.r_[np.arange(0, PROFILE_N, 2), N_LOW - 1, PROFILE_N - 1])
-            prof = prof[:, keep]
-        prof = self._refine_arch_band(xs, prof, zb, h, b, 2 if coarse else 3)
-        half_y = prof[:, :, 0] * b[:, None]
+            keep = np.unique(np.r_[np.arange(0, PROFILE_N, 2), N_LOW - 1, PROFILE_N - 1, crease])
+            prof, crease = prof[:, keep], np.searchsorted(keep, crease)
+        prof, crease = self._refine_arch_band(*place(prof), prof, zb, h, 2 if coarse else 3, crease)
+        X, W = place(prof)
+        half_y = prof[:, :, 0] * W
         half_z = zb[:, None] + prof[:, :, 1] * h[:, None]
         left_y = -half_y[:, -2:0:-1]
         left_z = half_z[:, -2:0:-1]
         Y = np.hstack([half_y, left_y])
         Z = np.hstack([half_z, left_z])
-        X = np.repeat(xs[:, None], Y.shape[1], axis=1)
+        X = np.hstack([X, X[:, -2:0:-1]]) if X.shape[1] > 1 else np.repeat(X, Y.shape[1], axis=1)
+        m = prof.shape[1]
+        crease = sorted(set(crease.tolist()) | {2 * (m - 1) - c for c in crease.tolist() if 0 < c < m - 1})
         # zaoblení konců v půdorysu: bok se u čela / zádě stáhne dovnitř o δ (čtvrtkruh o poloměru r podle vodorovné
         # vzdálenosti od úsečky konce); zaoblení v boku dělají oblouky v obrysu (ztop / zbot)
         Y = self._plan_round(X, Y, Z)
         G = np.stack([X, Y, Z], axis=-1)
         if not arches:
-            return G
+            return G, crease
         # podběhy: přesný přechod (síť je v pásu oblouku zhuštěná, vyhlazování by hranu zubilo)
         G = self.apply_arches(G)
         # vyhlazení nesmí vrátit body do 2mm obálky kola: tvrdé omezení uvnitř r + mezera
@@ -758,34 +1190,101 @@ class Design:
             m = np.hypot(G[..., 0] - cx, G[..., 2] - cz) < rh
             ay = np.abs(G[..., 1])
             G[..., 1] = np.where(m & (ay > yt), np.sign(G[..., 1]) * yt, G[..., 1])
-        return G
+        return G, crease
 
-    def _refine_arch_band(self, xs, prof, zb, h, b, k):
+    def slice_grid(self, xs, arches=True):
+        """Svislé příčné řezy karoserií v místech xs jako mřížka (len(xs), R, 3). Mimo šikmé konce jsou to rovnou
+        prstence. U konce se řez skládá z bodů natočených prstenců ve stejném x; kde karoserie před x už skončila,
+        uzavře ho vodorovná úsečka v rovině konce."""
+        xs = np.atleast_1d(np.asarray(xs, float))
+        if self._tilt is None:
+            return self.body_grid(xs, arches=arches)
+        (Zf, _), (Zr, _) = self._tilt
+        L = self._u1 - self._u0
+        zones = [(self._u0, self._u1)] if max(Zf, Zr) > 0.99 * L else [z for z, on in (
+            ((self._u0, self._u0 + Zf), Zf > 0), ((self._u1 - Zr, self._u1), Zr > 0)) if on]
+        which = np.full(len(xs), -1)
+        for k, (a, b) in enumerate(zones):
+            which[(xs > a if a > self._u0 else xs > -np.inf) & (xs < b if b < self._u1 else xs < np.inf)] = k
+        if (which < 0).all():
+            return self.body_grid(xs, arches=arches)
+        dense = [np.linspace(a, b, int(np.clip((b - a) / 0.6, 40, 500))) for a, b in zones]
+        G = self.body_grid(np.concatenate([np.clip(xs, *self.ring_range)] + dense), arches=arches)
+        out, start = G[:len(xs)].copy(), len(xs)
+        for k, s in enumerate(dense):
+            D = G[start: start + len(s)]
+            start += len(s)
+            for i in np.nonzero(which == k)[0]:
+                out[i] = self._zone_slice(D, xs[i])
+        return out
+
+    @staticmethod
+    def _zone_slice(D, x):
+        """Svislý řez v x sloupci mřížky D (n, R, 3) natočených prstenců."""
+        X = D[:, :, 0]
+        n, R = X.shape
+        x = float(np.clip(x, X.min() + 1e-6, X.max() - 1e-6))
+        low, col = X < x, np.arange(R)
+
+        def cross(i, c):
+            """Body sloupců c mezi prstenci i a i + 1 ve svislé rovině x."""
+            P, Q = D[i, c], D[i + 1, c]
+            t = (x - P[:, 0]) / np.where(np.abs(Q[:, 0] - P[:, 0]) > 1e-9, Q[:, 0] - P[:, 0], np.inf)
+            return P + np.clip(t, 0.0, 1.0)[:, None] * (Q - P)
+        up, down = low[:-1] & ~low[1:], ~low[:-1] & low[1:]
+        out, gone = cross(np.argmax(up, axis=0), col), ~up.any(axis=0)
+        if gone.any() and not gone.all():
+            for f in np.nonzero(gone & ~np.roll(gone, 1))[0]:
+                # souvislý úsek m sloupců od f, které rovinou x neprocházejí: řez tu uzavírá konec karoserie
+                m = int(np.argmin(np.roll(gone, -f)))
+                front = not low[0, f]
+                ring, miss = (D[0], ~low[0]) if front else (D[-1], low[-1])
+                path = []
+                for start, step in ((f - 1, -1), (f + m, 1)):
+                    k = (start + step * np.arange(R - m)) % R             # od kraje úseku dovnitř řezu
+                    q = R - m if miss[k].all() else int(np.argmin(miss[k]))
+                    # oblouk zaoblení přesahuje rovinu konce: sloupec ji protíná podruhé
+                    part = cross(np.argmax(down[:, k[:q]], axis=0), k[:q])
+                    if q < R - m:                                         # obrys konce protíná rovinu x
+                        P, Q = ring[k[q]], ring[(k[q] - step) % R]
+                        w = np.clip((x - P[0]) / (Q[0] - P[0]), 0.0, 1.0) if abs(Q[0] - P[0]) > 1e-9 else 0.0
+                        part = np.vstack([part, P + w * (Q - P)])
+                    path.append(part)
+                    if q == R - m:
+                        break
+                path = np.vstack([path[0]] + [p[::-1] for p in path[1:]])
+                a = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(path, axis=0), axis=1))]
+                w = np.linspace(0.0, a[-1], m) if m > 1 else [0.5 * a[-1]]
+                out[(f + np.arange(m)) % R] = np.column_stack([np.interp(w, a, path[:, q]) for q in range(3)])
+        out[:, 0] = x
+        return out
+
+    def _refine_arch_band(self, X, W, prof, zb, h, k, crease):
         """Zhuštění průřezu (po obvodu) v pásu podběhů – hrana podběhu bez schodů.
-        Horní oblouk (téměř vodorovná hrana) k×, zbytek výšky podběhu 2×."""
+        Horní oblouk (téměř vodorovná hrana) k×, zbytek výšky podběhu 2×. X, W = x a pološířka z půdorysu v bodech
+        průřezů, crease = indexy hran; vrací (průřezy, indexy hran v nich)."""
         arches = self.arch_params()
         if not arches or k <= 1:
-            return prof
+            return prof, crease
         hz = zb[:, None] + prof[:, :, 1] * h[:, None]
-        hy = prof[:, :, 0] * b[:, None]
+        hy = prof[:, :, 0] * W
         fac = np.ones(prof.shape[1], int)
         for cx, cz, rin, rout, yt in arches:
-            xm = np.abs(xs - cx) < rout + 3
-            if not xm.any():
+            side = (np.abs(X - cx) < rout + 3) & (hy > yt - 1)
+            if not side.any():
                 continue
-            side = hy[xm] > yt - 1
-            whole = (side & (hz[xm] > cz - rout - 2) & (hz[xm] < cz + rout + 2)).any(axis=0)
-            top = (side & (hz[xm] > cz + 0.6 * rin) & (hz[xm] < cz + rout + 2)).any(axis=0)
+            whole = (side & (hz > cz - rout - 2) & (hz < cz + rout + 2)).any(axis=0)
+            top = (side & (hz > cz + 0.6 * rin) & (hz < cz + rout + 2)).any(axis=0)
             fac = np.maximum(fac, np.where(top, k, np.where(whole, min(k, 2), 1)))
         if fac.max() == 1:
-            return prof
+            return prof, crease
         # dělení intervalu i..i+1 podle většího z faktorů krajních bodů
         seg = np.maximum(fac[:-1], fac[1:])
         pos = np.concatenate([np.linspace(i, i + 1, n, endpoint=False) for i, n in enumerate(seg)]
                              + [[prof.shape[1] - 1]])
         j = np.clip(np.floor(pos).astype(int), 0, prof.shape[1] - 2)
         f = (pos - j)[None, :, None]
-        return prof[:, j] * (1 - f) + prof[:, j + 1] * f
+        return prof[:, j] * (1 - f) + prof[:, j + 1] * f, np.searchsorted(pos, crease)
 
     def _plan_round(self, X, Y, Z):
         """Zaoblení konců v půdorysu: prstence (nx, R) zúžené u konce o δ (čtvrtkruh o poloměru r) podle vodorovné
@@ -804,14 +1303,26 @@ class Design:
         return Y * np.clip((hw - delta) / hw, 0.04, 1.0)
 
     def body_mesh(self, xs=None, coarse=False):
-        G = self.body_grid(xs, coarse=coarse)
+        """Síť karoserie (body, plochy pro PyVista). Podél ostrých hran a na okraji čela a zádě jsou body dvakrát, aby
+        se plochy na obou stranách stínily každá zvlášť; kdo potřebuje uzavřenou síť, shodné body sloučí."""
+        G, crease = self._rings(xs, coarse=coarse)
         nx, R, _ = G.shape
         pts = G.reshape(-1, 3)
         idx = np.arange(R)
         nxt = (idx + 1) % R
         faces = []
+        if crease:
+            twin = np.arange(R)                                   # druhá kopie sloupců na hranách
+            twin[crease] = np.arange(len(crease))
+            dup = np.zeros(R, bool)
+            dup[crease] = True
+            pts = np.vstack([pts, G[:, crease].reshape(-1, 3)])
         for i in range(nx - 1):
             a, c = i * R, (i + 1) * R
+            if crease:                                            # plocha za hranou začíná jejími druhými body
+                a2, c2 = (np.where(dup, nx * R + q * len(crease) + twin, q * R + idx) for q in (i, i + 1))
+                faces.append(np.column_stack([np.full(R, 4), a2, a + nxt, c + nxt, c2]).ravel())
+                continue
             faces.append(np.column_stack([np.full(R, 4), a + idx, a + nxt, c + nxt, c + idx]).ravel())
         # čelo a záď: vlastní body (rovná plocha se stíní rovnoměrně) ze soustředných zmenšených prstenců –
         # krátké trojúhelníky místo dlouhého vějíře ze středu (řez kanálem přes ně vede hladce)
@@ -864,7 +1375,7 @@ class Design:
                 xs = np.linspace(max(cx - rout - 6, self.xf), min(cx + rout + 6, self.xr), n)
                 if len(xs) < 2 or xs[-1] <= xs[0]:
                     continue
-                G = self.body_grid(xs, arches=False)
+                G = self.slice_grid(xs, arches=False)
                 ay = np.abs(G[..., 1])
                 zin = np.where(ay > yt + 0.3, G[..., 2], -np.inf).max(axis=1)
                 zout = np.where(ay > self.bhalf(xs)[:, None] - 1.0, G[..., 2], -np.inf).max(axis=1)
@@ -872,6 +1383,98 @@ class Design:
                 out.append((xs, nan(zin), nan(zout), a))
             cache[n] = out
         return cache[n]
+
+    def tail(self):
+        """Jak strmě se karoserie k zádi zužuje: {"roof" | "side" | "bottom": (největší sklon plochy k ose auta [°],
+        x)} a "face": (sklon rovné plochy konce, 90 = svislá, x). Bere se zadní část auta od nejvyššího místa střechy
+        (nejméně 45 % délky) bez podběhů, lemu blatníku a zaoblení hrany zádě; rozhoduje sklon, který překročí desetina
+        obvodu dané plochy, a to v místě, kde mez (tail_max) překračuje nejvíc."""
+        if "_tail" in self.__dict__:
+            return self._tail
+        L = self._u1 - self._u0
+        sx, sz = self.silhouette_top(200)
+        x0 = min(max(float(sx[int(np.argmax(sz))]), self._u0 + 0.2 * L), self._u1 - 0.45 * L)
+        x1 = min(self.ring_range[1], self._u1 - self.round_reach(True))
+        G = self._rings(np.linspace(x0, max(x1, x0 + 5.0), 72), coarse=True, arches=False, fender=False)[0]
+        G = G[:, : G.shape[1] // 2 + 1]                         # pravá polovina, levá je stejná
+        around, along = np.diff(G, axis=1), np.diff(G, axis=0)
+        t, a = (around[1:] + around[:-1]) / 2, (along[:, 1:] + along[:, :-1]) / 2
+        n = np.cross(t, a)
+        ang = np.degrees(np.arcsin(np.clip(n[..., 0] / np.maximum(np.linalg.norm(n, axis=-1), 1e-12), -1.0, 1.0)))
+        width = np.linalg.norm(t, axis=-1)
+        X = (G[1:, 1:, 0] + G[:-1, :-1, 0]) / 2
+        ny, nz = np.abs(n[..., 1]), n[..., 2]
+        out = {}
+        for name, m in (("roof", nz > ny), ("bottom", -nz > ny), ("side", np.abs(nz) <= ny)):
+            w = np.where(m, width, 0.0)
+            order = np.argsort(-ang, axis=1)
+            share = np.cumsum(np.take_along_axis(w, order, 1), axis=1)
+            k = np.argmax(share >= np.maximum(0.1 * share[:, -1:], 1e-9), axis=1)[:, None]
+            top = np.take_along_axis(np.take_along_axis(ang, order, 1), k, 1)[:, 0]
+            top = np.where(share[:, -1] > 3.0, top, 0.0)       # plocha užší než 3 mm nerozhoduje
+            top = np.convolve(np.pad(top, 1, mode="edge"), [0.25, 0.5, 0.25], mode="valid")
+            i = int(np.argmax(top - self.tail_max(name, X.mean(axis=1))))
+            out[name] = (max(float(top[i]), 0.0), float(np.average(X[i], weights=w[i])) if w[i].any() else x0)
+        (xt, zt), (xb, zb) = self.top[-1], self._bot_knots[-1]
+        out["face"] = (float(np.degrees(np.arctan2(zt - zb, abs(xt - xb)))), float(self._u1))
+        self._tail = out
+        return out
+
+    def tail_max(self, part, x):
+        """Nejvíc o kolik stupňů se plocha part ("roof", "side", "bottom") smí v místě x zužovat, aby na ní proud
+        spolehlivě držel."""
+        wheel = max((w[0] + w[2] for w in self.wheels), default=-np.inf)              # konec zadního kola
+        return np.where((part == "side") & (np.asarray(x) > wheel), SIDE_MAX, TAIL_MAX)
+
+    def tail_guide(self, which, spare=0.0):
+        """Kudy by silueta střechy (which = "top"), spodek ("bottom") nebo půdorys ("plan") musely od místa, kde se
+        začnou k zádi zužovat víc, než proud udrží (tail_max zmenšené o spare stupňů), vést, aby na nich držel: (x od,
+        z od, x do, z do, největší sklon křivky [°]), v půdorysu y místo z. None, když strmější nejsou. Zaoblení hrany
+        zádě se nepočítá."""
+        if which == "plan":
+            end = float(self._u1)
+            x1 = end - (self.round_rear if self.round_rear >= ROUND_MIN else 0.0)
+            xs = np.linspace(self.xf, x1, 300)
+            z = self.bhalf(xs)
+        else:
+            end = float((self.top if which == "top" else self._bot_knots)[-1, 0])
+            arc, piece = self._arcs[which][1], self._pieces[which][1]
+            if arc is not None and self._tilt[1][0] > 0:
+                x1 = float(arc[0][0])
+            else:
+                x1 = float(piece[0, 0]) if piece is not None and self.round_rear >= ROUND_MIN else end
+            if which == "top":
+                xs, z = self.silhouette_top(200)
+            else:
+                xs = np.linspace(self.xf, x1, 600)
+                z = -self.zbot(xs)
+        m = xs <= x1 + 1e-6
+        x = np.linspace(max(float(xs[m][int(np.argmax(z[m]))]), self._u0 + 0.2 * (self._u1 - self._u0)), x1, 240)
+        if x[-1] - x[0] < 3.0:
+            return None
+        v = np.interp(x, xs, z)
+        slope = np.degrees(np.arctan(-np.gradient(v, x)))
+        steep = np.nonzero(slope > self.tail_max("side" if which == "plan" else "roof", x) - spare + 0.5)[0]
+        if not len(steep):
+            return None
+        a, b = float(x[steep[0]]), float(v[steep[0]])
+        sg, limit = -1.0 if which == "bottom" else 1.0, (SIDE_MAX if which == "plan" else TAIL_MAX) - spare
+        return a, sg * b, end, sg * (b - (end - a) * float(np.tan(np.radians(limit)))), float(slope.max())
+
+    def round_reach(self, rear):
+        """Jak daleko od konce karoserie sahá zaoblení jeho hrany [mm] (0 = ostrá hrana)."""
+        r, k = (self.round_rear, 1) if rear else (self.round_front, 0)
+        if r < ROUND_MIN:
+            return 0.0
+        end, reach = (self._u1 if rear else self._u0), r
+        tilted = self._tilt is not None and self._tilt[k][0] > 0
+        for which in ("top", "bottom"):
+            arc, piece = self._arcs[which][k], self._pieces[which][k]
+            if tilted and arc is not None:
+                reach = max(reach, abs(float(arc[0][-1] - arc[0][0])))
+            elif not tilted and piece is not None:
+                reach = max(reach, abs(end - float(piece[0, 0] if rear else piece[-1, 0])))
+        return reach
 
     def body_key(self):
         """Podpis tvaru karoserie (obrys, půdorys, průřezy, podběhy, kola) – pro paměť odvozených tvarů."""
@@ -889,9 +1492,14 @@ class Design:
         key = (self.body_key(), n)
         if key not in _SIL:
             xs = self.outline_xs(n)
-            prof = self.profiles(xs)
-            zt, zb = self.ztop(xs), self.zbot(xs)
-            zmax = zb + prof[:, :, 1].max(axis=1) * np.maximum(zt - zb, 0.2)
+            s = xs if self._tilt is None else np.unique(np.r_[xs, np.linspace(*self.ring_range, n)])
+            xt, zt, xb, zb = self.ring_frame(s)
+            top = self.profiles(s)[:, :, 1].max(axis=1)
+            zmax = zb + top * np.maximum(zt - zb, 0.2)
+            if self._tilt is not None:                # za horním rohem šikmého konce vede silueta po jeho ploše
+                q = np.maximum.accumulate(xb + np.minimum(top, 1.0) * (xt - xb))
+                a, b = int(xb[0] < q[0] - 1e-6), int(xb[-1] > q[-1] + 1e-6)
+                zmax = np.interp(xs, np.r_[xb[:a], q, xb[len(xb) - b:]], np.r_[zb[:a], zmax, zb[len(zb) - b:]])
             if len(_SIL) > 16:
                 _SIL.clear()
             _SIL[key] = (xs, zmax)
@@ -899,6 +1507,54 @@ class Design:
 
 
 _SIL = {}
+
+
+def gentle_tail(design):
+    """Pozvolný konec s ostrou hranou: upravená data etap {"side": …, "plan": …} (jen ty, které se mění). Body, které
+    u zádě klesají pod čáru tail_guide, se na ni zvednou, v půdorysu rozšíří a u spodku sníží, zaoblení hrany zádě
+    zmizí. Délka, příď, největší výška i šířka zůstanou. Rozhoduje sklon plochy (tail): v rozích průřezu se sklony
+    střechy a boků sčítají, mez pro obrysy se proto zpřísňuje, dokud to pomáhá."""
+    def fitted(spare):
+        data = dict(design.data, side=copy.deepcopy(design.data["side"]), plan=copy.deepcopy(design.data["plan"]))
+        data["side"]["round_rear"] = 0.0
+        curves = [(which, pts, sg, float(np.tan(np.radians(limit - spare))), max(sg * float(q[1]) for q in pts))
+                  for which, pts, sg, limit in (
+                      ("top", data["side"]["top"], 1.0, TAIL_MAX), ("plan", data["plan"]["pts"], 1.0, SIDE_MAX),
+                      ("bottom", data["side"]["bottom"], -1.0, TAIL_MAX))]
+        for _ in range(60):
+            d, moved = Design(data), False
+            for which, pts, sg, k, most in curves:
+                g = d.tail_guide(which, spare)
+                if g is None:
+                    continue
+                X = np.array([float(d.x_of(q[0])) if which == "plan" else float(q[0]) for q in pts])
+                late = np.nonzero(X > g[0] + 1e-6)[0]
+                want = g[1] - sg * k * (X - g[0])
+                have = np.interp(X, *d.silhouette_top(200)) if which == "top" else np.array([float(q[1]) for q in pts])
+                up = np.where(sg * (want - have) > 0.02, want - have, 0.0)
+                if len(late) and not up[late].any():            # strmý je jen kus křivky mezi body: zmírnit její tětivu
+                    i = late[0]
+                    dx = X[i] - X[max(i - 1, 0)]
+                    up[i] = sg * max((np.tan(np.radians(g[4])) - k) * dx / 1.5, 0.1)
+                for i in late:
+                    v = min(float(np.ceil(sg * (float(pts[i][1]) + up[i]) * 10 - 1e-6)) / 10, most)
+                    if up[i] and v > sg * float(pts[i][1]) + 1e-6:
+                        pts[i][1] = sg * v + 0.0
+                        moved = True
+            if not moved:
+                break
+        d = Design(data)
+        t = d.tail()
+        return max(t[part][0] - float(d.tail_max(part, t[part][1])) for part in ("roof", "side", "bottom")), data
+
+    best = None
+    for spare in (0.5, 2.0, 3.5, 5.0):
+        res = fitted(spare)
+        if best is None or res[0] < best[0] - 0.3:
+            best = res
+        if best[0] <= 0.5:
+            break
+    return {k: best[1][k] for k in ("side", "plan") if best[1][k] != design.data[k]}
 
 
 def deep(d):

@@ -6,19 +6,22 @@ import traceback
 
 import numpy as np
 
-from PySide6.QtCore import QEvent, QPoint, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QAction, QFontMetrics, QKeySequence
-from PySide6.QtWidgets import (QApplication, QButtonGroup, QFileDialog, QHBoxLayout, QInputDialog, QLabel, QMainWindow, QMenu,
-                               QMessageBox, QPushButton, QScrollArea, QSizePolicy, QSplitter, QStackedWidget, QToolButton, QVBoxLayout, QWidget)
+from PySide6.QtCore import QEvent, QPoint, QSize, Qt, QThread, QTimer, Signal
+from PySide6.QtGui import QAction, QColor, QFontMetrics, QIcon, QKeySequence, QPainter, QPixmap
+from PySide6.QtWidgets import (QApplication, QButtonGroup, QFileDialog, QHBoxLayout, QInputDialog, QLabel, QMainWindow,
+                               QMenu, QMessageBox, QPushButton, QScrollArea, QSplitter, QStackedWidget, QToolButton,
+                               QVBoxLayout, QWidget)
 
+from .car_panel import CarLeft, CarSetupPanel, CarStep, plural
 from .editor2d import Editor2D, ViewState
+from .exp_panel import ExperimentsPanel
 from .model import EDITABLE, STAGE_LABEL, Controller
-from . import rules
+from . import experiments, rules
 from .platform_step import load_platform
 from .theme import K
 from .viewport3d import PAINTS, Viewport3D
 from .widgets import (FUTURE, ChannelsPanel, ChannelStrip, HistoryView, LayersPanel, PlaceholderPage, PlanPanel, RulesPopup,
-                      SectionsPanel, SectionStrip, SidePanel, Toolbar, hline, icon_button, text_button, vsep)
+                      SectionsPanel, SectionStrip, SidePanel, Toolbar, hline, icon_button, segment, text_button, vsep)
 
 APP_NAME = "Aero Challenge Designer"
 APP_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -59,6 +62,19 @@ def section_header(text):
     lab.setFixedHeight(40)
     lab.setStyleSheet("color: %s; font-weight: 600; padding-left: 14px;" % K["muted"])
     return lab
+
+
+def dot_icon(color):
+    pm = QPixmap(14, 14)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor(color))
+    p.drawEllipse(1, 1, 12, 12)
+    p.end()
+    pm.setDevicePixelRatio(2)
+    return QIcon(pm)
 
 
 class MainWindow(QMainWindow):
@@ -135,7 +151,7 @@ class MainWindow(QMainWindow):
 
         m = mb.addMenu("Zobrazení")
         for key, label, sc in (("3d", "3D", "1"), ("side", "Bok", "2"), ("plan", "Půdorys", "3"), ("front", "Čelo", "4")):
-            act(m, label, lambda _=False, k=key: self.set_view(k), sc)
+            act(m, label, lambda _=False, k=key: self._view_key(k), sc)
         m.addSeparator()
         act(m, "Přizpůsobit pohled", self.fit_view, "F")
         self.a_split = act(m, "3D vedle 2D", lambda: self.set_split(not self.split3d), "Ctrl+3")
@@ -161,7 +177,9 @@ class MainWindow(QMainWindow):
         self.a_rule_hl.setCheckable(True)
         m.addSeparator()
         act(m, "Optimalizace CFD (připravujeme)", lambda: None, enabled=False)
-        act(m, "CFD chladicí soustavy…", self.show_cooling_cfd)
+        act(m, "CFD chlazení…", self.show_cooling_cfd)
+        act(m, "CFD celého auta – nová simulace", lambda: self.open_car_cfd("new"))
+        act(m, "CFD celého auta – vyhodnocení výsledků", lambda: self.open_car_cfd("results"))
 
         m = mb.addMenu("Nápověda")
         act(m, "Ovládání", self.show_controls, "F1")
@@ -173,12 +191,10 @@ class MainWindow(QMainWindow):
         self.plat_label.setFixedHeight(30)
 
         mb.setCornerWidget(self.plat_label, Qt.TopRightCorner)
-        from PySide6.QtGui import QIcon
         self.setWindowIcon(QIcon(self._logo_pixmap()))
 
     def _logo_pixmap(self):
         from PySide6.QtCore import QByteArray, QRectF
-        from PySide6.QtGui import QPainter, QPixmap
         from PySide6.QtSvg import QSvgRenderer
         svg = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M2 16c3-6 8-9 14-9 3 0 5 1 6 3v6z" fill="%s"/>'
                '<circle cx="7" cy="17" r="2.6" fill="%s" stroke="%s" stroke-width="1.6"/><circle cx="17" cy="17" r="2.6" fill="%s" stroke="%s" stroke-width="1.6"/></svg>'
@@ -238,7 +254,16 @@ class MainWindow(QMainWindow):
         lv.addWidget(section_header("Vrstvy"))
         self.layers = LayersPanel()
         lv.addWidget(self.layers)
-        body.addWidget(left)
+        # krok CFD má vlevo místo historie a vrstev výběr aut a připojení na Chronos
+        self.car = CarStep(self.ctrl, self)
+        self.car_mode, self.car_page = "new", "3d"       # záložka kroku CFD a stránka výsledků (car_results.PAGES)
+        self.res = self.scene = None                     # výsledky aut; vytvoří se při prvním otevření záložky
+        self.left_stack = QStackedWidget()
+        self.left_stack.setFixedWidth(280)
+        self.left_stack.addWidget(left)
+        self.car_left = CarLeft(self.car)
+        self.left_stack.addWidget(self.car_left)
+        body.addWidget(self.left_stack)
         body.addWidget(self._vline())
 
         # ---- střed
@@ -262,6 +287,7 @@ class MainWindow(QMainWindow):
         self.splitter.setStretchFactor(1, 2)
         self.center_stack.addWidget(self.splitter)
         cv.addWidget(self.center_stack, 1)
+        cv.addWidget(self._build_car_bar())
         self.strip = SectionStrip(self.ctrl, self.vs)
         cv.addWidget(self.strip)
         self.chan_strip = ChannelStrip(self.ctrl, self.vs)
@@ -277,8 +303,10 @@ class MainWindow(QMainWindow):
         self.p_plan = PlanPanel(self.ctrl, self.vs, self.editor)
         self.p_sec = SectionsPanel(self.ctrl, self.vs, self.editor)
         self.p_chan = ChannelsPanel(self.ctrl, self.vs, self.editor)
+        self.p_exp = ExperimentsPanel(self.ctrl, self.vs)
         self.p_future = {k: PlaceholderPage(STAGE_LABEL[k]) for k in FUTURE}
-        for w in (self.p_side, self.p_plan, self.p_sec, self.p_chan, *self.p_future.values()):
+        self.p_car = CarSetupPanel(self.car)
+        for w in (self.p_side, self.p_plan, self.p_sec, self.p_chan, self.p_exp, self.p_car, *self.p_future.values()):
             self.right.addWidget(w)
         body.addWidget(self.right)
 
@@ -300,9 +328,11 @@ class MainWindow(QMainWindow):
         self._msg_timer = QTimer(self, singleShot=True, timeout=lambda: self.msg_label.setText(""))
         self.node_label = QLabel("")
         sh.addWidget(self.node_label)
-        cl = QLabel("●  cluster nepřipojen")
-        cl.setStyleSheet("color: #56625A;")
-        sh.addWidget(cl)
+        self.cluster_label = QLabel("")
+        sh.addWidget(self.cluster_label)
+        self._cluster_timer = QTimer(self, interval=4000, timeout=self._update_cluster)
+        self._cluster_timer.start()
+        self._cluster_on = None
         v.addWidget(sb)
         self.setCentralWidget(root)
 
@@ -313,6 +343,40 @@ class MainWindow(QMainWindow):
         f.setFixedWidth(1)
         return f
 
+    def _build_car_bar(self):
+        """Dvě záložky kroku CFD vlevo dole pod 3D oknem."""
+        self.car_bar = QWidget()
+        self.car_bar.setObjectName("CarBar")
+        self.car_bar.setAttribute(Qt.WA_StyledBackground, True)
+        self.car_bar.setFixedHeight(31)
+        self.car_bar.setStyleSheet(
+            "#CarBar { background: %s; border-top: 1px solid %s; }"
+            "QPushButton { border: none; border-top: 2px solid transparent; border-right: 1px solid %s;"
+            " border-radius: 0; background: transparent; color: %s; padding: 0 14px 2px 14px; min-height: 26px; }"
+            "QPushButton:hover { color: %s; }"
+            "QPushButton:checked { background: %s; border-top-color: %s; color: %s; font-weight: 600; }"
+            % (K["panel"], K["line"], K["line"], K["muted"], K["text"], K["vp"], K["acc"], K["text"]))
+        h = QHBoxLayout(self.car_bar)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(0)
+        group, self.car_tabs = QButtonGroup(self.car_bar), {}
+        bold = self.font()
+        bold.setBold(True)
+        for key, label in (("new", "Nová simulace"), ("results", "Vyhodnocení výsledků")):
+            b = QPushButton(label)
+            b.setCheckable(True)
+            b.setCursor(Qt.PointingHandCursor)
+            b.setIconSize(QSize(7, 7))
+            b.setMinimumWidth(QFontMetrics(bold).horizontalAdvance(label) + 44)
+            b.clicked.connect(lambda _=False, k=key: self.set_car_mode(k))
+            group.addButton(b)
+            h.addWidget(b)
+            self.car_tabs[key] = b
+        h.addStretch(1)
+        self.car_tabs["new"].setChecked(True)
+        self.car_bar.hide()
+        return self.car_bar
+
     def _build_view_header(self):
         bar = QWidget()
         bar.setObjectName("ViewHeader")
@@ -321,30 +385,19 @@ class MainWindow(QMainWindow):
         h = QHBoxLayout(bar)
         h.setContentsMargins(12, 0, 12, 0)
         h.setSpacing(6)
-        seg = QWidget()
-        seg.setObjectName("SegGroup")
-        seg.setAttribute(Qt.WA_StyledBackground, True)
-        seg.setFixedHeight(34)
-        sl = QHBoxLayout(seg)
-        sl.setContentsMargins(3, 3, 3, 3)
-        sl.setSpacing(2)
-        self.view_group = QButtonGroup(self)
-        self.view_btns = {}
-        bold = self.font()
-        bold.setBold(True)
-        fm = QFontMetrics(bold)
-        for key, label in (("3d", "3D"), ("side", "Bok"), ("plan", "Půdorys"), ("front", "Čelo")):
-            b = QPushButton(label)
-            b.setProperty("seg", True)
-            b.setCheckable(True)
-            b.setCursor(Qt.PointingHandCursor)
-            b.setMinimumWidth(fm.horizontalAdvance(label) + 26)       # zvýrazněný popisek se nesmí oříznout
-            b.clicked.connect(lambda _=False, k=key: self.set_view(k))
-            self.view_group.addButton(b)
-            self.view_btns[key] = b
-            sl.addWidget(b)
-        seg.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
-        h.addWidget(seg)
+        self.view_seg, self.view_btns = segment(
+            (("3d", "3D", ""), ("side", "Bok", ""), ("plan", "Půdorys", ""), ("front", "Čelo", "")), self.set_view,
+            self.font())
+        h.addWidget(self.view_seg)
+        # krok CFD: jen 3D, místo pohledů se volí stránka výsledků a záběr
+        from .car_results import PAGES
+        self.page_seg, self.page_btns = segment(PAGES, self.set_car_page, self.font())
+        self.frame_seg, self.frame_btns = segment(
+            (("auto", "Auto", "Záběr na auto"), ("tunel", "Tunel", "Záběr na celou měřicí část")),
+            lambda k: self.view3d.set_tunnel_frame(k), self.font())
+        for seg in (self.page_seg, self.frame_seg):
+            seg.hide()
+            h.addWidget(seg)
         h.addStretch(1)
         self.btn_split = icon_button("split", "3D vedle 2D (Ctrl+3)")
         self.btn_split.setCheckable(True)
@@ -480,6 +533,16 @@ class MainWindow(QMainWindow):
         tam, kde se heatbox umisťuje (zkratky E a R fungují dál)."""
         self.hdr_stage_ok[self.btn_mesh] = stage in ("side", "plan", "sections")
         self.hdr_stage_ok[self.btn_rot] = stage in ("side", "plan", "channels")
+        cfd = stage == "cfd"
+        results = cfd and self.car_mode == "results"
+        for b in (self.btn_opaque, self.btn_render):         # ve výsledcích není vidět auto z projektu
+            self.hdr_stage_ok[b] = not results
+        self.view_seg.setVisible(not cfd)
+        self.page_seg.setVisible(results)
+        self.frame_seg.setVisible(cfd and (not results or self.car_page == "3d"))
+        self.btn_fit.setEnabled(not results or self.car_page == "3d")
+        for b in (self.btn_ghost, self.btn_split):
+            b.setVisible(not cfd)
         self._fit_header()
 
     def eventFilter(self, obj, ev):
@@ -562,12 +625,27 @@ class MainWindow(QMainWindow):
         self.p_chan.pickRequested.connect(self.start_channel_pick)
         self.p_chan.pickCancelled.connect(lambda: self._end_pick("Výběr zrušen."))
         self.view3d.picked.connect(self._channel_picked)
+        self.p_exp.pickRequested.connect(self.start_vane_pick)
+        self.p_exp.pickCancelled.connect(lambda: self._end_pick("Výběr zrušen."))
+        self.view3d.expReady.connect(self._exp_ready)
+        self.view3d.rowPicked.connect(lambda i: self.vs.set(vg=i))
+        self.view3d.rowMoved.connect(self.p_exp.move_to)
+        self.view3d.rowDelete.connect(lambda: self.p_exp.remove())
         self.rules_popup = RulesPopup(self)
         self._rules_timer = QTimer(self, singleShot=True, interval=450, timeout=self.run_rules_async)
         self._rules_gen = 0
         self._rulesDone.connect(self._rules_ready)
         tb.rules_btn.clicked.connect(self.show_rules)
         tb.cfd_btn.clicked.connect(self.show_cooling_cfd)
+        self.car.shownChanged.connect(self._design_changed)
+        self.car.shownChanged.connect(self._rules_timer.start)
+        self.car.carsChanged.connect(self._node_text)
+        self.car.setupChanged.connect(self._update_tunnel)
+        self.car.connChanged.connect(self._update_cluster)
+        self.car.batchesChanged.connect(self._car_dot)
+        self.car_left.tests.opened.connect(self.open_car_batch)
+        self.p_car.rulesRequested.connect(self.show_rules)
+        self._update_cluster()
         self.rules_popup.ruleClicked.connect(self._rule_clicked)
         self.rules_popup.highlightToggled.connect(self.set_rule_highlight)
         c.designChanged.connect(self._rules_timer.start)
@@ -603,7 +681,7 @@ class MainWindow(QMainWindow):
 
     def _platform_loaded(self, plat):
         self.ctrl.set_platform(plat)
-        self.center_stack.setCurrentIndex(1)
+        self.center_stack.setCurrentWidget(self.splitter)
         if self._after_load:
             fn, self._after_load = self._after_load, None
             fn()
@@ -614,7 +692,8 @@ class MainWindow(QMainWindow):
         self.loading.setText("Platformu se nepodařilo načíst.")
         QMessageBox.critical(self, APP_NAME, "Platformu se nepodařilo načíst:\n%s" % msg)
         if self.ctrl.platform is not None:
-            self.center_stack.setCurrentIndex(1)
+            self.center_stack.setCurrentWidget(self.splitter)
+            self._car_layout()
 
     def _platform_changed(self):
         plat = self.ctrl.platform
@@ -628,6 +707,28 @@ class MainWindow(QMainWindow):
         self.plat_label.setFixedWidth(self.plat_label.sizeHint().width() + 8)
         self.menuBar().adjustSize()
         self.menuBar().updateGeometry()
+        self._update_tunnel()
+        if self.scene is not None:
+            self.scene.rebuild()                      # změna platformy smaže ze 3D i výsledky
+
+    def _update_tunnel(self):
+        """Tunel ve 3D podle nastavení (mezera pod koly, poloha auta); u výsledků ho kreslí scéna podle výpočtu."""
+        plat = self.ctrl.platform
+        if plat is None or self.view3d.results_mode:
+            return
+        from . import car_cfd
+        self.view3d.set_tunnel(car_cfd.tunnel_box(self.car.setup(), plat), car_cfd.sensor_x(plat), plat.z_bottom)
+
+    def _update_cluster(self):
+        from .cfd_send import connection
+        c = connection()
+        if (c is not None) != self._cluster_on:
+            lost = self._cluster_on and c is None
+            self._cluster_on = c is not None
+            self.cluster_label.setText("●  Chronos připojen" if c is not None else "●  Chronos nepřipojen")
+            self.cluster_label.setStyleSheet("color: %s;" % (K["acc"] if c is not None else K["disabled"]))
+            if lost or c is not None:                     # změna mimo panel (spojení spadlo, okno CFD chlazení)
+                self.car.connChanged.emit()
 
     def change_platform(self):
         start = os.path.dirname(self.ctrl.platform.path) if self.ctrl.platform else APP_DIR
@@ -641,15 +742,24 @@ class MainWindow(QMainWindow):
             return
         changed = stage != self.vs.stage
         self.vs.stage = stage
-        if self._pick is not None and stage != "channels":
+        if self._pick is not None and stage != ("experiments" if self._pick["what"] == "vg" else "channels"):
             self._end_pick(None)
-        page = ({"side": self.p_side, "plan": self.p_plan, "sections": self.p_sec, "channels": self.p_chan}.get(stage)
-                or self.p_future.get(stage))
+        cfd = stage == "cfd"
+        if not cfd:
+            self._car_layout()                        # výsledky ze 3D schovat dřív, než se vrátí auto z projektu
+        if cfd != self.view3d.tunnel_mode:
+            self._cfd_view(cfd)
+        self.left_stack.setCurrentIndex(1 if cfd else 0)
+        page = ({"side": self.p_side, "plan": self.p_plan, "sections": self.p_sec, "channels": self.p_chan,
+                 "experiments": self.p_exp, "cfd": self.p_car}.get(stage) or self.p_future.get(stage))
         self.right.setCurrentWidget(page)
         self.strip.setVisible(stage == "sections")
         self.chan_strip.setVisible(stage == "channels")
         self.toolbar.cfd_btn.setVisible(stage == "channels")
+        self.toolbar.fit()
         self._header_for_stage(stage)
+        if cfd:
+            self._car_layout()
         if changed:
             self._update_rule_marks()                 # kolize kanálů se ukazují jen v kroku Kanály
         if changed or force:
@@ -660,8 +770,143 @@ class MainWindow(QMainWindow):
             self.set_view(default[0])
         self._history_changed()
         self.vs.changed.emit()
+        if cfd or changed:
+            self._rules_timer.start()                 # pravidla platí pro auto, které je právě vidět
+
+    def _cfd_view(self, on):
+        """Vstup do kroku CFD a návrat: 3D s tunelem, úpravy tvaru vypnuté; po návratu stejný záběr jako předtím."""
+        if on:
+            if self.view3d.edit_mode:
+                self.set_mesh_edit(False)
+            if self.view3d.rotate_mode:
+                self.set_rotate_mode(False)
+            self._camera = self.view3d.camera_state() if self.view3d._has_camera else None
+            self.frame_btns["auto"].setChecked(True)
+            self.view3d.tunnel_frame = "auto"
+            self._update_tunnel()
+        self.car.set_active(on)
+        self.view3d.set_tunnel_mode(on)
+        if on:
+            self.view3d.reset_camera()
+        elif getattr(self, "_camera", None) is not None:
+            self.view3d.restore_camera(self._camera)
+
+    # ---- záložky kroku CFD: Nová simulace a Vyhodnocení výsledků
+    def open_car_cfd(self, mode):
+        if self.ctrl.platform is not None:
+            if self.vs.stage != "cfd":
+                self.set_stage("cfd")
+            self.set_car_mode(mode)
+
+    def set_car_mode(self, mode):
+        """Záložka kroku CFD: "new" = Nová simulace, "results" = Vyhodnocení výsledků."""
+        if mode == "results" and self.res is None:
+            self._make_results()
+        self.car_mode = mode
+        self.car_tabs[mode].setChecked(True)
+        self._header_for_stage(self.vs.stage)
+        self._car_layout()
+
+    def open_car_batch(self, bid, slug=""):
+        """Podrobnosti dávky, testu nebo studie v záložce Vyhodnocení výsledků; slug = který výpočet přitom vybrat."""
+        self.car_page = "batch"                  # rovnou tahle stránka, ať se zbytečně nenačítá 3D předchozího auta
+        self.open_car_cfd("results")
+        self.res.show_batch(bid, slug)
+        self.set_car_page("batch")
+
+    def _make_results(self):
+        from .car_results import BatchBox, Pages, ResultPanel, Results
+        from .car_scene import CarScene
+        self.res = Results(self.car, self)
+        self.car_left.pages.addWidget(BatchBox(self.res))
+        self.p_res = ResultPanel(self.res)
+        self.right.addWidget(self.p_res)
+        self.car_pages = Pages(self.res)
+        self.center_stack.addWidget(self.car_pages)
+        self.scene = CarScene(self.view3d, self.res, self.p_res, self)
+        self.res.pageRequested.connect(self.set_car_page)
+        self.res.listChanged.connect(self._car_pages_state)
+        self.res.shownChanged.connect(self._node_text)
+
+    def set_car_page(self, key):
+        """Stránka výsledků: 3D, nebo místo něj grafy, tabulky a řezy (car_results.PAGES)."""
+        self.car_page = key
+        self.page_btns[key].setChecked(True)
+        self._header_for_stage(self.vs.stage)
+        self._car_layout()
+
+    def _car_pages_state(self):
+        """Stránky s grafy jdou otevřít, až když je co ukázat."""
+        ready = any(c["ready"] for g in self.res.groups for c in g["cars"])
+        for key, b in self.page_btns.items():
+            b.setEnabled(key == "3d" or (bool(self.res.groups) if key == "batch" else ready))
+        if not self.page_btns[self.car_page].isEnabled():
+            self.set_car_page("3d")
+
+    def _car_layout(self):
+        """Sloupce, střed okna a 3D podle záložky kroku CFD; mimo tento krok výsledky vypne."""
+        cfd = self.vs.stage == "cfd"
+        on = cfd and self.car_mode == "results"
+        self.car_bar.setVisible(cfd)
+        if self.res is not None:
+            changed = on != self.res.active
+            if on and changed and self.view3d.render_mode:
+                self.set_render(False)
+                self._render_back = True
+            if changed:
+                self.res.set_active(on)
+            page = self.car_page if on else "3d"
+            if self.ctrl.platform is not None:
+                if page != "3d":
+                    self.car_pages.show_page(page)
+                self.center_stack.setCurrentWidget(self.splitter if page == "3d" else self.car_pages)
+            self.car_left.pages.setCurrentIndex(1 if on else 0)
+            if cfd:
+                self.right.setCurrentWidget(self.p_res if on else self.p_car)
+            self.p_res.set_page(page)
+            self.scene.set_shown(on, on and page == "3d")
+            if changed and not on:
+                self._update_tunnel()
+                self._design_changed()                       # během výsledků se auto z projektu nepřekreslovalo
+                if getattr(self, "_render_back", False):
+                    self._render_back = False
+                    self.set_render(True)
+        self._car_dot()
+        self._node_text()
+
+    def _car_dot(self):
+        """Tečka na záložce s výsledky: dávka se počítá, nebo hotové výsledky čekají na stažení."""
+        if self.vs.stage != "cfd":
+            return
+        from .car_results import tab_state
+        level, text = tab_state()
+        b = self.car_tabs["results"]
+        b.setIcon(dot_icon(K["chan"] if level == "run" else K["acc"]) if level != "none" else QIcon())
+        b.setToolTip(text)
+
+    def _results_shown(self, what=""):
+        """Ve výsledcích není vidět auto z projektu, jeho zobrazení a export se tam proto nemění."""
+        if self.vs.stage != "cfd" or self.car_mode != "results":
+            return False
+        self.flash("%s v záložce Nová simulace." % what)
+        return True
+
+    def _view_key(self, mode):
+        if mode == "3d" and self.vs.stage == "cfd" and self.car_mode == "results":
+            self.set_car_page("3d")
+        else:
+            self.set_view(mode)
+
+    def _only_3d(self):
+        """V kroku CFD jsou zkratky 2D pohledů a úprav tvaru vypnuté (je tam jen 3D)."""
+        if self.vs.stage != "cfd":
+            return False
+        self.flash("V kroku CFD je jen 3D pohled.")
+        return True
 
     def set_view(self, mode):
+        if mode != "3d" and self._only_3d():
+            return
         self.view_mode = mode
         self.view_btns[mode].setChecked(True)
         if mode == "3d":
@@ -681,6 +926,8 @@ class MainWindow(QMainWindow):
         self.editor.setFocus()
 
     def set_split(self, on):
+        if self._only_3d():
+            return
         self.split3d = bool(on)
         self.set_view(self.view_mode if self.view_mode != "3d" else "side")
 
@@ -718,7 +965,20 @@ class MainWindow(QMainWindow):
         self.a_save_step.setEnabled(dr)
         self.a_overwrite.setEnabled(dr and cur["parent"] is not None)
         self.a_discard.setEnabled(dr)
-        self.node_label.setText("%s · %s%s" % (self.ctrl.model["name"], cur["title"], " · neuloženo" if dr else ""))
+        self._node_text()
+
+    def _node_text(self):
+        cur, dr = self.ctrl.current, self.ctrl.has_draft()
+        c = self.car.car() if self.car.active else None
+        if self.res is not None and self.res.active:
+            e = self.res.ent()
+            c = {"label": "%s · %s" % (e["entry"]["label"], e["title"])} if e else c
+        self.node_label.setText(c["label"] if c is not None else "%s · %s%s" % (
+            self.ctrl.model["name"], cur["title"], " · neuloženo" if dr else ""))
+
+    def _shown_design(self):
+        """Návrh, který je vidět: v kroku CFD vybrané auto, jinak rozpracovaný stav projektu."""
+        return self.car.design() if self.car.active else self.ctrl.design()
 
     def _design_changed(self):
         if self.ctrl.platform is None:
@@ -727,13 +987,21 @@ class MainWindow(QMainWindow):
         n = len(d.st_u)
         if n and self.vs.station >= n:
             self.vs.station = n - 1
-        self.view3d.update_design(d, self.vs.station)
+        if not self.view3d.results_mode:
+            self.view3d.update_design(self.car.design() if self.car.active else d,
+                                      -1 if self.car.active else self.vs.station)
         self.p_side.refresh(d)
         self.p_plan.refresh(d)
         self.p_sec.refresh(d)
         if d.channels and self.vs.ch >= len(d.channels):
             self.vs.ch = len(d.channels) - 1
         self.p_chan.refresh(d)
+        self.p_exp.refresh(d)
+
+    def _exp_ready(self):
+        """Vířiče a clona jsou spočítané: rozměry do panelu, lamely do 2D pohledů."""
+        self.p_exp.refresh(self.ctrl.design())
+        self.editor.update()
 
     def _collision_blocked(self):
         """Kolize omezila posun / otočení dílu: pole v panelech ukážou skutečnou polohu."""
@@ -816,10 +1084,14 @@ class MainWindow(QMainWindow):
         self.ctrl.blueprints_changed()
 
     def set_opaque(self, on):
+        if self._results_shown("Neprůhledný model je"):
+            return
         self.btn_opaque.setChecked(bool(on))
         self.view3d.set_opaque(on)
 
     def set_mesh_edit(self, on):
+        if on and self._only_3d():
+            return
         self.btn_mesh.setChecked(bool(on))
         if on:
             if self.view3d.render_mode:
@@ -832,7 +1104,7 @@ class MainWindow(QMainWindow):
 
     # ---- otáčení heatboxu
     def set_rotate_mode(self, on):
-        if self.ctrl.platform is None:
+        if self.ctrl.platform is None or (on and self._only_3d()):
             on = False
         self.btn_rot.setChecked(bool(on))
         if on:
@@ -884,7 +1156,7 @@ class MainWindow(QMainWindow):
         return m
 
     def _part_context(self, cat, pos):
-        if cat != "heatbox" or self.ctrl.platform is None:
+        if cat != "heatbox" or self.ctrl.platform is None or self.vs.stage == "cfd":
             return
         self._heatbox_menu(QMenu(self)).exec(pos)
 
@@ -920,6 +1192,8 @@ class MainWindow(QMainWindow):
             self.ctrl.rotate_part([sp.value() for sp in spins])
 
     def set_render(self, on):
+        if on and self._results_shown("Vizualizace je"):
+            return
         self.btn_render.setChecked(bool(on))
         if on and not self.view3d.isVisible():
             self.set_view("3d")
@@ -946,6 +1220,19 @@ class MainWindow(QMainWindow):
         self.view3d.set_pick_mode("b" if what == "b" else "a")
         self._pick_hint()
 
+    def start_vane_pick(self):
+        """Klik ve 3D na místo nové řady vířičů."""
+        if self.ctrl.platform is None:
+            return
+        if self.view3d.render_mode:
+            self.set_render(False)
+        if not self.view3d.isVisible():
+            self.set_view("3d")
+        self._pick = {"what": "vg", "a": None}
+        self.view3d.set_pick_mode("vg")
+        self.p_exp.set_picking(True)
+        self.flash("Klikněte ve 3D na místo, kam řada vířičů přijde. Esc = zrušit.")
+
     def _pick_hint(self):
         what = self._pick["what"]
         if what == "b" or (what == "new" and self._pick["a"] is not None):
@@ -960,6 +1247,7 @@ class MainWindow(QMainWindow):
         self._pick = None
         self.view3d.set_pick_mode(None)
         self.p_chan.set_picking(None)
+        self.p_exp.set_picking(None)
         if msg:
             self.flash(msg)
 
@@ -971,6 +1259,10 @@ class MainWindow(QMainWindow):
             self._end_pick("Výběr zrušen.")
             return
         what = self._pick["what"]
+        if what == "vg":
+            self._end_pick("Řadu jde přetáhnout myší, klávesa Delete ji smaže.")
+            self.p_exp.add_at(tgt["p"])
+            return
         if what == "new" and self._pick["a"] is None:
             self._pick["a"] = tgt
             self.view3d.set_pick_mode("b")
@@ -1026,7 +1318,7 @@ class MainWindow(QMainWindow):
         self._rules_running = True
         self._rules_pending = False
         self._rules_gen += 1
-        gen, design, plat = self._rules_gen, self.ctrl.design(), self.ctrl.platform
+        gen, design, plat = self._rules_gen, self._shown_design(), self.ctrl.platform
         design.channels            # vyhodnotit kanály v hlavním vlákně
 
         def work():
@@ -1051,6 +1343,7 @@ class MainWindow(QMainWindow):
             self.toolbar.set_rules_state("", 0, 0)
             return
         self.rule_results = res
+        self.p_car.set_rules(res)
         self.toolbar.set_rules_state(*rules.summary(res))
         if self.rules_popup.isVisible():
             self.rules_popup.set_results(self.rule_results, self.rule_focus, self.rule_highlight)
@@ -1069,12 +1362,13 @@ class MainWindow(QMainWindow):
             return
         self._rules_gen += 1
         try:
-            self.rule_results = rules.check(self.ctrl.design(), self.ctrl.platform)
+            self.rule_results = rules.check(self._shown_design(), self.ctrl.platform)
         except Exception:  # noqa: BLE001 – kontrola nesmí shodit editor
             traceback.print_exc()
             self.rule_results = []
             self.toolbar.set_rules_state("", 0, 0)
             return
+        self.p_car.set_rules(self.rule_results)
         self.toolbar.set_rules_state(*rules.summary(self.rule_results))
         if self.rules_popup.isVisible():
             self.rules_popup.set_results(self.rule_results, self.rule_focus, self.rule_highlight)
@@ -1112,10 +1406,11 @@ class MainWindow(QMainWindow):
             for r in self.rule_results:
                 if r.status != "ok" and (self.rule_focus is None or r.key == self.rule_focus):
                     marks.append((r.points, r.status))
-        elif self.vs.stage == "channels":
-            # v kroku Kanály vždy ukázat, kde kanál prochází interiérem nebo heatboxem (i bez zvýraznění pravidel)
+        elif self.vs.stage in ("channels", "experiments"):
+            # vždy ukázat, kde kanál nebo clona prochází interiérem nebo heatboxem (i bez zvýraznění pravidel)
+            key = "kanaly" if self.vs.stage == "channels" else "clona"
             for r in self.rule_results:
-                if r.key == "kanaly" and r.status == "fail" and r.points is not None and len(r.points):
+                if r.key == key and r.status == "fail" and r.points is not None and len(r.points):
                     marks.append((r.points, "fail"))
         self.a_rule_hl.setChecked(self.rule_highlight)
         self.vs.marks = marks
@@ -1191,7 +1486,7 @@ class MainWindow(QMainWindow):
     def new_project(self):
         if self._confirm_discard():
             self.ctrl.new_project()
-            self.vs.set(side_sel=None, plan_sel=None, station=3)
+            self.vs.set(side_sel=None, plan_sel=None, station=4)
             self.set_stage("side", force=True)
             self._update_title()
 
@@ -1276,12 +1571,15 @@ class MainWindow(QMainWindow):
         from .cooling_dialog import CoolingCfdDialog
         dlg = CoolingCfdDialog(self.ctrl, self)
         dlg.exec()
+        self._update_cluster()
 
     def export_stl(self):
         """Karoserie (s vyříznutými kanály) jako uzavřená síť do STL. Řez a sešití běží na pozadí."""
-        if self.ctrl.platform is None or self._export_dlg is not None:
+        if self.ctrl.platform is None or self._export_dlg is not None or self._results_shown("Export karoserie je"):
             return
-        name = "%s_%s.stl" % (self.ctrl.model["name"].replace(" ", "_"), self.ctrl.current["title"].replace(" ", "_"))
+        c = self.car.car() if self.car.active else None      # v kroku CFD se exportuje auto, které je vidět
+        names = (c["model"], c["title"]) if c is not None else (self.ctrl.model["name"], self.ctrl.current["title"])
+        name = "%s_%s.stl" % tuple(n.replace(" ", "_") for n in names)
         path, _ = QFileDialog.getSaveFileName(self, "Exportovat karoserii", os.path.join(APP_DIR, name), "STL (*.stl)")
         if not path:
             return
@@ -1289,10 +1587,10 @@ class MainWindow(QMainWindow):
         import pyvista as pv
         from PySide6.QtWidgets import QProgressDialog
         from . import cut
-        d = self.ctrl.design()
+        d = self._shown_design()
         pts, faces = d.body_mesh()
         body = pv.PolyData(pts, faces).triangulate()
-        n_ch = sum(c is not None for c in d.channels)
+        n_ch = sum(c is not None for c in d.channels) + experiments.data_of(d.data.get("experiments"))["curtain"]["on"]
         state = {"cancel": False}
         dlg = QProgressDialog("Vyřezávám kanály a sešívám síť karoserie…" if n_ch else "Připravuji síť karoserie…",
                               "Zrušit", 0, 0, self)
@@ -1306,7 +1604,7 @@ class MainWindow(QMainWindow):
 
         def work():
             try:
-                res = cut.closed_body(d, body, d.channels, cancel=lambda: state["cancel"])
+                res = cut.closed_body(d, body, d.tubes, cancel=lambda: state["cancel"])
             except cut.Cancelled:
                 res = None
             except Exception as e:  # noqa: BLE001
@@ -1336,6 +1634,11 @@ class MainWindow(QMainWindow):
         msg = "Karoserie uložena do:\n%s" % path
         if info.get("channels"):
             msg += "\n\nKanály jsou z karoserie vyříznuté."
+        done, want = info.get("vanes") or (0, 0)
+        if want:
+            msg += "\n\nVířiče jsou součástí karoserie (%s)." % plural(done, "lamela", "lamely", "lamel") + (
+                " Do sítě se nepodařilo přidat %s, posuňte jejich řadu." % plural(
+                    want - done, "lamelu", "lamely", "lamel") if done < want else "")
         if info["open"] or info["nonmanifold"]:
             QMessageBox.warning(self, APP_NAME, msg + (
                 "\n\nSíť se ale nepodařilo úplně uzavřít (%d volných hran, %d hran s víc než dvěma plochami). "
@@ -1358,7 +1661,13 @@ class MainWindow(QMainWindow):
             "• tažení interiéru nebo heatboxu – posun dílu\n\n"
             "Čelo: průřez je volná křivka. Zelené čtverečky (napojení na boční obrys) jsou pevné, "
             "tyrkysový kosočtverec (napojení na půdorys) se posouvá jen svisle. Body nad 100 % výšky "
-            "vystoupí nad boční obrys (např. blatníky).\n\n"
+            "vystoupí nad boční obrys (např. blatníky). Pravé tlačítko na bodu nebo na čáře: ostrá hrana a ostré "
+            "spojení bodů (rovná úsečka), stejně i v panelu vpravo. Pás pod pohledem začíná průřezem přídě a končí "
+            "průřezem zádě.\n\n"
+            "Odtržení proudu: panel průřezu zádě ukazuje, jestli je hrana zádě ostrá a jestli se k ní karoserie "
+            "zužuje nejvýš o 12°, na bocích za kolem o 10° – tak má proud vydržet až na konec a odtrhnout se vždy na "
+            "stejném místě. Kde je sklon větší, vede v Boku a Půdorysu čárkovaná čára, za kterou by tvar neměl "
+            "klesnout; tlačítko Pozvolný ostrý konec ho na ni upraví.\n\n"
             "Historie: úpravy se dělají v rozpracovaném stavu. Uložit krok (Ctrl+Enter) přidá krok do historie – "
             "pokud vybraný krok už má pokračování, vznikne odbočka. Přepsat zapíše změnu do vybraného kroku "
             "a promítne ji do všech navazujících.\n\n"
@@ -1370,8 +1679,18 @@ class MainWindow(QMainWindow):
             "Kanály se z karoserie ve 3D i v exportu STL vyřezávají. Volný konec může mít typ otvoru: výřez, "
             "sací hrdlo se stěnou (část nad karoserií je součástí karoserie, jako sání F-16) nebo NACA – "
             "zapuštěná rampa, z jejíhož hrdla vede kanál.\n\n"
-            "CFD chladicí soustavy (tlačítko v horní liště na záložce Kanály): Nastavení – návrhy s kanály do dávky, "
-            "rychlosti, Cp0 vstupu a tlak každého výstupu (výběr kliknutím ve 3D); Odeslání – připojení na Chronos "
+            "Experimenty: vířiče drží proud na strmé zádi. Přidat řadu = klik ve 3D kamkoli na karoserii, řada jde pak "
+            "přetáhnout myší a smazat klávesou Delete. Navrhnout ji umístí na střechu před strmou záď. Velikost lamel "
+            "se spočítá z tloušťky mezní vrstvy. Vzduchové clony vedou vzduch z rohu přídě štěrbinou podél předních "
+            "kol.\n\n"
+            "CFD (krok v horní liště): celé auto v tunelu včetně chladicí soustavy. Dole pod 3D jsou dvě záložky. "
+            "Nová simulace: vlevo zaškrtni auta z otevřeného projektu (klik na řádek ukáže auto ve 3D) a připoj se "
+            "na Chronos, vpravo nastav výpočet a dávku odešli. Vyhodnocení výsledků: vlevo dávky, jejich stažení, "
+            "zastavení a dopočítání; ve 3D tlak na autě, řezy a proudnice (co se kreslí, se volí vpravo), nahoře "
+            "se místo 3D přepne srovnání aut, průběh výpočtu, řezy se sítí, kanály a podrobnosti dávky.\n\n"
+            "CFD chlazení (tlačítko v horní liště na záložce Kanály, jen chladicí soustava bez auta): Nastavení – "
+            "návrhy s kanály do dávky, rychlosti, Cp0 vstupu a tlak každého výstupu (výběr kliknutím ve 3D); "
+            "Odeslání – připojení na Chronos "
             "(VPN), výběr uzlů a odeslání dávky do ~/SKODA; Výsledky – stažení, srovnání K, φ a průtoku, řezy "
             "heatboxem a 3D proudnice.\n\n"
             "Importovat → Chladicí soustava → Inventor: sestava .iam (nebo díl .ipt) se otevře v nainstalovaném "
@@ -1387,7 +1706,7 @@ class MainWindow(QMainWindow):
             "úhly jsou i v panelu Rozmístění. Se zámkem se kanály otočí s heatboxem. U souměrného kanálu "
             "musí heatbox zůstat souměrný podle osy auta (otočení kolem y nebo po 90° kolem z), jinak "
             "zrcadlená kopie mine otvor – CFD na to upozorní.\n\n"
-            "V okně CFD chladicí soustavy vlevo dole: Importovat soustavu… – soustava z Inventoru nebo STEP se "
+            "V okně CFD chlazení vlevo dole: Importovat soustavu… – soustava z Inventoru nebo STEP se "
             "přidá jen do seznamu ke srovnání (do žádného modelu, uloží se s projektem). Bez auta se vstupy "
             "a výstupy uzavřou koncovými plochami potrubí. Odebrat ji jde pravým tlačítkem v seznamu.\n\n"
             "Pravidla: tlačítko v horní liště (Ctrl+R) – kontrola se přepočítává po každé úpravě. "
@@ -1505,6 +1824,14 @@ class MainWindow(QMainWindow):
         if not getattr(self, "_skip_confirm", False) and not self._confirm_discard():
             e.ignore()
             return
+        busy = self.car.busy
+        if busy is not None and busy["kind"] != "check" and QMessageBox.question(
+                self, APP_NAME, "Dávka pro CFD se právě připravuje nebo nahrává na Chronos. Zavřít program a odeslání "
+                                "přerušit?") != QMessageBox.Yes:
+            e.ignore()
+            return
+        self.car.closing = True
+        self.car.cancel()
         if self._loader is not None and self._loader.isRunning():
             self._loader.wait(15000)
         self.view3d.close()

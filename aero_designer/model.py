@@ -12,7 +12,7 @@ import uuid
 
 from PySide6.QtCore import QObject, Signal
 
-from .geometry import Design, default_design, fresh_defaults, migrate_sections
+from .geometry import Design, default_design, end_sections, fresh_defaults, migrate_sections
 
 STAGES = [
     ("side", "Boční obrys"),
@@ -20,13 +20,14 @@ STAGES = [
     ("sections", "Průřezy"),
     ("channels", "Kanály"),
     ("experiments", "Experimenty"),
+    ("cfd", "CFD"),
     ("final", "Finální analýza"),
 ]
 STAGE_LABEL = dict(STAGES)
 STAGE_LABEL["layout"] = "Rozmístění"
 STAGE_LABEL["arches"] = "Podběhy"
-EDITABLE = ("side", "plan", "sections", "channels")
-DATA_KEYS = ("side", "plan", "sections", "layout", "arches", "channels")
+EDITABLE = ("side", "plan", "sections", "channels", "experiments")
+DATA_KEYS = ("side", "plan", "sections", "layout", "arches", "channels", "experiments")
 FILE_VERSION = 2
 
 
@@ -81,6 +82,7 @@ class Controller(QObject):
         self._dirty = False
         self.blueprints = {}       # pohled -> podklad (obrázek), uloženo v projektu
         self.cooling_cfd = {}      # nastavení dávky CFD chladicích soustav (celý projekt), uloženo v projektu
+        self.car_cfd = {}          # nastavení CFD celého auta v tunelu (krok CFD), uloženo v projektu
         self._cache = {}
         # cache musí být zneplatněna dřív, než změnu zpracují ostatní posluchači
         self._draft_only = False
@@ -161,7 +163,8 @@ class Controller(QObject):
             side["glue_plate"] = list(side["glue_plate"]) + [round(self.platform.z_top, 2)]
         from .channels import heatbox_ports
         data["_platform"] = {"wheels": [(w.cx, w.cz, w.r, w.y_in) for w in self.platform.wheels],
-                             "ports": heatbox_ports(self.platform), "hb_box": self.platform.bbox_of("heatbox")}
+                             "ports": heatbox_ports(self.platform), "hb_box": self.platform.bbox_of("heatbox"),
+                             "plate_top": float(self.platform.z_top)}
         return data
 
     def design(self, nid=None, with_draft=True):
@@ -244,7 +247,16 @@ class Controller(QObject):
         dd = m["draft"]["data"]
         if stage not in dd:
             dd[stage] = self.design_data(with_draft=False)[stage]
-        fn(dd[stage])
+        obj = dd[stage]
+        if stage == "sections":                   # průřezy se číslují i s automatickými koncovými (Design.stations)
+            obj["stations"] = end_sections(obj["stations"])
+            ends = [(s, copy.deepcopy(s)) for s in obj["stations"] if s.get("auto")]
+        fn(obj)
+        if stage == "sections":                   # upravený koncový průřez platí, nedotčený se do projektu neukládá
+            for s, old in ends:
+                if s != old:
+                    s.pop("auto", None)
+            obj["stations"] = [s for s in obj["stations"] if not s.get("auto")]
         if new_draft:
             self.historyChanged.emit()
         self._draft_only = True
@@ -310,8 +322,8 @@ class Controller(QObject):
                 self._cache.clear()
 
     def _place_fresh(self):
-        """Nové, ještě neupravené modely dostanou výchozí rozmístění bez kolizí (v dodané platformě leží
-        interiér kousek v držáku nápravy). Vrací, zda se něco změnilo."""
+        """Nové, ještě neupravené modely dostanou výchozí rozmístění bez kolizí a střechu zvednutou stejně jako
+        interiér, takže se do karoserie vejde. Vrací, zda se něco změnilo."""
         from . import collision
         col = collision.get(self.platform, build=False) if self.platform is not None else None
         if col is None or not self._fresh:
@@ -319,9 +331,9 @@ class Controller(QObject):
         lay = collision.default_layout(col)
         changed = False
         for m in self.models:
-            root = m["nodes"].get("1") or {}
             if self._is_fresh(m):
-                root.setdefault("data", {})["layout"] = copy.deepcopy(lay)
+                m["nodes"]["1"]["data"] = dict(fresh_defaults(self.platform, lay["interier"][2]),
+                                               layout=copy.deepcopy(lay))
                 changed = True
         self._fresh.clear()
         if changed:
@@ -448,7 +460,8 @@ class Controller(QObject):
         self.edit("layout", lambda data: data.__setitem__("hb_lock", bool(on)))
 
     def _default_title(self, stages):
-        names = [STAGE_LABEL[s] for s in ("side", "plan", "sections", "channels", "layout", "arches") if s in stages]
+        names = [STAGE_LABEL[s] for s in ("side", "plan", "sections", "channels", "layout", "arches", "experiments")
+                 if s in stages]
         base = " + ".join(names) if names else "Krok"
         titles = {n["title"] for n in self.model["nodes"].values()}
         if base not in titles:
@@ -621,6 +634,7 @@ class Controller(QObject):
     def new_project(self):
         self.blueprints = {}
         self.cooling_cfd = {}
+        self.car_cfd = {}
         self.blueprintsChanged.emit()
         self.models = [new_model("Model A")]
         self._fresh = {self.models[0]["id"]}
@@ -652,11 +666,13 @@ class Controller(QObject):
             except ValueError:
                 pass
             bps[k] = bp
+        # server a jméno na Chronosu patří jen do nastavení počítače (cfd_send.account), starší projekty je mají v sobě
+        cooling = {k: v for k, v in self.cooling_cfd.items() if k != "cluster"}
         # nejdřív celý text (chyba serializace nesmí poškodit soubor), pak zápis do dočasného souboru a záměna –
         # výpadek během zápisu nechá původní projekt celý
         text = json.dumps({"app": "Aero Challenge Designer", "version": FILE_VERSION, "platform": plat_path,
                            "blueprints": bps, "models": self.models, "active": self.active,
-                           "cooling_cfd": self.cooling_cfd}, ensure_ascii=False, indent=1)
+                           "cooling_cfd": cooling, "car_cfd": self.car_cfd}, ensure_ascii=False, indent=1)
         tmp = path + ".ukladani"
         with open(tmp, "w", encoding="utf-8") as f:
             f.write(text)
@@ -683,6 +699,7 @@ class Controller(QObject):
     def apply_project(self, d, path):
         self.blueprints = d.get("blueprints") or {}
         self.cooling_cfd = d.get("cooling_cfd") or {}
+        self.car_cfd = d.get("car_cfd") or {}
         self.blueprintsChanged.emit()
         self.models = d["models"]
         self._fresh.clear()

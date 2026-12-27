@@ -122,10 +122,11 @@ def _body_field_slices(design, P, xb):
     eps = 0.05
     xb = np.clip(xb, design.xf + eps, design.xr - eps)       # za čelem/zádí: krajní řez + osová vzdálenost
     xs = np.unique(xb)
-    G = design.body_grid(xs)
+    G = design.slice_grid(xs)
+    step = 1 if design.creases else 2                        # s ostrými hranami všechny body, ať roh zůstane rohem
     for gi, x in enumerate(xs):
         sel = np.where(xb == x)[0]
-        ring = G[gi][::2, 1:3]
+        ring = G[gi][::step, 1:3]
         q = P[sel][:, 1:3]
         d = _seg_dist(q, ring)
         ins = Path(ring).contains_points(q)
@@ -996,9 +997,12 @@ def stitch(P, F, part, tols=(0.02, 0.06, 0.15, 0.3, 0.5), passes=6, hole=15.0, c
     return P, F, part, info
 
 
-def closed_body(design, body, channels, cancel=None):
-    """Karoserie s vyříznutými kanály jako uzavřená síť (export STL): přesný řez (_build closed=True)
-    a sešití švů (stitch). Vrací (PolyData, info) – info viz stitch(), navíc channels = počet kanálů."""
+def closed_parts(design, body, channels, cancel=None):
+    """Karoserie s vyříznutými kanály jako uzavřená síť, u které je znát, čemu patří který trojúhelník: přesný řez
+    (_build closed=True) a sešití švů (stitch). Vrací (P, F, owner, info): owner[i] = -1 karoserie (i vnější stěny
+    hrdel a rampy NACA), experiments.VANE vířiče, jinak index kanálu; zacelené dírky ve švech patří sousednímu dílu.
+    info viz stitch(), navíc channels = počet kanálů a vanes = (počet vířičů v síti, počet v návrhu). Trojúhelníky
+    uzavřené sítě mají jednotnou orientaci s normálou ven."""
     import pyvista as pv
 
     def check():
@@ -1006,23 +1010,48 @@ def closed_body(design, body, channels, cancel=None):
             raise Cancelled()
     chs = [c for c in channels if c is not None]
     res = _build(design, body, channels, cancel=cancel, closed=True) if chs else None
-    pieces = [body] if res is None else [res[0]] + [w for _, w in res[1]] + list(res[2])
-    pts, tris, part = [], [], []
+    pieces = [(-1, body)] if res is None else ([(-1, res[0])] + list(res[1]) + [(-1, m) for m in res[2]])
+    pts, tris, part, owner_of = [], [], [], []
     base = 0
-    for i, m in enumerate(pieces):
+    for ci, m in pieces:
         m = _surf(m).triangulate()
         if not m.n_cells or not len(m.faces):
             continue
         f = m.faces.reshape(-1, 4)[:, 1:]
         pts.append(np.asarray(m.points, float))
         tris.append(f + base)
-        part.append(np.full(len(f), i))
+        part.append(np.full(len(f), len(owner_of)))
+        owner_of.append(ci)
         base += m.n_points
     P, F, part, info = stitch(np.vstack(pts), np.vstack(tris), np.concatenate(part), check=check)
     info["channels"] = len(chs)
-    mesh = pv.PolyData(P, np.column_stack([np.full(len(F), 3), F]).ravel())
+    owner = np.full(len(F), -1, np.int64)
+    own = part < FILL_PART
+    owner[own] = np.asarray(owner_of, np.int64)[part[own]]
+    if not own.all():                      # záplata = vějíř kolem nového bodu: patří dílu, který s ní sdílí bod
+        vo = np.full(len(P), -1, np.int64)
+        vo[F[own].ravel()] = np.repeat(owner[own], 3)
+        owner[~own] = vo[F[~own]].max(axis=1)
     if info["open"] == 0 and info["nonmanifold"] == 0:
-        # jednotná orientace trojúhelníků, normály ven (stěny kanálů míří do kanálu)
+        # jednotná orientace trojúhelníků, normály ven (stěny kanálů míří do kanálu); pořadí se nemění
+        mesh = pv.PolyData(P, np.column_stack([np.full(len(F), 3), F]).ravel())
         mesh = mesh.compute_normals(cell_normals=True, point_normals=False, consistent_normals=True,
                                     auto_orient_normals=True, split_vertices=False)
-    return mesh, info
+        G = np.asarray(mesh.faces).reshape(-1, 4)[:, 1:].astype(np.int64)
+        if len(G) == len(F) and mesh.n_points == len(P) and (np.sort(G, axis=1) == np.sort(F, axis=1)).all():
+            F = G
+    vanes = design.vanes
+    info["vanes"] = (0, len(vanes))
+    if vanes:                              # vířiče: přesný výřez půdorysu a stěny nad ním, síť zůstane uzavřená
+        from .experiments import add_vanes
+        check()
+        P, F, owner, n = add_vanes(P, F, owner, vanes)
+        info["vanes"] = (n, len(vanes))
+    return P, F, owner, info
+
+
+def closed_body(design, body, channels, cancel=None):
+    """Karoserie s vyříznutými kanály jako uzavřená síť (export STL). Vrací (PolyData, info) – viz closed_parts."""
+    import pyvista as pv
+    P, F, _owner, info = closed_parts(design, body, channels, cancel)
+    return pv.PolyData(P, np.column_stack([np.full(len(F), 3), F]).ravel()), info

@@ -31,6 +31,7 @@ LB_K = 6             # ... do LB_K buněk
 SHARP = 0.9          # ostrá hrana: cos úhlu normál sousedních trojúhelníků menší než toto (~25°)
 FAR = 1e3
 STEP = 2.0           # nejdelší krok při kontrole dráhy [mm]
+LIFT = 10.0          # výchozí rozmístění: nejvýš o tolik se interiér zvedne, aby prošel nad držáky náprav [mm]
 CHASSIS = ("podvozek", "drzaky", "kola", "ostatni")
 PAIRS = (("heatbox", "interier"), ("heatbox", "podvozek"), ("interier", "podvozek"))
 LABELS = {"heatbox": "heatbox", "interier": "interiér", "podvozek": "deska podvozku", "drzaky": "držák nápravy",
@@ -546,6 +547,10 @@ class Collider:
         self.pivot = np.zeros(3)                  # střed otáčení heatboxu (jako Design.part_pose)
         self._default = None
         self._memo = []                           # poslední volné polohy a jejich hloubky průniku
+        self.middle = None                        # posun interiéru v x doprostřed mezi přední a zadní kola
+        xs, box = [w.cx for w in plat.wheels], plat.bbox_of("interier")
+        if box is not None and len(xs) > 1:
+            self.middle = round(float(min(xs) + max(xs) - box[0][0] - box[1][0]) / 2, 1)
         hb = plat.parts_of("heatbox")
         if hb:
             shell = [p for p in hb if not p.inner] or hb
@@ -626,15 +631,21 @@ def poses_of(design):
 
 
 def default_layout(col):
-    """Výchozí rozmístění bez kolizí: interiér a pak heatbox z polohy v platformě odsunuté nejmenším posunem
-    (v dodané platformě leží interiér kousek v předním držáku nápravy)."""
+    """Výchozí rozmístění nového modelu bez kolizí. Interiér stojí uprostřed mezi koly, kde je nejdál od podběhů,
+    a jen tak vysoko, aby prošel nad držáky náprav (v poloze z platformy leží kousek v předním držáku; odsunutý za něj
+    by zase zasahoval do zadních podběhů). O stejný kus má nový model vyšší střechu (geometry.fresh_defaults). Když
+    to nejde, odsune se z polohy v platformě nejmenším posunem – stejně jako pak heatbox."""
     if col._default is None:
         poses = {"heatbox": Pose((0, 0, 0), (0, 0, 0), col.pivot), "interier": Pose((0, 0, 0))}
         lay = {"interier": [0.0, 0.0, 0.0], "heatbox": [0.0, 0.0, 0.0]}
         for cat, others in (("interier", [("interier", "podvozek")]), ("heatbox", None)):
             if not col.solids[cat]:
                 continue
-            off, _ = resolve(col, poses, cat, others)
+            off = None
+            if cat == "interier" and col.middle is not None:
+                off, _ = resolve(col, dict(poses, interier=Pose((col.middle, 0, 0))), cat, others, LIFT, axes=(2,))
+            if off is None:
+                off, _ = resolve(col, poses, cat, others)
             if off is not None:
                 lay[cat] = [float(v) for v in off]
                 poses[cat] = Pose(off, poses[cat].rot, poses[cat].c0)
@@ -804,9 +815,9 @@ def rotate_limit(col, poses, cat, rot, drag=False):
     return ang(k), hit
 
 
-def resolve(col, poses, cat, others=None, reach=150.0, tol=0.02):
-    """Nejmenší posun dílu cat (v osách, kde jde posouvat) z kolize s ostatními díly – (offset, None),
-    nebo (None, překážka), když se do reach mm nenajde. others: dvojice, které se mají brát v úvahu.
+def resolve(col, poses, cat, others=None, reach=150.0, tol=0.02, axes=None):
+    """Nejmenší posun dílu cat (v osách axes, jinak ve všech, kde jde posouvat) z kolize s ostatními díly –
+    (offset, None), nebo (None, překážka), když se do reach mm nenajde. others: dvojice, které se mají brát v úvahu.
     tol: přísnější než TOL – odsunutý díl se druhého jen dotýká, nepřesahuje do něj."""
     cur = poses[cat]
     old = np.round(np.asarray(cur.off, float), 1)
@@ -820,7 +831,7 @@ def resolve(col, poses, cat, others=None, reach=150.0, tol=0.02):
     if free(old) is None:
         return old, None
     best, hit = None, None
-    for ax in MOVABLE.get(cat, (0, 1, 2)):
+    for ax in axes or MOVABLE.get(cat, (0, 1, 2)):
         for sg in (1.0, -1.0):
             e = np.zeros(3)
             e[ax] = sg

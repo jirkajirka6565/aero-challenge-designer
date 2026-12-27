@@ -15,10 +15,11 @@ import threading
 import traceback
 
 import numpy as np
-from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtCore import QEvent, QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QColor
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
-                               QMessageBox, QProgressBar, QPushButton, QTabWidget, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QHBoxLayout, QLabel, QListWidget,
+                               QListWidgetItem, QMessageBox, QProgressBar, QPushButton, QStackedWidget, QTabWidget,
+                               QVBoxLayout, QWidget)
 
 from . import cfd_batch as cb
 from .theme import K
@@ -878,6 +879,7 @@ def volume_plane(item, case, fr, k, step=0.5):
 def _mpl():
     import matplotlib
     matplotlib.use("QtAgg")
+    matplotlib.rcParams["font.family"] = ["Segoe UI", "DejaVu Sans"]       # stejné písmo jako zbytek aplikace
     from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
     from matplotlib.figure import Figure
     return Figure, FigureCanvasQTAgg
@@ -999,11 +1001,29 @@ THERM_TIPS = {
                   "v čase (dopočet v čase).",
 }
 
+CMP_NOTES = {
+    "thermal": "Hlavní výsledek je Q – výkon topení, který blok hotendu potřebuje k udržení teploty (blok má pevnou "
+               "teplotu, dráty, šroub a stěny heatboxu jsou adiabatické). Pravidla rychlost měření chlazení neuvádějí, "
+               "proto se počítají všechny rychlosti. Body za chlazení i za odpor jsou poměrné k nejlepšímu týmu – Q/D "
+               "ukazuje, kolik tepla soustava odvede na jednotku odporu, který přidá. K = Δp / (½ρu²) k otvoru Ø16. "
+               "Výstupy: kladně = vzduch odchází, záporně = nasává.",
+    "front": "Na frontě je návrh, ke kterému není žádný jiný s aspoň stejným teplem a menším odporem. D je tu jen "
+             "odhad: nebere směr ani profil proudu na výstupu a vliv na obtékání karoserie, skutečný odpor dá až CFD "
+             "celého auta. Rozdíly tepla do 2 % jsou v mezích nejistoty výpočtu. Klik na bod vyznačí návrh v tabulce.",
+    "flow": "K = Δp / (½ρu²) se vztahuje k otvoru heatboxu Ø16 a hnacímu rozdílu tlaků Δp = p0 vstupu − p výstupu. "
+            "Nižší K = propustnější soustava; φ = u_ref / v∞ je podíl rychlosti volného proudu, který projde otvorem. "
+            "Pro porovnání tvarů rozhoduje K (při stejném Cp0 a Cp výstupu i φ). Výstupy: kladně = vzduch odchází, "
+            "záporně = výstup vzduch nasává. Starší výpočet průtoku se starým heatboxem (prázdná dutina) – bez přenosu "
+            "tepla.",
+}
+
 
 class ResultsTab(QWidget):
     def __init__(self, ctrl, parent=None):
         super().__init__(parent)
         from .cooling_dialog import LIST_CSS, TAB_CSS, _section, _table
+        from .pareto import FrontChart
+        from .widgets import segment
         self.ctrl = ctrl
         self.batches = []
         self.items = {}
@@ -1105,15 +1125,46 @@ class ResultsTab(QWidget):
         cv = QVBoxLayout(cmp_w)
         cv.setContentsMargins(14, 8, 14, 10)
         cv.setSpacing(6)
-        top = QHBoxLayout()
+        self.chart_mode = "bars"                         # nebo "front" (jen výpočty s přenosem tepla)
+        seg, self.chart_btns = segment((
+            ("bars", "Sloupce", "Teplo, teplo na jednotku odporu a využití vzduchu pro každý návrh"),
+            ("front", "Paretova fronta", "Teplo proti odporu vnitřního proudění: které návrhy nejde zlepšit v jednom, "
+                                         "aniž by se zhoršilo druhé")), self._set_chart_mode, self.font())
+        self.fr_label, self.fr_speed = QLabel("Rychlost"), QComboBox()
+        self.fr_label.setStyleSheet("color: %s;" % K["muted"])
+        self.chart_row = QWidget()
+        row = QHBoxLayout(self.chart_row)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(8)
+        for w in (seg, self.fr_label, self.fr_speed):
+            row.addWidget(w)
+        row.addStretch(1)
+        cv.addWidget(self.chart_row)
+        bars = QWidget()
+        top = QHBoxLayout(bars)
+        top.setContentsMargins(0, 0, 0, 0)
         self.plot_K = Plot(size=(6, 3.4))
         self.plot_phi = Plot(size=(6, 3.4))
         self.plot_m = Plot(size=(5, 3.4))
         top.addWidget(self.plot_K, 4)
         top.addWidget(self.plot_phi, 4)
         top.addWidget(self.plot_m, 3)
-        cv.addLayout(top, 3)
+        self.plot_front = Plot(size=(6, 3.4))
+        self.front = FrontChart(self.plot_front, self._pick_row, comma=False)
+        self._front_timer = QTimer(self, singleShot=True, timeout=self.draw_front)
+        self.plot_front.canvas.mpl_connect("resize_event", lambda _e: self._front_timer.start(80))
+        self.charts = QStackedWidget()
+        self.charts.addWidget(bars)
+        self.charts.addWidget(self.plot_front)
+        cv.addWidget(self.charts, 3)
         self.cmp_table = _table(FLOW_HEAD, stretch=len(FLOW_HEAD) - 1)
+        self.cmp_table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.cmp_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.cmp_table.horizontalHeader().setHighlightSections(False)
+        self.cmp_table.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.cmp_data, self.cmp_rows = [], []            # návrhy v grafech, (návrh, rychlost) řádků tabulky
+        self._bars_dirty = False
+        cmp_w.installEventFilter(self)                   # výška tabulky podle okna (_fit_table)
         self.cmp_mode = None
         cv.addWidget(self.cmp_table, 2)
         self.cmp_note = QLabel()
@@ -1223,6 +1274,8 @@ class ResultsTab(QWidget):
         self.batch_list.itemChanged.connect(self._batches_checked)
         self.batch_list.currentItemChanged.connect(lambda *_: self._show_batch_info())
         self.list.itemChanged.connect(lambda *_: (self._sync_all_chk(), self.update_compare()))
+        self.fr_speed.currentIndexChanged.connect(lambda *_: self._front_timer.start(0))
+        self.cmp_table.itemSelectionChanged.connect(lambda: self.front.select(self._front_key()))
         self.dl_btn.clicked.connect(self.download)
         for w in (self.sl_item, self.sl_case, self.sl_field):
             w.currentIndexChanged.connect(self.update_slices)
@@ -1347,6 +1400,16 @@ class ResultsTab(QWidget):
         if bc:
             name += "\n" + bc
         return ("%s\n%s" % (name, short_batch(d["batch"]["id"]))) if len(self.checked_ids()) > 1 else name
+
+    def _chart_labels(self, items):
+        """Popisky návrhů do grafů; stejné odliší název kroku (Model A · Platforma)."""
+        labs, out = [self.chart_label(d) for d in items], []
+        for d, lab in zip(items, labs):
+            if labs.count(lab) > 1:
+                t = next((i.get("title") or "" for i in d["batch"]["items"] if i["slug"] == d["slug"]), "")
+                lab += "\n" + (t if len(t) <= 14 else t[:13].rstrip(" +") + "…") if t else ""
+            out.append(lab)
+        return out
 
     def _batches_checked(self, *_):
         was = {k: self.list.item(i).checkState() for i in range(self.list.count())
@@ -1641,41 +1704,119 @@ class ResultsTab(QWidget):
                        "jádra proudu." % HB_POINT_R)
             if tip:
                 t.horizontalHeaderItem(i).setToolTip(tip)
-        if mode == "thermal":
-            self.cmp_note.setText(
-                "Hlavní výsledek je Q – výkon topení, který blok hotendu potřebuje k udržení teploty (blok má pevnou "
-                "teplotu, dráty, šroub a stěny heatboxu jsou adiabatické). Pravidla rychlost měření chlazení "
-                "neuvádějí, proto se počítají všechny rychlosti. Body za chlazení i za odpor jsou poměrné k nejlepšímu "
-                "týmu – Q/D ukazuje, kolik tepla soustava odvede na jednotku odporu, který přidá. K = Δp / (½ρu²) "
-                "k otvoru Ø16. Výstupy: kladně = vzduch odchází, záporně = nasává.")
-        else:
-            self.cmp_note.setText(
-                "K = Δp / (½ρu²) se vztahuje k otvoru heatboxu Ø16 a hnacímu rozdílu tlaků Δp = p0 vstupu − p "
-                "výstupu. Nižší K = propustnější soustava; φ = u_ref / v∞ je podíl rychlosti volného proudu, "
-                "který projde otvorem. Pro porovnání tvarů rozhoduje K (při stejném Cp0 a Cp výstupu i φ). "
-                "Výstupy: kladně = vzduch odchází, záporně = výstup vzduch nasává. Starší výpočet průtoku se "
-                "starým heatboxem (prázdná dutina) – bez přenosu tepla.")
+
+    def _set_chart_mode(self, mode):
+        self.chart_mode = mode
+        self._show_chart()
+
+    def _show_chart(self):
+        """Nad tabulkou sloupce, nebo Paretova fronta (jen výpočty s přenosem tepla)."""
+        thermal = self.cmp_mode == "thermal"
+        on = thermal and self.chart_mode == "front"
+        self.chart_row.setVisible(thermal)
+        self.charts.setCurrentIndex(int(on))
+        for w in (self.fr_label, self.fr_speed):
+            w.setVisible(on and self.fr_speed.count() > 1)
+        self.cmp_note.setText(CMP_NOTES["front" if on else self.cmp_mode])
+        self._fit_table()
+        if on:
+            self._front_timer.start(0)
+        elif self._bars_dirty:
+            self._draw_bars()
+
+    def eventFilter(self, obj, ev):
+        if ev.type() == QEvent.Resize and obj is self.cmp_table.parentWidget():
+            self._fit_table()
+        return super().eventFilter(obj, ev)
+
+    def _fit_table(self):
+        """Výška tabulky: nejvýš 10 řádků a jen tolik, aby grafům nad ní zbylo místo (frontě víc než sloupcům).
+        Upozornění zabere zbytek šířky; když se sloupce nevejdou, dostane svou šířku a tabulka jde posunout."""
+        from PySide6.QtWidgets import QHeaderView
+        t, page = self.cmp_table, self.cmp_table.parentWidget()
+        hh, last = t.horizontalHeader(), t.columnCount() - 1
+        need = min(max(t.sizeHintForColumn(last), hh.sectionSizeHint(last)) + 6, 460)
+        wide = sum(hh.sectionSize(c) for c in range(last)) + need > page.width() - 48
+        hh.setSectionResizeMode(last, QHeaderView.Interactive if wide else QHeaderView.Stretch)
+        if wide:
+            hh.resizeSection(last, need)
+        frame = hh.sizeHint().height() + 2 * t.frameWidth() + 2 + (t.horizontalScrollBar().sizeHint().height() if wide
+                                                                   else 0)
+        used = 30 + self.cmp_note.heightForWidth(max(page.width() - 28, 200))
+        used += self.chart_row.sizeHint().height() + 6 if self.cmp_mode == "thermal" else 0
+        fit = (page.height() - used - frame - (380 if self.charts.currentIndex() else 320)) // 24
+        n = max(1, min(t.rowCount(), 10, max(fit, 4)))
+        t.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded if t.rowCount() > n else Qt.ScrollBarAlwaysOff)
+        t.setFixedHeight(frame + 24 * n)
+
+    def draw_front(self):
+        """Paretova fronta: teplo proti odhadu odporu vnitřního proudění při jedné rychlosti."""
+        if self._closing or self.charts.currentIndex() != 1:
+            return
+        v, pts, f = self.fr_speed.currentData(), [], self._f
+        for key, lab, name, ms in self.cmp_data:
+            m = next((m for m in ms if m["v"] == v), None)
+            th = (m or {}).get("thermal") or {}
+            if not all(np.isfinite(th.get(k, np.nan)) for k in ("Q", "D")):
+                continue
+            tip = "Q %s W, D %s mN, Q/D %s W/N\nPrůtok %.2f g/s, účinnost využití vzduchu %s" % (
+                f(th["Q"], "%.2f"), f(1000 * th["D"], "%.0f"), f(th["QD"], "%.0f"), 1000 * m["mdot"],
+                f(th["eps"], "%.3f"))
+            if not m["converged"]:
+                tip += "\nVýsledek se úplně neustálil, čísla jsou méně jistá."
+            pts.append({"key": (key, v), "label": lab.replace("\n", " · "), "name": name, "x": 1000 * th["D"],
+                        "y": th["Q"], "tip": tip, "sure": m["converged"]})
+        at = "" if v is None else ", %g m/s" % v
+        miss = len(self.cmp_data) - len(pts)
+        self.cmp_note.setText(CMP_NOTES["front"] + (
+            " Návrhy, které v grafu nejsou (chybí teplo nebo tahle rychlost): %d." % miss if miss else ""))
+        self.front.draw(pts, ["Paretova fronta: odvedené teplo proti odporu vnitřního proudění" + at,
+                              "Paretova fronta: teplo proti odporu" + at, "Paretova fronta"],
+                        ["Odpor chlazení D [mN], odhad – menší je lepší", "Odpor D [mN], odhad"],
+                        ["Odvedené teplo Q [W] – větší je lepší", "Teplo Q [W]"], cur=self._front_key())
+
+    def _row_key(self):
+        """(návrh, rychlost) vyznačeného řádku tabulky, nebo None."""
+        r = self.cmp_table.currentRow() if self.cmp_table.selectedItems() else -1
+        return self.cmp_rows[r] if 0 <= r < len(self.cmp_rows) else None
+
+    def _front_key(self):
+        """Bod fronty, který patří k vyznačenému řádku: stejný návrh při rychlosti zvolené pro graf."""
+        k = self._row_key()
+        return k and (k[0], self.fr_speed.currentData())
+
+    def _pick_row(self, key):
+        """Klik na bod fronty: vyznačí řádek návrhu a posune na něj tabulku."""
+        if key in self.cmp_rows:
+            r = self.cmp_rows.index(key)
+            self.cmp_table.selectRow(r)
+            self.cmp_table.scrollToItem(self.cmp_table.item(r, 0), QAbstractItemView.PositionAtCenter)
 
     @staticmethod
     def _f(v, fmt):
         return "–" if v is None or not np.isfinite(v) else fmt % v
 
     def update_compare(self):
-        rows, mrows = [], []
-        data = []
+        rows, mrows, picked = [], [], self._row_key()
         comp = self.compared()
         kinds = {heatbox_kind(d) for _s, d in comp}
+        mixed = ("Pozor: ve srovnání jsou návrhy se starým heatboxem (prázdná dutina) i s novým (hotend uvnitř) – "
+                 "výsledky nejsou přímo srovnatelné.")
         if len(kinds) > 1:
-            self.status.setText("Pozor: ve srovnání jsou návrhy se starým heatboxem (prázdná dutina) i s novým "
-                                "(hotend uvnitř) – výsledky nejsou přímo srovnatelné.")
+            self.status.setText(mixed)
+        elif self.status.text() == mixed:
+            self.status.clear()
         all_ms = [(s, d, metrics(d)) for s, d in comp]
         thermal = any(m["thermal"] is not None for _s, _d, ms in all_ms for m in ms) or (
             not comp and self.cmp_mode == "thermal")
         self._set_cmp_mode("thermal" if thermal else "flow")
         f = self._f
-        for s, d, ms in all_ms:
+        labels = self._chart_labels([d for _s, d in comp])
+        self.cmp_data = [(s, short, self.label_of(d), ms) for (s, d, ms), short in zip(all_ms, labels)]
+        self.cmp_rows = [(s, m["v"]) for s, _d, ms in all_ms for m in ms]
+        self._fill_speeds(sorted({m["v"] for _s, _d, ms in all_ms for m in ms if m["thermal"] is not None}))
+        for _s, d, ms in all_ms:
             lab = self.label_of(d)
-            data.append((self.chart_label(d), ms))
             for m in ms:
                 it_txt = str(m["iterations"]) + (" + čas" if m["mode"] == "transient" else "")
                 if thermal:
@@ -1702,6 +1843,9 @@ class ResultsTab(QWidget):
                 mrows.append(m)
         from .cooling_dialog import _fill
         _fill(self.cmp_table, rows, align_from=1, max_rows=10)
+        self.cmp_table.clearSelection()                  # vyznačený zůstane návrh, ne číslo řádku
+        if picked in self.cmp_rows:
+            self.cmp_table.selectRow(self.cmp_rows.index(picked))
         hh = self.cmp_table.horizontalHeader()
         from PySide6.QtWidgets import QHeaderView
         for col in range(self.cmp_table.columnCount() - 1):
@@ -1726,7 +1870,14 @@ class ResultsTab(QWidget):
                 if row[-1] != "–":
                     it.setForeground(QColor(K["amber"]))
                     it.setToolTip(row[-1].replace("; ", "\n"))
-        if thermal:
+        self._bars_dirty = True
+        self._show_chart()
+
+    def _draw_bars(self):
+        """Tři sloupcové grafy; kreslí se, jen když jsou vidět (fronta je místo nich)."""
+        self._bars_dirty = False
+        data = [(lab, ms) for _k, lab, _n, ms in self.cmp_data]
+        if self.cmp_mode == "thermal":
             self._plot_bars(self.plot_K, data, "Q", "Odvedené teplo Q [W] (vyšší = lepší)", fmt="%.2f")
             self._plot_bars(self.plot_phi, data, "QD", "Teplo na odpor chlazení Q/D [W/N] (vyšší = lepší)",
                             fmt="%.0f")
@@ -1735,6 +1886,16 @@ class ResultsTab(QWidget):
             self._plot_bars(self.plot_K, data, "K", "Součinitel ztrát K (nižší = lepší)")
             self._plot_bars(self.plot_phi, data, "phi", "Průtokový součinitel φ = u_ref / v∞ (vyšší = víc vzduchu)")
             self._plot_bars(self.plot_m, data, "u_hb", "Rychlost ve středu heatboxu [m/s]", fmt="%.1f")
+
+    def _fill_speeds(self, speeds):
+        """Rychlosti pro frontu; zůstane zvolená, jinak 35 m/s nebo prostřední."""
+        cur, c = self.fr_speed.currentData(), self.fr_speed
+        c.blockSignals(True)
+        c.clear()
+        for v in speeds:
+            c.addItem("%g m/s" % v, v)
+        c.setCurrentIndex(next((speeds.index(v) for v in (cur, 35.0) if v in speeds), len(speeds) // 2))
+        c.blockSignals(False)
 
     @staticmethod
     def _conv_text(m):
@@ -2178,6 +2339,7 @@ class ResultsTab(QWidget):
 
     def shutdown(self):
         self._closing = True
+        self._front_timer.stop()
         for v in (self.st_view, self.ht_view):
             if v is not None:
                 try:

@@ -128,8 +128,8 @@ def status_text(batch):
     """Jeden řádek o stavu testu pro tab Odeslání."""
     stage, s = item_status(batch)
     t = batch.get("test") or {}
-    head = "Test %s (%s, %g m/s, uzel %s)" % (batch["id"], t.get("label", "?"), t.get("speed", 0),
-                                              t.get("node", "?"))
+    speeds = "/".join("%g" % v for v in t.get("speeds") or [t.get("speed", 0)])        # test auta má víc rychlostí
+    head = "Test %s (%s, %s m/s, uzel %s)" % (batch["id"], t.get("label", "?"), speeds, t.get("node", "?"))
     state = s.get("state") if isinstance(s.get("state"), dict) else {}
     t0, t1 = state.get("start"), state.get("end")
     dur = ("%d min" % (((t1 or time.time()) - t0) / 60)) if t0 else ""
@@ -166,7 +166,7 @@ def download_plan(cl, batch, root=None):
     top = set()
     for rd, sub in ((it["remote_dir"], ""), (it["remote_dir"] + "/results", "results"),
                     (batch["remote_dir"], "_batch"), (batch["remote_dir"] + "/workers", "_batch/workers")):
-        for name, size, _m in cl.listdir(rd):
+        for name, size, mtime in cl.listdir(rd):
             if not _wanted(name, size, sub):
                 continue
             if sub == "":
@@ -174,7 +174,7 @@ def download_plan(cl, batch, root=None):
             elif sub == "results" and name in top and (name in cb.ITEM_LOGS or name == "case.json"):
                 continue                     # kopie logů z konce běhu – stačí ze složky výpočtu
             dst = os.path.join(base, *sub.split("/"), name) if sub else os.path.join(base, name)
-            if os.path.isfile(dst) and os.path.getsize(dst) == size:
+            if cb.up_to_date(dst, size, mtime):
                 continue
             plan.append((rd + "/" + name, dst, int(size)))
     return plan
@@ -221,19 +221,10 @@ def _num(v, fmt="%.4g"):
     return fmt % v if isinstance(v, (int, float)) and v == v else "?"
 
 
-def evaluate(batch, root=None):
-    """Vyhodnotí stažené podklady testu. Vrací (verdikt, [(úroveň, text)]) – úroveň OK / POZOR / CHYBA / INFO;
-    verdikt "běží", "OK", "POZOR" nebo "CHYBA". Zapíše report.txt a report.json do cfd_tests/<id>/."""
-    root = root or TEST_ROOT
-    tdir = os.path.join(root, batch["id"])
-    base = os.path.join(tdir, "cluster")
+def eval_run(base, add):
+    """Společná část vyhodnocení testu (chlazení i celé auto): běh na uzlu, prostředí a síť – ze stažených souborů ve
+    složce base. add(úroveň, text) přidá řádek. Vrací (state.json, stage, počet buněk, mesh_info.json)."""
     res_dir = os.path.join(base, "results")
-    out = []
-
-    def add(level, text):
-        out.append((level, text))
-
-    t = batch.get("test") or {}
     # --- běh
     state = _json(os.path.join(base, "state.json")) or _json(os.path.join(res_dir, "state.json"))
     stage = (state or {}).get("stage")
@@ -252,7 +243,8 @@ def evaluate(batch, root=None):
                                                             state.get("message", "")))
         else:
             add("INFO", "Test ještě běží (%s, %.0f min) – staženy dosavadní soubory."
-                % ({"meshing": "síť", "solving": "výpočet", "packing": "balí výsledky"}.get(stage, stage), dur))
+                % ({"meshing": "síť", "solving": "výpočet", "nodes": "zkouší víc uzlů",
+                    "packing": "balí výsledky"}.get(stage, stage), dur))
     # --- prostředí uzlu
     env = _text(os.path.join(base, "env.txt"))
     if env:
@@ -289,6 +281,23 @@ def evaluate(batch, root=None):
             add("POZOR", "Síť: %s" % str(w)[:220])
     elif state is not None:
         add("INFO" if stage == "meshing" else "POZOR", "log.mesh zatím není.")
+    return state, stage, cells, minfo
+
+
+def evaluate(batch, root=None):
+    """Vyhodnotí stažené podklady testu. Vrací (verdikt, [(úroveň, text)]) – úroveň OK / POZOR / CHYBA / INFO;
+    verdikt "běží", "OK", "POZOR" nebo "CHYBA". Zapíše report.txt a report.json do cfd_tests/<id>/."""
+    root = root or TEST_ROOT
+    tdir = os.path.join(root, batch["id"])
+    base = os.path.join(tdir, "cluster")
+    res_dir = os.path.join(base, "results")
+    out = []
+
+    def add(level, text):
+        out.append((level, text))
+
+    t = batch.get("test") or {}
+    state, stage, cells, _minfo = eval_run(base, add)
     # --- výpočet
     summ = _json(os.path.join(res_dir, "summary.json"))
     log_solve = _text(os.path.join(base, "log.solve")) or _text(os.path.join(res_dir, "log.solve")) or ""

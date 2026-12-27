@@ -10,6 +10,7 @@
 #  Kazdy krok vypisuje ">> ...". Pri chybe skript skonci ">> CHYBA".
 # =====================================================================
 #@@PARAMS@@
+# --- BLOK zaklad (vklada se i do car_mesh.py)
 import json
 import os
 import time
@@ -191,6 +192,7 @@ def refresh_zones():
         except Exception as e:
             log("  zony pres %s: %s" % (label, str(e)[:150]))
     return ALL_ZONES[0]
+# --- KONEC BLOKU zaklad
 
 
 # ======================= 0) START ====================================

@@ -72,7 +72,7 @@ def _enclosure(design, P, nv, res=1.0):
     xb = np.round(P[:, 0] / res) * res           # řezy po res mm
     xs = np.unique(xb)
     valid = (xs > design.xf + TOL) & (xs < design.xr - TOL)
-    G = design.body_grid(np.clip(xs, design.xf, design.xr)) if valid.any() else None
+    G = design.slice_grid(np.clip(xs, design.xf, design.xr)) if valid.any() else None
     for i, x in enumerate(xs):
         sel = np.where(xb == x)[0]
         if not valid[i]:
@@ -90,6 +90,11 @@ def check(design, plat):
     d, res = design, []
     G = d.body_grid()
     V = G.reshape(-1, 3)
+    vanes = d.vanes                                  # vířiče jsou součást karoserie, platí pro ně stejné rozměry
+    if vanes:
+        tips = [v.O + a * v.u + b * v.v + v.height(a) * v.n for v in vanes for a in (-v.len / 2, v.len / 2)
+                for b in (-v.t / 2, v.t / 2)]
+        V = np.vstack([V, tips])
 
     # ---- obrys: horní nad spodním (křivky z řídicích bodů). Konec smí být špičatý (horní křivka sejde ke spodní,
     # šikmá úsečka konce) – u konců jen nesmí obrys protnout, jinde je výška aspoň 1 mm.
@@ -128,7 +133,7 @@ def check(design, plat):
     else:
         # odkrytý bok podvozku (mimo podběhy kol)
         xe = np.linspace(max(plat.x_min, d.xf), min(plat.x_max, d.xr), 240)
-        Gx = d.body_grid(xe)
+        Gx = d.slice_grid(xe)
         reach = np.abs(Gx[:, :, 1]).max(axis=1)
         free = np.ones(len(xe), bool)
         for w in plat.wheels:
@@ -243,6 +248,10 @@ def check(design, plat):
     chs = [c for c in d.channels if c is not None]
     if chs:
         res.append(_channels_rule(d, plat, chs))
+    if d.data.get("experiments"):
+        r = _curtain_rule(d, plat)
+        if r is not None:
+            res.append(r)
     return res
 
 
@@ -327,6 +336,33 @@ def _channels_rule(d, plat, chs):
         txt = "Kanály vedou uvnitř karoserie a nezasahují do interiéru ani heatboxu."
         pts = np.zeros((0, 3))
     return RuleResult("kanaly", "Kanály", st, val, txt, _thin(pts))
+
+
+def _curtain_rule(d, plat):
+    """Vzduchová clona: vejde se na karoserii a nezasahuje do kanálů, interiéru ani heatboxu."""
+    from .experiments import curtain_of
+    c = curtain_of(d)
+    if c.problem:
+        return RuleResult("clona", "Vzduchová clona", WARN, "nejde vytvořit", c.problem)
+    if c.channel is None:
+        return None
+    ch = c.channel
+    m = (ch.t >= c.span[0]) & (ch.t <= c.span[1])
+    P = np.concatenate([R[m][:, ::2].reshape(-1, 3) for R in ch.ring_sets()])
+    msgs, pts = [], []
+    for cat, txt in (("interier", "do interiéru"), ("heatbox", "do heatboxu"), ("drzaky", "do držáku nápravy")):
+        bad = _deep_inside(plat, cat, d.part_pose(cat), P)
+        if len(bad):
+            msgs.append(txt)
+            pts.append(bad)
+    if c.clash:
+        msgs.append("do kanálu %s" % ", ".join(c.clash))
+        pts.append(P)
+    if msgs:
+        return RuleResult("clona", "Vzduchová clona", FAIL, "kolize", "Clona zasahuje %s." % " a ".join(msgs),
+                          _thin(np.vstack(pts)))
+    return RuleResult("clona", "Vzduchová clona", WARN if c.note else OK, "stěna " + mm(c.wall),
+                      c.note or "Clona vede uvnitř karoserie a do ničeho nezasahuje.")
 
 
 _SURF = {}

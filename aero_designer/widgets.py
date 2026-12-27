@@ -1,21 +1,24 @@
 """Widgety hlavního okna: horní lišta, historie, vrstvy, pás průřezů, panely vlastností."""
+import time
 
 import numpy as np
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen, QPolygonF
-from PySide6.QtWidgets import (QAbstractButton, QAbstractSpinBox, QCheckBox, QComboBox, QDoubleSpinBox, QFrame,
-                               QHBoxLayout, QLabel, QPushButton, QScrollArea, QSlider, QToolButton, QVBoxLayout,
-                               QWidget)
+from PySide6.QtWidgets import (QAbstractButton, QAbstractSpinBox, QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox,
+                               QFrame, QHBoxLayout, QLabel, QPushButton, QScrollArea, QSizePolicy, QSlider,
+                               QToolButton, QVBoxLayout, QWidget)
 
 from . import channels as CH
-from .editor2d import (fmt, glue_bottom, move_plan_point, move_side_point, on_plate, section_target,
-                       set_channel_sec_t, set_section_point, set_station_u, side_bounds)
-from .geometry import make_profile
+from .editor2d import (fmt, glue_bottom, link_range, move_plan_point, move_side_point, on_plate, plan_limit,
+                       section_target, set_all_sharp, set_channel_sec_t, set_link, set_section_point, set_sharp,
+                       set_station_u, side_bounds, trim_plan)
+from .geometry import (FACE_MIN, SIDE_MAX, TAIL_MAX, Design, deep, gentle_tail, insert_point, is_end, make_profile,
+                       section_corners, section_flags)
 from .model import STAGES
 from .platform_step import CATEGORY_LABELS
 from .theme import FONT, K, MONO, icon, qcolor
 
-FUTURE = ("experiments", "final")
+FUTURE = ("final",)
 
 
 def hline():
@@ -36,6 +39,7 @@ def icon_button(name, tip, size=32):
     b = QToolButton()
     b.setIcon(icon(name, K["muted"], 15))
     b.setIconSize(QSize(15, 15))
+    b.setStyleSheet("padding: 0;")                  # odsazení pro text by ikonu ve čtvercovém tlačítku zmenšilo
     b.setFixedSize(size, size)
     b.setToolTip(tip)
     b.setAccessibleName(tip)
@@ -52,8 +56,67 @@ def text_button(text, icon_name=None, primary=False):
     return b
 
 
+def segment(items, slot, font):
+    """Skupina přepínacích tlačítek [(klíč, popisek, nápověda)]; vrací (widget, {klíč: tlačítko}). slot dostane klíč."""
+    seg = QWidget()
+    seg.setObjectName("SegGroup")
+    seg.setAttribute(Qt.WA_StyledBackground, True)
+    seg.setFixedHeight(34)
+    seg.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+    lay = QHBoxLayout(seg)
+    lay.setContentsMargins(3, 3, 3, 3)
+    lay.setSpacing(2)
+    group, btns = QButtonGroup(seg), {}
+    bold = QFont(font)
+    bold.setBold(True)
+    fm = QFontMetrics(bold)
+    for key, label, tip in items:
+        b = QPushButton(label)
+        b.setProperty("seg", True)
+        b.setCheckable(True)
+        b.setCursor(Qt.PointingHandCursor)
+        b.setMinimumWidth(fm.horizontalAdvance(label) + 26)           # zvýrazněný popisek se nesmí oříznout
+        b.setToolTip(tip)
+        b.clicked.connect(lambda _=False, k=key: slot(k))
+        group.addButton(b)
+        lay.addWidget(b)
+        btns[key] = b
+    btns[items[0][0]].setChecked(True)
+    return seg, btns
+
+
+class _WheelGuard(QObject):
+    """Kolečko nad polem, do kterého se nekliklo, patří posuvnému panelu – hodnotu nezmění."""
+
+    def eventFilter(self, w, e):
+        if e.type() == QEvent.Wheel and not w.hasFocus():
+            e.ignore()
+            return True
+        return False
+
+
+_GUARD = []
+
+
+def guard_wheel(*widgets):
+    """Pole, posuvníky a nabídky v panelu, který se posouvá kolečkem: bez kliknutí do pole ho kolečko nepřepíše."""
+    if not _GUARD:
+        _GUARD.append(_WheelGuard())
+    for w in widgets:
+        if w.focusPolicy() == Qt.WheelFocus:
+            w.setFocusPolicy(Qt.StrongFocus)
+        w.installEventFilter(_GUARD[0])
+
+
+def _font(names):
+    """Písmo podle seznamu jmen: použije se první nainstalované (jen první jméno by Windows nahradil Tahomou)."""
+    f = QFont()
+    f.setFamilies([n.strip() for n in names.split(",")])
+    return f
+
+
 def mono_font(size=8.5, weight=QFont.Medium):
-    f = QFont(MONO.split(",")[0])
+    f = _font(MONO)
     f.setStyleHint(QFont.Monospace)
     f.setPointSizeF(size)
     f.setWeight(weight)
@@ -61,7 +124,7 @@ def mono_font(size=8.5, weight=QFont.Medium):
 
 
 def ui_font(size=9, weight=QFont.Medium):
-    f = QFont(FONT.split(",")[0])
+    f = _font(FONT)
     f.setPointSizeF(size)
     f.setWeight(weight)
     return f
@@ -240,7 +303,7 @@ class Toolbar(QWidget):
         self.setFixedHeight(52)
         lay = QHBoxLayout(self)
         lay.setContentsMargins(12, 0, 12, 0)
-        lay.setSpacing(8)
+        lay.setSpacing(6)
         self.models_box = QWidget()
         self.models_box.setObjectName("SegGroup")
         self.models_box.setAttribute(Qt.WA_StyledBackground, True)
@@ -272,7 +335,7 @@ class Toolbar(QWidget):
             self.models_lay.addWidget(w)
         lay.addWidget(self.models_box)
         lay.addStretch(1)
-        self.steps = {}
+        self.steps, self.dashes = {}, []
         for i, (key, label) in enumerate(STAGES):
             b = StepButton(i + 1, label)
             b.clicked.connect(lambda _=False, k=key: self.stageClicked.emit(k))
@@ -282,9 +345,10 @@ class Toolbar(QWidget):
             lay.addWidget(b)
             if i < len(STAGES) - 1:
                 c = QFrame()
-                c.setFixedSize(12, 1)
+                c.setFixedSize(6, 1)
                 c.setStyleSheet("background: #2E382F;")
                 lay.addWidget(c)
+                self.dashes.append(c)
         lay.addStretch(1)
         self.rules_btn = QPushButton("Pravidla")
         self.rules_btn.setIcon(icon("shield", K["dim"], 15))
@@ -294,10 +358,10 @@ class Toolbar(QWidget):
         self.opt_btn.setIcon(icon("flow", K["disabled"], 15))
         self.opt_btn.setEnabled(False)
         self.opt_btn.setToolTip("Optimalizace pomocí CFD – připravujeme")
-        self.cfd_btn = QPushButton("CFD chladicí soustavy")
+        self.cfd_btn = QPushButton("CFD chlazení")
         self.cfd_btn.setIcon(icon("flow", K["chan"], 15))
         self.cfd_btn.setCursor(Qt.PointingHandCursor)
-        self.cfd_btn.setToolTip("Případy CFD chladicí soustavy (rychlosti × tlak na výstupu) a export podkladů")
+        self.cfd_btn.setToolTip("CFD samotné chladicí soustavy: průtok a teplo bez vnějšího obtékání")
         self.cfd_btn.hide()
         lay.addWidget(self.rules_btn)
         lay.addWidget(self.opt_btn)
@@ -316,6 +380,27 @@ class Toolbar(QWidget):
         tip = "Všechna pravidla splněna" if status == "ok" else (
             "Porušená pravidla: %d, varování: %d" % (nf, nw))
         self.rules_btn.setToolTip(tip + " (Ctrl+R)")
+        self.fit()
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self.fit()
+
+    def fit(self):
+        """V úzkém okně se schová nehotová Optimalizace, zkrátí název modelu a nakonec zmizí čárky mezi kroky, ať se
+        nic nepřekrývá."""
+        name = self.model_names[self.model_active] if 0 <= self.model_active < len(self.model_names) else ""
+        fm = QFontMetrics(self.model_btn.font())
+        for opt, dashes, room in ((True, True, 220), (False, True, 220), (False, True, 110), (False, False, 110),
+                                  (False, False, 60)):
+            self.opt_btn.setVisible(opt)
+            for d in self.dashes:
+                d.setVisible(dashes)
+            self.model_btn.setText(fm.elidedText(name, Qt.ElideMiddle, room))
+            self.model_btn.setMinimumWidth(max(110 if dashes else 80, self.model_btn.sizeHint().width()))
+            self.models_box.updateGeometry()
+            if self.layout().minimumSize().width() <= self.width():
+                break
 
     def _nav_btn(self, text, tip, step):
         b = QPushButton(text)
@@ -335,8 +420,7 @@ class Toolbar(QWidget):
     def set_models(self, names, active):
         self.model_names, self.model_active = list(names), active
         name = names[active] if 0 <= active < len(names) else ""
-        fm = QFontMetrics(self.model_btn.font())
-        self.model_btn.setText(fm.elidedText(name, Qt.ElideMiddle, 220))
+        self.fit()
         self.model_btn.setToolTip("Model %s (%d/%d) – klikni pro seznam s hledáním. Pravým tlačítkem: přejmenovat, "
                                   "duplikovat, smazat" % (name, active + 1, len(names)))
         for b in (self.prev_btn, self.next_btn):
@@ -504,7 +588,8 @@ class HistoryView(QWidget):
             return "STEP"
         if n["type"] == "draft":
             return "rozpracováno"
-        short = {"side": "bok", "plan": "půd", "sections": "průř", "channels": "kan", "layout": "díly", "arches": "podb"}
+        short = {"side": "bok", "plan": "půd", "sections": "průř", "channels": "kan", "layout": "díly", "arches": "podb",
+                 "experiments": "exp"}
         return " · ".join(short[k] for k in short if k in n.get("data", {}))
 
     def _row_at(self, pos):
@@ -633,8 +718,9 @@ class SectionStrip(QWidget):
 
     def _rects(self):
         n = 0 if self.design is None else len(self.design.st_u)
-        rects = [QRectF(14 + i * (self.TW + 6), 13, self.TW, self.TH) for i in range(n)]
-        add = QRectF(14 + n * (self.TW + 6), 13, 40, self.TH)
+        w = min(self.TW, max((self.width() - 14 - 40 - 8) / max(n, 1) - 6, 30.0))      # víc průřezů = užší karty
+        rects = [QRectF(14 + i * (w + 6), 13, w, self.TH) for i in range(n)]
+        add = QRectF(14 + n * (w + 6), 13, 40, self.TH)
         return rects, add
 
     def paintEvent(self, e):
@@ -652,7 +738,7 @@ class SectionStrip(QWidget):
             allp = np.vstack(secs)
             wmax = max(np.abs(allp[:, 0]).max() * 2, 1)
             z0, z1 = allp[:, 1].min(), allp[:, 1].max()
-            sc = min((self.TW - 16) / wmax, (self.TH - 26) / max(z1 - z0, 1))
+            sc = min((rects[0].width() - 16) / wmax, (self.TH - 26) / max(z1 - z0, 1))
         for i, r in enumerate(rects):
             sel = i == self.vs.station
             p.setPen(QPen(QColor(K["amber"] if sel else K["line"]), 1))
@@ -660,12 +746,14 @@ class SectionStrip(QWidget):
             p.drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), 4, 4)
             cx, by = r.center().x(), r.top() + 6 + (z1 - z0) * sc
             poly = QPolygonF([QPointF(cx + y * sc, by - (z - z0) * sc) for y, z in secs[i]])
-            p.setPen(QPen(qcolor(K["amber"] if sel else K["secc"], 1 if sel else 0.7), 1.5))
+            auto = bool(d.stations[i].get("auto"))              # koncový průřez zatím jen přebírá tvar souseda
+            p.setPen(QPen(qcolor(K["amber"] if sel else K["secc"], 1 if sel else 0.7), 1.5,
+                          Qt.DashLine if auto else Qt.SolidLine))
             p.setBrush(Qt.NoBrush)
             p.drawPolygon(poly)
             p.setFont(mono_font(7.8, QFont.DemiBold))
             p.setPen(QColor(K["amber"] if sel else K["dim"]))
-            p.drawText(QRectF(r.left(), r.bottom() - 18, r.width(), 14), Qt.AlignCenter, "S%d" % (i + 1))
+            p.drawText(QRectF(r.left(), r.bottom() - 18, r.width(), 14), Qt.AlignCenter, d.station_name(i))
         pen = QPen(QColor("#344035"), 1)
         pen.setStyle(Qt.DashLine)
         p.setPen(pen)
@@ -688,7 +776,8 @@ class SectionStrip(QWidget):
                 if e.button() == Qt.RightButton:
                     from PySide6.QtWidgets import QMenu
                     m = QMenu(self)
-                    m.addAction("Smazat průřez", lambda i=i: self.removeRequested.emit(i))
+                    act = m.addAction(remove_text(self.design, i), lambda i=i: self.removeRequested.emit(i))
+                    act.setEnabled(can_remove(self.design, i))
                     m.exec(e.globalPosition().toPoint())
                 return
 
@@ -696,6 +785,15 @@ class SectionStrip(QWidget):
         rects, add = self._rects()
         hit = add.contains(e.position()) or any(r.contains(e.position()) for r in rects)
         self.setCursor(Qt.PointingHandCursor if hit else Qt.ArrowCursor)
+
+
+def can_remove(d, i):
+    """Smazat jde každý vlastní průřez, když v návrhu ještě nějaký zůstane; automatický koncový smazat nejde."""
+    return not d.stations[i].get("auto") and len(d.real) > 1
+
+
+def remove_text(d, i):
+    return "Zrušit vlastní tvar" if is_end(d.stations[i]) else "Smazat průřez"
 
 
 # ====================================================================== panel vlastností
@@ -730,9 +828,10 @@ class Field(QWidget):
             self.spin.setReadOnly(True)
             self.spin.setProperty("locked", True)
             self.spin.setFocusPolicy(Qt.NoFocus)
+        guard_wheel(self.spin)
         self.spin.valueChanged.connect(self._spin)
         row.addWidget(self.spin)
-        u = QLabel(unit)
+        u = self.unit = QLabel(unit)
         u.setFixedWidth(24)
         u.setStyleSheet("color: %s; font-size: 11px;" % K["dim"])
         row.addWidget(u)
@@ -745,6 +844,7 @@ class Field(QWidget):
         if slider:
             self.slider = QSlider(Qt.Horizontal)
             self.slider.setRange(int(lo * 100), int(hi * 100))
+            guard_wheel(self.slider)
             self.slider.valueChanged.connect(lambda val: self._slider(val / 100.0))
             v.addWidget(self.slider)
             v.addSpacing(6)
@@ -827,11 +927,13 @@ class PanelPage(QWidget):
             h.addWidget(b)
         h.addStretch(1)
         self.v.addWidget(w)
+        return w
 
 
 def sub_header(text):
     lab = QLabel(text)
     lab.setStyleSheet("color: %s; font-weight: 600; padding: 12px 14px 2px 14px;" % K["muted"])
+    lab.setIndent(0)
     return lab
 
 
@@ -1099,6 +1201,11 @@ class PlanPanel(PanelPage):
         self.add = text_button("Přidat bod", "plus")
         self.rem = text_button("Smazat bod", "trash")
         self.buttons(self.add, self.rem)
+        self.over = _hint("")
+        self.trim = text_button("Srovnat na bok podvozku")
+        self.trim.clicked.connect(self._trim)
+        self.v.addWidget(self.over)
+        self.over_row = self.buttons(self.trim)
         self.layout_block = LayoutBlock(ctrl, [("interier", 0), ("interier", 1), ("heatbox", 0), ("heatbox", 1)])
         self.v.addWidget(self.layout_block)
         self.v.addStretch(1)
@@ -1109,6 +1216,10 @@ class PlanPanel(PanelPage):
 
     def refresh(self, d):
         self.layout_block.refresh(d)
+        over = float(d.plan[:, 1].max()) - plan_limit(self.ctrl.platform)      # jen projekty z dřívějška
+        self.over.setText("Půdorys přesahuje bok podvozku o %s mm." % fmt(over))
+        self.over.setVisible(over > 0.05)
+        self.over_row.setVisible(over > 0.05)
         i = self.vs.plan_sel
         on = i is not None and i < len(d.plan)
         self.fx.set_active(bool(on and 0 < i < len(d.plan) - 1))
@@ -1129,16 +1240,117 @@ class PlanPanel(PanelPage):
         d = self.ctrl.design()
         u0, y0 = d.plan[i]
         u = u0 if x is None else float(d.u_of(x))
-        self.ctrl.edit("plan", lambda data: move_plan_point(data, i, u, y0 if y is None else y), key="plan-field-%d" % i)
+        half = plan_limit(self.ctrl.platform)
+        self.ctrl.edit("plan", lambda data: move_plan_point(data, i, u, y0 if y is None else y, half),
+                       key="plan-field-%d" % i)
+
+    def _trim(self):
+        half = plan_limit(self.ctrl.platform)
+        self.ctrl.edit("plan", lambda data: trim_plan(data, half))
 
     def _add(self):
         d = self.ctrl.design()
         i = self.vs.plan_sel if self.vs.plan_sel is not None else 0
         i = min(i, len(d.plan) - 2)
         u = (d.plan[i][0] + d.plan[i + 1][0]) / 2
-        y = float(d.bhalf(d.x_of(u)))
-        self.ctrl.edit("plan", lambda data: data["pts"].insert(i + 1, [round(u, 4), round(y, 1)]))
+        y, half = float(d.bhalf(d.x_of(u))), plan_limit(self.ctrl.platform)
+
+        def fn(data):
+            data["pts"].insert(i + 1, [round(u, 4), 1.0])
+            move_plan_point(data, i + 1, u, y, half)
+        self.ctrl.edit("plan", fn)
         self.vs.set(plan_sel=i + 1)
+
+
+class TailBlock(QWidget):
+    """Odtržení proudu na zádi (u průřezu zádě): je hrana ostrá a zužuje se karoserie tak pozvolna, že proud vydrží až
+    k ní? Sklony počítá Design.tail."""
+
+    def __init__(self, ctrl):
+        super().__init__()
+        self.ctrl = ctrl
+        v = QVBoxLayout(self)
+        v.setContentsMargins(0, 0, 0, 6)
+        v.setSpacing(0)
+        v.addWidget(hline())
+        v.addWidget(sub_header("Odtržení proudu"))
+        self.rows = {}
+        for key, name in (("edge", "Hrana zádě"), ("roof", "Sklon střechy"), ("side", "Sklon boků"),
+                          ("bottom", "Sklon spodku")):
+            row = QHBoxLayout()
+            row.setContentsMargins(14, 4, 14, 4)
+            lab, val = QLabel(name), QLabel("")
+            lab.setStyleSheet("color: %s;" % K["muted"])
+            row.addWidget(lab, 1)
+            row.addWidget(val)
+            v.addLayout(row)
+            self.rows[key] = val
+        self.fix = text_button("Pozvolný ostrý konec")
+        self.fix.setToolTip("Zvedne obrys a rozšíří půdorys u zádě tak, aby se karoserie zužovala nejvýš o %.0f°\n"
+                            "(boky za kolem o %.0f°), a zruší zaoblení hrany. Délka, příď ani největší výška\n"
+                            "se nezmění." % (TAIL_MAX, SIDE_MAX))
+        self.fix.clicked.connect(self._gentle)
+        box = QHBoxLayout()
+        box.setContentsMargins(14, 6, 14, 4)
+        box.addWidget(self.fix)
+        box.addStretch(1)
+        v.addLayout(box)
+        self.note = _hint("")
+        v.addWidget(self.note)
+
+    def refresh(self, d):
+        r = d.round_rear_eff
+        t = d.tail()
+        most = {k: float(d.tail_max(k, t[k][1])) for k in ("roof", "side", "bottom")}
+        steep = [k for k in most if t[k][0] > most[k] + 0.5]
+        flat = t["face"][0] < FACE_MIN
+        texts = {"edge": ("zaoblená R %s" % fmt(r) if r > 0 else ("stěna %.0f°" % t["face"][0] if flat else "ostrá"),
+                          r > 0 or flat)}
+        for k in most:
+            texts[k] = ("%.0f / %.0f°" % (t[k][0], most[k]), k in steep)
+            self.rows[k].setToolTip("Nejstrmější místo je na x %s mm. Proud spolehlivě drží do %.0f°, na bocích\n"
+                                    "za zadním kolem do %.0f°." % (fmt(t[k][1]), TAIL_MAX, SIDE_MAX))
+        for k, (text, bad) in texts.items():
+            self.rows[k].setText(text)
+            self.rows[k].setStyleSheet("color: %s; font-family: %s;" % (K["amber"] if bad else K["acc"], MONO))
+        side, plan = d.tail_guide("top") or d.tail_guide("bottom"), d.tail_guide("plan")
+        self.fix.setVisible(bool(r > 0 or side or plan))
+        if steep:
+            note = "Nad mezí se proud může odtrhnout už před hranou a místo odtržení se mění s rychlostí."
+            where = [name for g, name in ((side, "Bočním obrysu"), (plan, "Půdorysu")) if g]
+            if where:
+                note += " Kudy by měl tvar vést, ukazuje čárkovaná čára v %s." % " a ".join(where)
+            else:
+                note += " Příčinou jsou rozdíly mezi posledními průřezy."
+            if "roof" in steep:
+                note += " Strmější střechu můžou udržet vířiče (krok Experimenty)."
+        elif r > 0:
+            note = "Na zaoblené hraně se místo odtržení mění s rychlostí."
+        elif flat:
+            note = ("Zadní stěna je skoro vodorovná a proud na ní může chvílemi držet. Od %.0f° se odtrhne vždy na "
+                    "její hraně." % FACE_MIN)
+        else:
+            note = "Proud má vydržet až k hraně a tam se čistě odtrhnout."
+        self.note.setText(note)
+
+    def _gentle(self):
+        """Obrys, půdorys a hrana zádě podle geometry.gentle_tail; vrátí se jedním krokem zpět."""
+        d, half, key = self.ctrl.design(), plan_limit(self.ctrl.platform), "tail-%.3f" % time.time()
+        new = gentle_tail(d)
+        if "plan" in new and max(float(q[1]) for q in new["plan"]["pts"]) > half:       # starší půdorys za mezí
+            plan = deep(d.data["plan"])
+            trim_plan(plan, half)
+            new = dict({"plan": plan}, **gentle_tail(Design(dict(d.data, plan=plan))))
+        for stage, data in new.items():
+            self.ctrl.edit(stage, lambda d, data=data: (d.clear(), d.update(data)), key=key)
+
+
+SHAPE_KEYS = ("pts", "iw", "sharp", "line")       # co tvoří tvar průřezu (kopírování a vložení)
+
+
+def _shape(s):
+    return {k: [list(p) for p in s[k]] if k == "pts" else (list(s[k]) if k != "iw" else s[k])
+            for k in SHAPE_KEYS if k in s}
 
 
 class SectionsPanel(PanelPage):
@@ -1147,12 +1359,16 @@ class SectionsPanel(PanelPage):
     def __init__(self, ctrl, vs, editor):
         super().__init__("Průřez", scroll=True)
         self.ctrl, self.vs, self.editor = ctrl, vs, editor
+        self.auto = _hint("")
+        self.v.addWidget(self.auto)
         self.fx = Field("Poloha x", "mm", -2000, 2000)
         self.v.addWidget(self.fx)
         self.fh = Field("Výška v ose", "mm", 0, 2000, locked=True)
         self.fw = Field("Šířka", "mm", 0, 2000, locked=True)
         self.v.addWidget(self.fh)
         self.v.addWidget(self.fw)
+        self.tail = TailBlock(ctrl)
+        self.v.addWidget(self.tail)
         self.v.addWidget(hline())
         self.pt_head = sub_header("Bod")
         self.v.addWidget(self.pt_head)
@@ -1160,9 +1376,30 @@ class SectionsPanel(PanelPage):
         self.fz = Field("Výška (k obrysu)", "%", 0, 200, step=1, decimals=1, scale=100.0)
         self.v.addWidget(self.fe)
         self.v.addWidget(self.fz)
+        self.c_edge = QCheckBox("Ostrá hrana v bodě")
+        self.c_low = QCheckBox("Ostré spojení s bodem níž")
+        self.c_up = QCheckBox("Ostré spojení s bodem výš")
+        self.c_edge.setToolTip("Roh v tomto bodě, křivky k sousedním bodům zůstanou.")
+        for c in (self.c_low, self.c_up):
+            c.setToolTip("Rovná úsečka mezi body s rohy na obou koncích.")
+        box = QVBoxLayout()
+        box.setContentsMargins(14, 6, 14, 2)
+        box.setSpacing(8)
+        for c in (self.c_edge, self.c_low, self.c_up):
+            box.addWidget(c)
+        self.v.addLayout(box)
         self.padd = text_button("Přidat bod", "plus")
         self.prem = text_button("Smazat bod", "trash")
         self.buttons(self.padd, self.prem)
+        self.same = text_button("Ostrost ve všech průřezech")
+        self.same.setToolTip("Stejný bod všech průřezů se stejným počtem bodů dostane stejnou hranu a spojení –\n"
+                             "podél auta vznikne jedna ostrá čára.")
+        self.buttons(self.same)
+        self.v.addWidget(hline())
+        self.v.addWidget(sub_header("Celý průřez"))
+        self.all_sharp = text_button("Vše ostře")
+        self.all_smooth = text_button("Vše plynule")
+        self.buttons(self.all_sharp, self.all_smooth)
         self.v.addWidget(hline())
         self.v.addWidget(sub_header("Průřezy"))
         self.add = text_button("Přidat průřez", "plus")
@@ -1183,6 +1420,12 @@ class SectionsPanel(PanelPage):
         self.fx.edited.connect(self._set_x)
         self.fe.edited.connect(lambda v: self._set_pt(eta=v))
         self.fz.edited.connect(lambda v: self._set_pt(zeta=v))
+        self.c_edge.clicked.connect(lambda on: self._sharp(set_sharp, 0, on))
+        self.c_low.clicked.connect(lambda on: self._sharp(set_link, -1, on))
+        self.c_up.clicked.connect(lambda on: self._sharp(set_link, 0, on))
+        self.same.clicked.connect(editor.sharp_same)
+        self.all_sharp.clicked.connect(lambda: self._all(True))
+        self.all_smooth.clicked.connect(lambda: self._all(False))
         self.padd.clicked.connect(self._add_point)
         self.prem.clicked.connect(lambda: editor.delete_selected("sections"))
         self.add.clicked.connect(self.add_station)
@@ -1194,21 +1437,36 @@ class SectionsPanel(PanelPage):
         n = len(d.st_u)
         i = min(self.vs.station, n - 1)
         self.fx.set_active(n > 0)
-        self.rem.setEnabled(n > 2)
         self.paste.setEnabled(SectionsPanel.clipboard is not None)
         if n == 0:
             return
         x = d.station_x(i)
         st = d.stations[i]
-        self.title.setText("Průřez S%d" % (i + 1))
+        end, auto = is_end(st), bool(st.get("auto"))
+        self.title.setText({-1: "Průřez přídě", 1: "Průřez zádě"}.get(end) or "Průřez %s" % d.station_name(i))
         self.right.setText("x %s" % fmt(x))
+        self.auto.setVisible(auto)
+        if auto:
+            self.auto.setText("Zatím má tvar průřezu %s. Úpravou dostane vlastní."
+                              % d.station_name(1 if end < 0 else n - 2))
         self.fx.set_value(x)
+        self.fx.set_active(not end)
+        self.fx.setToolTip("Koncový průřez leží na konci karoserie. Ten se posouvá krajními body v Bočním obrysu."
+                           if end else "")
+        self.rem.setText(remove_text(d, i))
+        self.rem.setEnabled(can_remove(d, i))
         self.f_smooth.set_value(d.smooth)
         self.f_blend.set_value(float(d.st_blend[i]))
-        self.f_blend.set_active(i < n - 1)
-        self.f_blend.lab.setText("Přechod S%d → S%d" % (i + 1, i + 2) if i < n - 1 else "Přechod do dalšího")
-        self.fh.set_value(float(d.ztop(x) - d.zbot(x)))
-        self.fw.set_value(float(2 * d.bhalf(x)))
+        more = i < n - 1
+        self.f_blend.set_active(more and not auto and not d.stations[i + 1].get("auto"))
+        self.f_blend.lab.setText("Přechod %s → %s" % (d.station_name(i), d.station_name(i + 1)) if more
+                                 else "Přechod do dalšího")
+        _xt, zt, _xb, zb = d.ring_frame(x)
+        self.fh.set_value(float(zt - zb))
+        self.fw.set_value(float(2 * np.abs(d.station_envelope(i)[:, 0]).max()))
+        self.tail.setVisible(end > 0)
+        if end > 0:
+            self.tail.refresh(d)
         j = self.vs.sec_pt
         if j is not None and j >= len(st["pts"]):
             j = None
@@ -1216,6 +1474,17 @@ class SectionsPanel(PanelPage):
         self.fe.set_active(not fixed and j != st["iw"])
         self.fz.set_active(not fixed)
         self.prem.setEnabled(not fixed and j != st["iw"] and len(st["pts"]) > 4)
+        low, up = link_range(d, i, j) if j is not None else (False, False)
+        _sharp, line = section_flags(st)
+        lines = (bool(low and line[j - 1]), bool(up and line[j]))
+        for c, on, ok in ((self.c_edge, j is not None and bool(section_corners(st)[j]), not fixed and not any(lines)),
+                          (self.c_low, lines[0], low), (self.c_up, lines[1], up)):
+            c.setChecked(on)
+            c.setEnabled(bool(ok))
+        self.same.setEnabled(not fixed)
+        flags = any(st.get(k) for k in ("sharp", "line"))
+        self.all_sharp.setEnabled(not line.all())
+        self.all_smooth.setEnabled(flags)
         if j is None:
             self.pt_head.setText("Bod – klikněte na bod v pohledu Čelo")
         else:
@@ -1254,20 +1523,27 @@ class SectionsPanel(PanelPage):
         self.ctrl.edit("sections", lambda data: set_section_point(data, i, j, e0 if eta is None else eta,
                                                                     z0 if zeta is None else zeta), key="sec-pt-%d-%d" % (i, j))
 
+    def _sharp(self, fn, shift, on):
+        """Hrana v bodě (set_sharp) nebo spojení (set_link; shift −1 = s bodem níž)."""
+        i, j = self.vs.station, self.vs.sec_pt
+        if j is not None:
+            self.ctrl.edit("sections", lambda data: fn(data, i, j + shift, on))
+
+    def _all(self, on):
+        i = self.vs.station
+        self.ctrl.edit("sections", lambda data: set_all_sharp(data, i, on))
+
     def _add_point(self):
         d = self.ctrl.design()
         i = self.vs.station
         pts = d.stations[i]["pts"]
         j = self.vs.sec_pt if self.vs.sec_pt is not None else 0
         j = min(j, len(pts) - 2)
-        mid = [round((pts[j][0] + pts[j + 1][0]) / 2, 4), round((pts[j][1] + pts[j + 1][1]) / 2, 4)]
+        mid = [(pts[j][0] + pts[j + 1][0]) / 2, (pts[j][1] + pts[j + 1][1]) / 2]
 
         def fn(data):
-            s = sorted(data["stations"], key=lambda s: s["u"])
-            data["stations"] = s
-            s[i]["pts"].insert(j + 1, mid)
-            if j + 1 <= s[i]["iw"]:
-                s[i]["iw"] += 1
+            data["stations"].sort(key=lambda s: s["u"])
+            insert_point(data["stations"][i], j + 1, mid)
         self.ctrl.edit("sections", fn)
         self.vs.set(sec_pt=j + 1)
 
@@ -1283,6 +1559,7 @@ class SectionsPanel(PanelPage):
             u, src = (d.st_u[i] + (d.st_u[i - 1] if i > 0 else 0.0)) / 2, d.stations[i]
         import copy as _copy
         obj = _copy.deepcopy(src) if src else make_profile()
+        obj.pop("auto", None)
         obj["u"] = round(float(u), 4)
         box = {}
 
@@ -1290,14 +1567,14 @@ class SectionsPanel(PanelPage):
             st = data["stations"]
             st.append(obj)
             st.sort(key=lambda s: s["u"])
-            box["i"] = st.index(obj)
+            box["i"] = next(k for k, s in enumerate(st) if s is obj)
 
         self.ctrl.edit("sections", fn)
         self.vs.set(station=box["i"], sec_pt=None)
 
     def remove_station(self, i):
         d = self.ctrl.design()
-        if len(d.st_u) <= 2:
+        if not can_remove(d, i):
             return
 
         def fn(data):
@@ -1306,13 +1583,13 @@ class SectionsPanel(PanelPage):
             data["stations"] = st
 
         self.ctrl.edit("sections", fn)
-        self.vs.set(station=max(0, min(i, len(d.st_u) - 2)), sec_pt=None)
+        self.vs.set(station=max(0, min(i, len(self.ctrl.design().st_u) - 1)), sec_pt=None)
 
     def copy_shape(self):
         d = self.ctrl.design()
         if len(d.stations):
             s = d.stations[min(self.vs.station, len(d.stations) - 1)]
-            SectionsPanel.clipboard = {"pts": [list(p) for p in s["pts"]], "iw": s["iw"]}
+            SectionsPanel.clipboard = _shape(s)
             self.paste.setEnabled(True)
 
     def paste_shape(self):
@@ -1324,8 +1601,9 @@ class SectionsPanel(PanelPage):
         def fn(data):
             st = sorted(data["stations"], key=lambda s: s["u"])
             data["stations"] = st
-            st[i]["pts"] = [list(p) for p in cb["pts"]]
-            st[i]["iw"] = cb["iw"]
+            for k in SHAPE_KEYS:
+                st[i].pop(k, None)
+            st[i].update(_shape(cb))
         self.ctrl.edit("sections", fn)
         self.vs.set(sec_pt=None)
 
@@ -1474,6 +1752,7 @@ class EndBlock(QWidget):
         lab = QLabel("Napojení")
         lab.setStyleSheet("color: %s;" % K["muted"])
         self.combo = QComboBox()
+        guard_wheel(self.combo)
         self.combo.setMinimumWidth(170)
         self.combo.activated.connect(lambda i: self.portChosen.emit(self.which, self.combo.itemData(i)))
         h.addWidget(lab)
@@ -1503,6 +1782,7 @@ class EndBlock(QWidget):
         ml = QLabel("Otvor")
         ml.setStyleSheet("color: %s;" % K["muted"])
         self.mode = QComboBox()
+        guard_wheel(self.mode)
         self.mode.setMinimumWidth(170)
         self.mode.addItem("Výřez v karoserii", "cut")
         self.mode.addItem("Sací hrdlo se stěnou", "scoop")

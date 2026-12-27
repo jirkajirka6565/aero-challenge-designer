@@ -179,6 +179,7 @@ class CoolingImportDialog(QDialog):
 
     def _create_with(self, placed):
         from .channels import shift_free
+        from .geometry import fresh_defaults
         from .model import new_model
         lay = self.ctrl.default_layout() or {"interier": [0.0, 0.0, 0.0], "heatbox": [0.0, 0.0, 0.0]}
         off = list(lay["heatbox"]) if placed is None else [float(v) for v in placed["offset"]]
@@ -196,6 +197,8 @@ class CoolingImportDialog(QDialog):
         shift_free(items, off)
         name = self.name.text().strip() or "Import"
         m = new_model(name)
+        if self.ctrl.platform is not None:             # výchozí karoserie stejná jako u nového modelu
+            m["nodes"]["1"]["data"] = fresh_defaults(self.ctrl.platform, lay["interier"][2])
         m["nodes"]["2"] = {"id": 2, "parent": 1, "type": "step",
                            "title": "Import soustavy (%s)" % os.path.basename(self.path),
                            "data": {"channels": {"items": items},

@@ -3210,11 +3210,6 @@
     }
    }
   },
-  "cluster": {
-   "host": "chronos.lu.fme.vutbr.cz",
-   "user": "polis",
-   "remember": false
-  },
   "import_dir": "C:/Users/polis/Downloads/chladici soustavy/chladici soustavy/dlouha_side/Workspaces/Pracovní prostředí",
   "imported": [
    {

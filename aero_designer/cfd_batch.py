@@ -106,8 +106,9 @@ def _channel_items(m, nid):
     return items or []
 
 
-def candidates(ctrl):
-    """Návrhy s kanály: konec každé větve historie a aktuální krok každého modelu.
+def candidates(ctrl, channels=True):
+    """Návrhy s kanály: konec každé větve historie a aktuální krok každého modelu. channels=False: všechny návrhy,
+    i bez kanálů, a bez soustav importovaných jen pro srovnání (CFD celého auta).
     [{key, mi, model, nid, title, draft, n_channels, label, slug}]"""
     out = []
     for mi, m in enumerate(ctrl.models):
@@ -119,7 +120,7 @@ def candidates(ctrl):
             ids.append(cur)
         for nid in sorted(ids, key=lambda x: int(x) if str(x).isdigit() else 0):
             items = _channel_items(m, nid)
-            if not items:
+            if channels and not items:
                 continue
             node = nodes[str(nid)]
             dr = _draft(m, nid) is not None
@@ -129,7 +130,7 @@ def candidates(ctrl):
                         "title": title, "draft": dr, "n_channels": len(items), "label": label,
                         "slug": "%s_%s" % (slug(m["name"]), slug(title))})
     # soustavy importované jen pro srovnání (bez auta, nejsou v žádném modelu)
-    for imp in ctrl.cooling_cfd.get("imported") or []:
+    for imp in (ctrl.cooling_cfd.get("imported") or []) if channels else []:
         items = imp.get("items") or []
         if not items:
             continue
@@ -159,7 +160,8 @@ def design_of(ctrl, cand):
         data["channels"] = {"items": copy.deepcopy(imp["items"] if imp else [])}
         data["standalone"] = True               # konce se uzavřou koncovou plochou potrubí, ne karoserií
         data["_platform"] = {"wheels": [(w.cx, w.cz, w.r, w.y_in) for w in plat.wheels],
-                             "ports": heatbox_ports(plat), "hb_box": plat.bbox_of("heatbox")}
+                             "ports": heatbox_ports(plat), "hb_box": plat.bbox_of("heatbox"),
+                             "plate_top": float(plat.z_top)}
         return Design(data)
     m = ctrl.models[cand["mi"]]
     for n in _path(m, cand["nid"]):
@@ -170,7 +172,8 @@ def design_of(ctrl, cand):
         for k, v in d["data"].items():
             data[k] = copy.deepcopy(v)
     data["_platform"] = {"wheels": [(w.cx, w.cz, w.r, w.y_in) for w in plat.wheels],
-                         "ports": heatbox_ports(plat), "hb_box": plat.bbox_of("heatbox")}
+                         "ports": heatbox_ports(plat), "hb_box": plat.bbox_of("heatbox"),
+                         "plate_top": float(plat.z_top)}
     return Design(data)
 
 
@@ -233,10 +236,29 @@ def _params(d):
     return "\n".join("%s = %r" % (k, json.loads(json.dumps(v, ensure_ascii=True))) for k, v in d.items()) + "\n"
 
 
-def _template(name, params):
+# šablony skriptů podle druhu dávky (batch["kind"]): na clusteru se vždy jmenují mesh.py a solve.py
+SCRIPT_TEMPLATES = {"auto": {"mesh.py": "car_mesh.py", "solve.py": "car_solve.py"}}
+
+
+def template_text(name):
+    """Šablona skriptu z remote/ s vloženými bloky jiných skriptů: řádek `#@@BLOK soubor.py:jmeno@@` se nahradí
+    úsekem mezi `# --- BLOK jmeno` a `# --- KONEC BLOKU jmeno` (skripty auta tak sdílejí části s mesh.py a solve.py)."""
     with open(os.path.join(REMOTE_DIR, name), encoding="utf-8") as fh:
         text = fh.read()
-    return text.replace("#@@PARAMS@@\n", _params(params), 1)
+
+    def block(m):
+        with open(os.path.join(REMOTE_DIR, m.group(1)), encoding="utf-8") as fh:
+            src = fh.read()
+        a = re.search(r"^# --- BLOK %s\b.*\n" % re.escape(m.group(2)), src, re.M)
+        b = re.search(r"^# --- KONEC BLOKU %s$" % re.escape(m.group(2)), src, re.M)
+        if a is None or b is None or b.start() < a.end():
+            raise ValueError("%s: blok %s v %s chybí" % (name, m.group(2), m.group(1)))
+        return src[a.end():b.start()]
+    return re.sub(r"^#@@BLOK ([\w.]+):(\w+)@@\n", block, text, flags=re.M)
+
+
+def _template(name, params):
+    return template_text(name).replace("#@@PARAMS@@\n", _params(params), 1)
 
 
 def item_setup(setup, cand_key):
@@ -416,6 +438,71 @@ def item_dir(batch, slug_, root=None):
     return os.path.join(root, batch["id"], "models", slug_)
 
 
+# ------------------------------------------------------------------ uzly
+FIRST_NODE = "n01"               # sem aplikace výpočet sama nepřesune (rozhodnutí uživatele), jen když se zaškrtne
+HELD = "čeká na výpočet přes víc uzlů"
+
+
+def node_status(cl):
+    """Stav uzlů jako Cluster.node_status (jen seznam). Uzel, který čeká, až na něm první uzel jeho skupiny spustí
+    výpočet auta, je tu vždycky obsazený, i kdyby ho Chronos hlásil jako volný; "seen" říká, jak ho hlásí. Pozná se
+    podle souboru workers/<uzel>.json, který jeho worker.sh každých 5 minut obnoví."""
+    find = "find %s/_auta/_batch/*/workers %s/_test_auta/*/workers -name '*.json' -mmin -12 -exec grep -l helps {} +"
+    nodes = cl.node_status()[0]
+    out = cl.run("bash -c %s" % _q(find % (REMOTE_ROOT, REMOTE_ROOT) + " 2>/dev/null; true"), timeout=30)[1]
+    held = set(re.findall(r"([^/\s]+)\.json\s", out + "\n"))
+    idle = [n["node"] for n in nodes if n["state"] in ("free", "busy") and (n.get("load") or 0.0) < 1.0]
+    return [dict(n, state="busy", who=HELD, seen=n["state"]) if n["node"] in held and n["node"] in idle else n
+            for n in nodes]
+
+
+def replace_busy(status, nodes, keep=(), last=()):
+    """Vybrané uzly podle jejich stavu (node_status): místo uzlu, který není volný, se vezme jiný volný – nejmíň
+    zatížený, nikdy první uzel clusteru ani uzly pro FEM. keep = uzly, za které se náhrada nehledá, last = uzly, které
+    se berou až nakonec (málo paměti). Vrací (volné uzly, {uzel, který volný není: náhrada nebo None}, další volné)."""
+    free = {n["node"]: n for n in status if n["state"] == "free"}
+    rest = sorted((k for k in free if k not in nodes and k != FIRST_NODE),
+                  key=lambda k: (k in last, free[k].get("load") or 0.0, k))
+    swap = {n: None for n in nodes if n not in free and n not in keep}
+    for n in list(swap)[:len(rest)]:
+        swap[n] = rest.pop(0)
+    return [n for n in (swap.get(n) or n for n in nodes) if n in free], swap, rest
+
+
+def and_list(names):
+    """Výčet do věty: „n05“, „n05 a n07“, „n05, n06 a n07“."""
+    return " a ".join(filter(None, (", ".join(names[:-1]), names[-1])))
+
+
+def swap_text(swap):
+    """Věta o náhradách z replace_busy: „Uzel n05 už není volný, místo něj je vybraný n12.“ """
+    old, gone, out = [n for n in swap if swap[n]], [n for n in swap if not swap[n]], []
+    if old:
+        out.append(("Uzly %s už nejsou volné, místo nich jsou vybrané %s." if len(old) > 1 else
+                    "Uzel %s už není volný, místo něj je vybraný %s.") % (
+                        and_list(old), and_list([swap[n] for n in old])))
+    if gone:
+        out.append(("Uzly %s už nejsou volné a náhrada za ně není." if len(gone) > 1 else
+                    "Uzel %s už není volný a náhrada za něj není.") % and_list(gone))
+    return " ".join(out)
+
+
+def swap_checked(status, wanted, user, last=()):
+    """Zaškrtnuté uzly po načtení stavu: místo uzlu, který si mezitím vzal někdo jiný, se zaškrtne jiný volný. Uzly,
+    na kterých počítá nebo čeká vlastní dávka, zůstanou. Vrací (zaškrtnuté uzly, {uzel: náhrada})."""
+    mine = [n["node"] for n in status if n["state"] == "busy" and (n.get("who") or "").startswith((user + " ", HELD))]
+    swap = {n: new for n, new in replace_busy(status, wanted, mine, last)[1].items() if new}
+    return [swap.get(n, n) for n in wanted], swap
+
+
+def free_nodes(cl, nodes, progress=None, last=()):
+    """Uzly pro spuštění podle stavu těsně před ním (replace_busy): (uzly, další volné uzly)."""
+    use, swap, rest = replace_busy(node_status(cl), nodes, last=last)
+    if swap and progress:
+        progress(swap_text(swap))
+    return use, rest
+
+
 # ------------------------------------------------------------------ cluster
 def upload_batch(cl, batch, progress=None, root=None):
     """Nahraje dávku na Chronos (~/SKODA/...)."""
@@ -427,8 +514,13 @@ def upload_batch(cl, batch, progress=None, root=None):
             progress("Nahrávám %d/%d: %s" % (i + 1, len(batch["items"]), it["label"]))
         local = os.path.join(bdir, "models", it["slug"])
         rd = it["remote_dir"]
-        cl.upload({n: Path(os.path.join(local, n)) for n in ("case.json", "mesh.py", "solve.py", "run_item.sh")}, rd)
-        cl.upload({"system.stl": Path(os.path.join(local, "geometry", "system.stl"))}, rd + "/geometry")
+        files = ["case.json", "mesh.py", "solve.py", "run_item.sh"]
+        if os.path.isfile(os.path.join(local, "item.env")):          # limity a paměť jen pro tento návrh (dávky aut)
+            files.append("item.env")
+        cl.upload({n: Path(os.path.join(local, n)) for n in files}, rd)
+        # geometrie auta je velká (~100 MB) – posílá se komprimovaná, rozbalí ji run_item.sh
+        stl = "system.stl.gz" if os.path.isfile(os.path.join(local, "geometry", "system.stl.gz")) else "system.stl"
+        cl.upload({stl: Path(os.path.join(local, "geometry", stl))}, rd + "/geometry")
     items_txt = "".join("%s %s\n" % (it["slug"], cl.abspath(it["remote_dir"])) for it in batch["items"])
     with open(os.path.join(REMOTE_DIR, "worker.sh"), encoding="utf-8") as fh:
         worker = fh.read()
@@ -436,19 +528,22 @@ def upload_batch(cl, batch, progress=None, root=None):
                "worker.sh": worker}, batch["remote_dir"])
 
 
-def start_batch(cl, batch, nodes, np_per_node=12, env=None):
+def start_batch(cl, batch, nodes, np_per_node=12, env=None, groups=()):
     """Spustí worker na každém zvoleném uzlu (Chronos nemá plánovač: ssh nXX nohup ...). Licenci ANSYS bere Fluent
     z nastavení clusteru (aplikace ji neposílá).
-    env: další proměnné prostředí pro run_item.sh (testovací dávka: kratší MESH_TIMEOUT, SOLVE_TIMEOUT)."""
+    env: další proměnné prostředí pro worker.sh a run_item.sh (testovací dávka: kratší MESH_TIMEOUT, SOLVE_TIMEOUT,
+    dávky aut: HOLD, GROUP_ALL).
+    groups: skupiny uzlů, které mají výpočty velkých aut počítat společně (worker.sh: "n03,n04 <značka spuštění>")."""
     bd = cl.abspath(batch["remote_dir"])
     started, errors = [], []
+    group = {n: " %s %d" % (",".join(g), time.time()) for g in groups if len(g) > 1 for n in g}
     env = "".join("%s=%s " % (k, _q(str(v))) for k, v in (env or {}).items() if re.fullmatch(r"[A-Z_][A-Z0-9_]*", k))
     for node in nodes:
         # na pozadí jen worker (výstup do logu) – ssh se hned vrátí. Do 20. 12. 2026 tu bylo `cd ... && nohup ... &`:
         # bash poslal na pozadí celý řetěz i s výstupem ssh, příkaz visel až do konce workeru a po 40 s hlásil
         # „trval příliš dlouho“, i když worker běžel (dávky pak měly v batch.json prázdné "nodes")
-        cmd = ("cd %s || exit 1; %snohup bash worker.sh %s %d > worker_%s.log 2>&1 < /dev/null & echo SPUSTENO $!" %
-               (_q(bd), env, batch["id"], int(np_per_node), node))
+        cmd = ("cd %s || exit 1; %snohup bash worker.sh %s %d%s > worker_%s.log 2>&1 < /dev/null & echo SPUSTENO $!" %
+               (_q(bd), env, batch["id"], int(np_per_node), group.get(node, ""), node))
         why = None
         try:
             code, o, e = cl.node_run(node, "bash -c %s" % _q(cmd), timeout=40)
@@ -521,10 +616,10 @@ def _refresh_transient(line):
     return _params({"TRANSIENT": new})
 
 
-def regenerate_script(text, name):
+def regenerate_script(text, name, template=None):
     """Skript návrhu (mesh.py / solve.py) z aktuální šablony se zachovanými parametry návrhu (řádky NAME = ... za
-    úvodní hlavičkou; u solve.py numerika nestacionárního dopočtu z aktuální verze). Vrací nový text, nebo None,
-    když parametry nejde najít."""
+    úvodní hlavičkou; u solve.py numerika nestacionárního dopočtu z aktuální verze). template: jméno šablony v
+    remote/, když se liší od jména skriptu (dávky aut). Vrací nový text, nebo None, když parametry nejde najít."""
     lines = text.splitlines(keepends=True)
     i = next((k for k, ln in enumerate(lines) if re.match(r"[A-Z][A-Z0-9_]* = ", ln)), None)
     if i is None:
@@ -536,8 +631,7 @@ def regenerate_script(text, name):
     if name == "solve.py" and not any(ln.startswith("TEST = ") for ln in block):   # test si nechá svou numeriku
         block = [_refresh_transient(ln) if ln.startswith("TRANSIENT = ") else ln for ln in block]
     params = "".join(block)
-    with open(os.path.join(REMOTE_DIR, name), encoding="utf-8") as fh:
-        tpl = fh.read()
+    tpl = template_text(template or name)
     if "#@@PARAMS@@\n" not in tpl:
         return None
     return tpl.replace("#@@PARAMS@@\n", params if params.endswith("\n") else params + "\n", 1)
@@ -553,12 +647,13 @@ def refresh_item_scripts(cl, batch, slug_, root=None):
         return []
     local = item_dir(batch, slug_, root)
     done = {}
+    templates = SCRIPT_TEMPLATES.get(batch.get("kind"), {})
     for name in ("mesh.py", "solve.py"):
         p = os.path.join(local, name)
         if not os.path.isfile(p):
             continue
         with open(p, encoding="utf-8") as fh:
-            new = regenerate_script(fh.read(), name)
+            new = regenerate_script(fh.read(), name, templates.get(name))
         if new is None:
             continue
         with open(p, "w", encoding="utf-8", newline="\n") as fh:
@@ -572,7 +667,7 @@ def refresh_item_scripts(cl, batch, slug_, root=None):
     return sorted(done)
 
 
-def resume_batch(cl, batch, nodes, np_per_node=12, retry=()):
+def resume_batch(cl, batch, nodes, np_per_node=12, retry=(), root=None, groups=(), env=None):
     """Spustí existující dávku na dalších uzlech: chybí-li na clusteru (nahrání se dřív nepovedlo), nahraje ji,
     smaže STOP, uvolní návrhy `retry` (spočítají se znovu, hotová síť se použije) a spustí workery. Každý návrh si
     worker bere atomickým mkdir, takže rozběhnuté návrhy se nezdvojí. Skripty dávky (worker.sh) se znovu
@@ -580,9 +675,9 @@ def resume_batch(cl, batch, nodes, np_per_node=12, retry=()):
     návrhy `retry` neběží, a tak dostanou mesh.py, solve.py a run_item.sh z aktuální verze aplikace."""
     have = {n for n, _s, _m in cl.listdir(batch["remote_dir"])}
     if not {"items.txt", "worker.sh"} <= have:
-        upload_batch(cl, batch)
+        upload_batch(cl, batch, root=root)
     for s in retry:                         # znovu počítané návrhy dostanou opravené skripty (neběží, přepis je bezpečný)
-        refresh_item_scripts(cl, batch, s)
+        refresh_item_scripts(cl, batch, s, root)
     bd = cl.abspath(batch["remote_dir"])
     cmd = "cd %s && rm -f STOP" % _q(bd) + "".join(" && rm -rf %s" % _q("claims/" + s) for s in retry
                                                     if re.fullmatch(r"[A-Za-z0-9_.-]+", s))
@@ -590,7 +685,7 @@ def resume_batch(cl, batch, nodes, np_per_node=12, retry=()):
     if code not in (0, None):
         raise RuntimeError("dávku nejde připravit ke spuštění: %s" % (err or "").strip()[:200])
     before = list(batch.get("nodes") or [])
-    started, errors = start_batch(cl, batch, nodes, np_per_node)
+    started, errors = start_batch(cl, batch, nodes, np_per_node, env, groups)
     batch["nodes"] = before + [n for n in started if n not in before]
     return started, errors
 
@@ -687,7 +782,8 @@ def stop_batch(cl, batch):
     cl.run("touch %s/STOP" % _q(cl.abspath(batch["remote_dir"])), timeout=20)
 
 
-ITEM_LOGS = ("log.mesh", "log.solve", "mesh_info.json", "run.log", "state.json", "env.txt")
+ITEM_LOGS = ("log.mesh", "log.solve", "mesh_info.json", "run.log", "state.json", "env.txt", "pamet.log",
+             "log.mesh.pokus1", "log.mesh.pokus2", "log.spojeni1", "log.spojeni2", "log.spojeni3")
 
 _RES_HEAD = re.compile(r"^\s*iter\s+continuity\s")
 _RES_ROW = re.compile(r"^\s*\d+\s+((?:[-+]?\d\.\d+e[-+]\d+\s+)+)\d+:\d\d:\d\d\s+\d+\s*$")
@@ -758,18 +854,29 @@ def residual_text(run):
     return ", ".join(parts)
 
 
+def up_to_date(path, size, mtime):
+    """Soubor z clusteru už je stažený: má stejnou velikost a od stažení se tam nezměnil (nový výpočet na stejné síti
+    dává soubory stejné velikosti)."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False
+    return st.st_size == size and st.st_mtime >= (mtime or 0)
+
+
 def results_plan(cl, batch, slug_, with_volume="none", root=None):
     """Soubory results/ jednoho návrhu, které je třeba stáhnout: [(vzdálená cesta, lokální cesta, velikost)].
     with_volume: "none" | "mid" (jen prostřední rychlost) | "all". Soubory .cas.h5/.dat.h5 zůstávají na clusteru,
-    už stažené soubory stejné velikosti se přeskočí. Ze složky návrhu se přidají i logy (ITEM_LOGS), které v results/
-    nejsou – u návrhu, který spadl (síť i výpočet), jsou jen tam. FileNotFoundError, když na clusteru není nic."""
+    už stažené nezměněné soubory se přeskočí. Stav a logy (ITEM_LOGS) se berou přímo ze složky návrhu: v results/ je
+    jen jejich kopie, a když se návrh počítá znovu, tak z minulého pokusu. FileNotFoundError, když na clusteru není
+    nic."""
     root = root or LOCAL_ROOT
     it = next(i for i in batch["items"] if i["slug"] == slug_)
     rd = it["remote_dir"] + "/results"
     local = os.path.join(item_dir(batch, slug_, root), "results")
-    files = cl.listdir(rd)
-    have = {n for n, _s, _m in files}
-    logs = [(n, s) for n, s, _m in cl.listdir(it["remote_dir"]) if n in ITEM_LOGS and n not in have]
+    logs = [f for f in cl.listdir(it["remote_dir"]) if f[0] in ITEM_LOGS]
+    have = {n for n, _s, _m in logs}
+    files = [f for f in cl.listdir(rd) if f[0] not in have]
     if not files and not logs:
         raise FileNotFoundError(rd)
     vols = sorted(n for n, _s, _m in files if n.startswith("volume_"))
@@ -784,18 +891,18 @@ def results_plan(cl, batch, slug_, with_volume="none", root=None):
         mid = sp[len(sp) // 2]
         keep_vol = {n for n in vols if speed(n) == mid}
     plan = []
-    for name, size, _mt in files:
+    for name, size, mtime in files:
         if name.endswith(".cas.h5") or name.endswith(".dat.h5"):
             continue
         if name.startswith("volume_") and name not in keep_vol:
             continue
         dst = os.path.join(local, name)
-        if os.path.isfile(dst) and os.path.getsize(dst) == size:
+        if up_to_date(dst, size, mtime):
             continue
         plan.append((rd + "/" + name, dst, int(size)))
-    for name, size in logs:
+    for name, size, mtime in logs:
         dst = os.path.join(local, name)
-        if os.path.isfile(dst) and os.path.getsize(dst) == size:
+        if up_to_date(dst, size, mtime):
             continue
         plan.append((it["remote_dir"] + "/" + name, dst, int(size)))
     return plan

@@ -1,7 +1,8 @@
 # Aero Challenge Designer – projekt pro ŠKODA Aero Challenge V
 
 Desktopová aplikace (Python, PySide6 + PyVista/VTK, gmsh pro STEP) pro návrh karoserie modelu auta a jeho
-chladicí soustavy (vzduchové kanály k heatboxu) a pro CFD výpočty chlazení na clusteru Chronos (ANSYS Fluent).
+chladicí soustavy (vzduchové kanály k heatboxu) a pro CFD výpočty chlazení a celého auta v tunelu na clusteru Chronos
+(ANSYS Fluent).
 Uživatelské rozhraní i komentáře v kódu jsou **česky**. Tým je studentský (VUT FSI).
 
 - Spuštění: `.venv\Scripts\python -m aero_designer` (nebo zástupce / `Spustit Aero Challenge Designer.pyw`).
@@ -17,25 +18,40 @@ mm; x podélně (**předek auta = −x**), y příčně (levý bok −y, pravý 
 | Modul | Co dělá |
 |---|---|
 | `platform_step.py` | Načtení platformy ze STEP (gmsh), kategorie dílů, odvozené rozměry. **Heatbox se vždy nahradí** podrobným modelem `resources/heatbox_full.stp` (hotend, dráty, šroub; vnitřní díly mají `Part.inner=True`). **Interiér se vždy nahradí** aktuálním modelem `resources/interier.stp` (KOPYTO_FINAL z 20. 12. 2026, `_replace_interior`: střed v x, y a dno jako interiér platformy). |
-| `geometry.py` | Parametrická karoserie: boční obrys, půdorys, průřezy, podběhy; `Design` (návrh), `body_key()` pro paměť odvozených tvarů. Podrobnosti bočního obrysu v oddílu Boční obrys. |
+| `geometry.py` | Parametrická karoserie: boční obrys, půdorys, průřezy, podběhy; `Design` (návrh), `body_key()` pro paměť odvozených tvarů, sklony zádě (`tail`, `gentle_tail`). Podrobnosti v oddílech Boční obrys a Průřezy, konec karoserie a odtržení proudu. |
 | `channels.py` | Kanály (trubice): osa, rámce, průřezy, NACA sání, zrcadlení, napojení na otvory heatboxu (`heatbox_ports`). Sestavené kanály se pamatují (`_BUILT`). |
 | `model.py` | Projekt `.acd` (JSON), modely, historie kroků se odbočkami, rozpracované změny, undo/redo. |
-| `editor2d.py`, `viewport3d.py`, `widgets.py`, `mainwindow.py` | 2D editor (Bok / Půdorys / Čelo; meze bodů obrysu `move_side_point` / `side_bounds`), 3D pohled, panely, hlavní okno. |
+| `editor2d.py`, `viewport3d.py`, `widgets.py`, `mainwindow.py` | 2D editor (Bok / Půdorys / Čelo; meze bodů obrysu `move_side_point` / `side_bounds` a půdorysu `move_plan_point` / `plan_limit`, ostré hrany průřezů `set_sharp` / `set_link`), 3D pohled, panely, hlavní okno. |
 | `rules.py` | Kontrola geometrických pravidel soutěže (rozměry, kola, interiér, heatbox, kanály). |
 | `cut.py` | Vyříznutí kanálů z karoserie (implicitní pole), NACA rampa. Zobrazení `cut()` = přibližná pole s přesahem stěn (síť neuzavřená). Export STL `closed_body()` = přesná vzdálenost od sítí (VTK), zjemnění karoserie u řezu, sešití švů (`stitch`) → uzavřená síť (ověřeno na všech projektech; neuzavře se jen kanál, který vede sám přes sebe). |
+| `experiments.py` | Krok Experimenty: vířiče (velikost z mezní vrstvy `size`, umístění `evaluate`, návrh řady `suggest`, vložení do uzavřené sítě `add_vanes`) a vzduchové clony (`make_curtain`). Počítá se ve vlákně a pamatuje; okno se ptá jen na hotové (`ready`). Oddíl Experimenty. |
+| `exp_panel.py`, `exp_cfd.py` | Panel kroku Experimenty; buňky na vířičích (`vane_cell`) a místa s jemnější sítí za nimi a u clony (`zones`). |
 | `pose.py` | Poloha a otočení heatboxu / interiéru v návrhu. |
-| `collision.py` | Kolize heatboxu, interiéru a podvozku (deska, držáky, kola s nápravami): přesná znaménková vzdálenost od sítí (mřížka trojúhelníků + pseudonormály, vnitřek z paprsků), heatbox = plná krychle + šroub. Posun / otočení dílu se zastaví v dotyku (přesah `TOL` 0,1 mm), při tažení klouže; `resolve` odsune díl z kolize, `default_layout` = výchozí rozmístění bez kolizí. Staví se na pozadí po načtení platformy (~3 s). |
+| `collision.py` | Kolize heatboxu, interiéru a podvozku (deska, držáky, kola s nápravami): přesná znaménková vzdálenost od sítí (mřížka trojúhelníků + pseudonormály, vnitřek z paprsků), heatbox = plná krychle + šroub. Posun / otočení dílu se zastaví v dotyku (přesah `TOL` 0,1 mm), při tažení klouže; `resolve` odsune díl z kolize, `default_layout` = výchozí rozmístění nového modelu (interiér uprostřed mezi koly, zvednutý nad držáky náprav, heatbox hned za ním). Staví se na pozadí po načtení platformy (~3 s). |
 | `cooling_cfd.py`, `cfd_heatbox.py` | Geometrie pro CFD vnitřního proudění: stěny kanálů, vstupy/výstupy, skořepina heatboxu, vnitřní díly (`inner_parts`: hotend, dráty, šroub), bod tekutiny (`fluid_point`), vlastnosti vzduchu (`air_props`). |
-| `cfd_batch.py`, `cfd_send.py`, `cluster.py`, `remote/` | Dávky na cluster Chronos (SSH/SFTP), skripty Fluent Meshing (`mesh.py`) a solveru (`solve.py`), `run_item.sh`, `worker.sh`. |
+| `cfd_batch.py`, `cfd_send.py`, `cluster.py`, `remote/` | Dávky na cluster Chronos (SSH/SFTP), stav uzlů a náhrada obsazených (`node_status`, `replace_busy`), skripty Fluent Meshing (`mesh.py`) a solveru (`solve.py`), `run_item.sh`, `worker.sh`. |
 | `cfd_rerun.py` | Přepočet stažených výsledků s novým heatboxem: z dávky vezme `geometry/system.stl` (stěny kanálů, vstupy, výstupy) a polohu heatboxu (`hb_frame`, u starších dávek ze skořepiny ve STL), heatbox nahradí současným modelem a připraví novou tepelnou dávku (`batch["source"]`, `case["source"]`). Tlačítko Přepočítat s novým heatboxem v Nastavení, dialog `cfd_send.RerunDialog` (návrhy, rychlosti, síť, uzly). Tlačítko **Přepočítat** v Odeslání (`recompute`, jen dávky s novým heatboxem – `batch_compatible`): stejná dávka znovu jako nová dávka (`source.kind = "prepocet"`) se stejnými návrhy, rychlostmi, nastavením a sítí, ale s aktuálním heatboxem, skripty i jejich parametry; nová síť i výpočet, původní výsledky zůstanou. |
 | `cfd_test.py` | Testovací dávka (tlačítka **Testovací dávka** a **Stáhnout výsledek testu** v Odeslání): první zaškrtnutý návrh na prvním zaškrtnutém volném uzlu, hrubá síť, jedna rychlost (35 m/s), zkrácený ustálený výpočet (300 iterací) a krátký dopočet (τ/20, okno 0,5 τ vynuceně prodloužené na 1,5 τ, ve 3. kroku průměru umělá divergence → obnova ustáleného řešení ze zálohy a opatrné opakování; `TEST` v solve.py, ~1 h, limity MESH_TIMEOUT 2 h, SOLVE_TIMEOUT 4 h). Na clusteru `~/SKODA/_test/<id>/`, lokálně `cfd_tests/<id>/` (není v gitu ani ve Výsledcích): `cluster/` stažené logy, summary.json, `probe.json` (co Fluent umí a jak je nastaven po nastavení, po přepnutí do času, po nastavení dopočtu a na konci), `env.txt` (uzel, jádra, Fluent, numpy, limity, zátěž), exporty; `report.txt` vyhodnocení (OK / POZOR / CHYBA). Podklad pro rozbor před ostrou dávkou. |
-| `cfd_results.py` | Tab Výsledky: stažení, srovnání (tepelné: Q, G, h̄, ε, T výstupu, Q/D; starší průtokové: K, φ, ṁ, u ve středu HB), řezy heatboxem (i teplota; přepínač Síť výpočtu, lupa a kolečko myši), mapa tepelného toku po hotendu, proudnice (rychlost / teplota). |
+| `cfd_results.py` | Tab Výsledky: stažení, srovnání (tepelné: Q, G, h̄, ε, T výstupu, Q/D; starší průtokové: K, φ, ṁ, u ve středu HB) jako sloupce nebo Paretova fronta, řezy heatboxem (i teplota; přepínač Síť výpočtu, lupa a kolečko myši), mapa tepelného toku po hotendu, proudnice (rychlost / teplota). |
+| `car_cfd.py` | CFD celého auta v tunelu: nastavení (`default_setup`, `merged_setup`), vzduch, oblast tunelu (`tunnel_box`), geometrie pro síťovač (`build_geometry`), rozdělení vztlaku na nápravy (`split_lift`), stabilita, body. |
+| `car_batch.py` | Dávky aut: výběr z otevřeného projektu, sítě a iterace (`MESH_PRESETS`, `ITER`, otisk velikostí sítí `recipe`), odhad počtu buněk konkrétního auta (`mesh_cells`), času a paměti (`estimate`), rozdělení uzlů mezi výpočty (`plan`), složka auta pro cluster (`prepare_item`), odeslání, stav, dopočítání; Test simulací (`prepare_test`) a Convergence study (`prepare_study`, sítě `study_jobs`). Nahrání, workery a stahování jsou společné s `cfd_batch.py` (`batch["kind"] = "auto"`). |
+| `car_eval.py` | Vyhodnocení aut bez GUI: stav auta v dávce, síly a jejich nejistota (`mean_error`), stabilita, chlazení, body, průběh po iteracích, průtok kanály; `mixed` = proč zaškrtnutá auta nejdou přímo srovnat (jiná síť nebo nastavení). |
+| `car_test.py` | Test simulací: stažení testu nebo studie (`fetch`) a report (`evaluate`: tabulka zadáno × ve Fluentu, síť, síly, teplo, paměť, čas) do `report.txt` a `report.json`; napíše i to, jestli se může spustit Convergence study (`no_study`) a jestli funguje výpočet přes víc uzlů (`pair`) a opatrné opakování po divergenci (`careful`). Po změně vyhodnocení testu nebo studie zvýšit `EVAL`: krok CFD pak starší report sám obnoví ze stažených podkladů (`renew`). |
+| `car_study.py` | Convergence study: stejné auto na třech nebo čtyřech sítích při 35 m/s, řád konvergence, odhad bez chyby sítě a nejistota (GCI), která síť stačí. |
+| `car_panel.py` | Krok CFD, záložka **Nová simulace**: `CarStep` (společný stav a práce ve vláknech: odeslání dávky, testu a studie, stažení), `CarList`, `ChronosPanel`, `CarSetupPanel`. |
+| `car_testbox.py` | Box nad Chronosem (`TestBox`): tlačítka Test simulací a Convergence study, stažení, otevření vyhodnocení a tabulka průběhu (`RunTable`; texty řádků dává `run_state`, závěr `_note`). |
+| `car_results.py` | Krok CFD, záložka **Vyhodnocení výsledků**: `Results` (dávky, zaškrtnutá auta, zobrazené auto, stažení, Spustit / dopočítat, Zastavit, smazání), vlevo `BatchList` a `BatchBox`, vpravo `ResultPanel` (čísla auta, co kreslit ve 3D), stránka `BatchPage` (stav dávky, vyhodnocení testu nebo studie, záznam práce). |
+| `car_scene.py` | Výsledky ve 3D okně místo auta z projektu (`CarScene`): barvy na povrchu, řezy (veličina, síť výpočtu nebo obojí), proudnice. Data vrstvy připraví `Layer.ask` ve vlákně, při tažení posuvníku se kreslí i mezistavy; stupnice `Legend` ukazuje i hodnotu pod kurzorem. |
+| `car_flow.py` | Proud uložený výpočtem na mřížkách (`flow_<případ>.npz`): hodnoty v bodech, proudnice, které neprojdou stěnou (`Walls`; kam až se nakreslí, řídí `Lines.show`), řez v libovolné poloze, kontrola proti řezu ze sítě (`compare_slice`). Uložené roviny sítě výpočtu (`cuts`, `cut`). |
+| `car_charts.py` | Stránky místo 3D okna: Srovnání, Průběh, Řezy, Kanály; graf studie `ConvergenceChart` na stránce Dávka. Grafy mají rozměry v pixelech a kreslí se, až když jsou vidět; barvy v `COL`. |
+| `pareto.py` | Paretova fronta: výpočet (`front`, `beaten_by`) a graf `FrontChart` (jména bodů bez překrývání, bublina s důvodem, klik vybere návrh). Společné pro Srovnání aut a okno CFD chlazení. |
+| `remote/car_mesh.py`, `remote/car_solve.py` | Síť a výpočet auta (na clusteru se jmenují `mesh.py`, `solve.py`). Společné funkce se při generování vkládají z úseků `# --- BLOK jméno` … `# --- KONEC BLOKU jméno` v `mesh.py` a `solve.py` (řádek `#@@BLOK solve.py:teplo@@`) – změna bloku platí pro oba druhy dávek. |
 | `cooling_import.py`, `inventor_io.py` | Import chladicí soustavy z Inventoru / STEP do kanálů. |
 | `updater.py`, `shortcuts.py`, `local_settings.py` | Aktualizace, zástupci, nastavení jen pro tento počítač (QSettings). |
 
 ## CFD chladicí soustavy (současný stav – tepelný výpočet, fáze 1)
 - Vnitřní proudění **s přenosem tepla**: vstupy (otvory v karoserii) → kanály → heatbox s hotendem → výstupy.
-  Vnější obtékání karoserie se zatím nepočítá (plánováno později).
+  Vnější obtékání počítá zvlášť krok CFD (oddíl CFD celého auta v tunelu).
 - Okrajové podmínky: vstup celkový tlak `p0 = Cp0·q` a celková teplota T∞ (`air_T`), výstupy statický tlak (Cp
   výstupu) a zpětný proud T∞, rychlosti 25/35/45 m/s (rychlost měření chlazení pravidla neuvádějí). Zóna `hotend`
   (blok + patrona + snímač) má pevnou teplotu `hot_T` = 60 °C; `hb_wires`, `heatbox` a kanály jsou adiabatické.
@@ -171,21 +187,263 @@ mm; x podélně (**předek auta = −x**), y příčně (levý bok −y, pravý 
   starší dávky je nemají = **starší výpočet průtoku se starým heatboxem s prázdnou dutinou** – zůstávají jen pro
   prohlížení (průtokové sloupce), nové dávky jsou vždy tepelné. Oba druhy nejsou přímo srovnatelné.
 
-## Rozpracováno (stav 22. 12. 2026) – odsud navázat
-- **Běží dávka `20261220_232338`** = Přepočítat dávky 19. 12. (27 návrhů, standardní síť, 35 m/s, dopočet auto, τ/80,
-  okno 3 τ, skripty z 429fed9 s pojistkami). Staženo během výpočtu 21. 12. ~15:50: 12 hotových, 13 počítá (7 z nich
-  už má průběžný ustálený výsledek – ve Výsledcích „dopočet běží“), 2 ve frontě (`import_dlouha_side`,
-  `model_a_platforma`). Žádný hotový dopočet nedivergoval, ani model_c / model_c_wide a další sítě se stair-step
-  prizmaty (minule divergovaly) – všechny Coupled, `avg_converged`. U sítí se stair-step prizmaty zkrátil časový rozpočet
-  okno pod 3 τ (c3 2,4 τ, dlouha_side_kapota 2,8 τ; ustálený výpočet ~5 h, pak „zbývá 15 h → nejvýš 258 kroků“).
-- Průběžné pořadí (Q s účinností šroubu, W): O1_up 19,5, O1 19,25, O2 19,2, O2_up 19,1, dlouha_side_kapota 18,6,
-  C3 17,2, Model A 16,7 … kratka_jen_kapota 11,7. Q/D nejlepší Model C 188 a Model B 185 (O1_up 59). ε 0,04–0,09
-  (vzduch se ohřeje o 2–3,5 K; ε ≈ 1 − exp(−h·A/(ṁ·cp)), hotend má jen ~20–25 cm²).
-- Další kroky: (1) po doběhnutí stáhnout znovu a rozebrat (pořadí Q, Q/D, ε, srovnání s dávkou 19. 12. – tam dopočty
-  běžely se SIMPLE; jejich ustálené Q je proti dnešnímu časovému průměru jen o 0–2 % nižší, např. O1_up 19,50 / 19,51,
-  O2 18,85 / 19,17; okna kratší než 3 τ); (2) studie kroku τ/40 proti τ/80 (O1_up, O2_up,
-  C1_up) – při rozdílu Q < 1–2 % výchozí τ/40 (poloviční cena, okno se vejde do rozpočtu); (3) případně úprava sítě
-  u šikmo seříznutých výstupů (stair-step prizmata); (4) fáze 2: vnější obtékání karoserie.
+## CFD celého auta v tunelu (od 23. 12. 2026, sítě a výpočet upravené 26. 12. 2026 podle Convergence study)
+- Celé auto v měřicí části tunelu LÚ (700 × 500 × 2000 mm) i s kanály, heatboxem a hotendem (60 °C). Z jednoho výpočtu
+  vyjde odpor, vztlak na obou nápravách a chladicí výkon při 25, 35 a 45 m/s. Kola se netočí, snímače ani stojan se
+  nemodelují. **Rozhodnutí uživatele:** auta se berou vždy z otevřeného projektu (konec každé větve a aktuální krok
+  každého modelu, i bez kanálů), dřív simulované soustavy (O1, O2 …) se nepřenášejí; přesnost se ověřuje na vlastním
+  autě: sítě ověřila Convergence study s C1, druhý model turbulence zbývá.
+- **Vstupy** (`car_cfd.default_setup`, v projektu jako `car_cfd`): mezera kolo–podlaha 12 mm (na fotkách z loňského finále
+  10,5–14 mm), střed auta 850 mm od začátku měřicí části, vzduch 25 °C a 983 hPa = 1,149 kg/m³ (displej tunelu
+  z loňského finále), turbulence na vstupu 0,5 % (odhad). Auto zakrývá asi 6,3 % průřezu; stěny tunelu se počítají
+  skutečné, bez korekce.
+- **Oblast** (`tunnel_box`): měřicí část x −850 až +1150 mm, před ní 400 mm s klouzavými stěnami (`tun_slip`: v síti stěna,
+  v solveru souměrnost), za ní 1000 mm k výstupu; y ±350, podlaha z = −18,5 − mezera, strop o 500 výš. Vstup rychlost,
+  výstup tlak, podlaha a stěny pevné.
+- **Geometrie** (`build_geometry`, 30–90 s, hlavně přesný řez kanálů): uzavřená karoserie s kanály (`cut.closed_parts`), stěny kanálů oříznuté
+  krychlí heatboxu, heatbox a jeho vnitřek z `cfd_heatbox`; z podvozku, kol, interiéru a podstavce heatboxu jen to, co
+  z karoserie vyčnívá. Kanály jsou otevřené do okolí, takže odpadají odhady Cp0 a Cp výstupů. Zóny: `tun_*`, `car_body`,
+  `car_payload` (vyčnívající interiér), `car_plate`, `car_holder`, `car_wheels_f` / `_r`, `wall_<kanál>`, `heatbox`,
+  `hotend`, `hb_*`. Karoserie, kterou nejde uzavřít, nebo kanál mimo otvor heatboxu = chyba a auto se neodešle; porušená
+  pravidla soutěže jen varují.
+- **Síť** (`MESH_PRESETS`): Fault-tolerant Meshing, poly-hexcore, mezní vrstva last-ratio, vždy odstupňovaná
+  (stair-step). **Rozhodnutí uživatele:** sítě nezhrubovat, jde i o přesnost; jedno auto může počítat na čtyřech uzlech;
+  nastavení a zjemnění musí být dobré pro každé možné auto. Pět sítí se liší měřítkem (`MESH_RATIO` 1,27 mezi
+  sousedními), jen kanály, heatbox, hotend a první vrstva (`SAME`) se od jemné sítě dál nezmenšují (chlazení je na ní
+  hotové a menší buňky v kanálech shodily výpočet). Stejné sítě používají dávky, Test simulací (hrubou) i Convergence
+  study. Odhady pro běžné auto (C1), tři rychlosti a 12 jader na uzel (kratší čas = každá rychlost se ustálí hned):
+
+  | Síť | Buněk | Karoserie [mm] | Kanály [mm] | První vrstva, počet | Čas | Paměť uzlu |
+  |---|---|---|---|---|---|---|
+  | hrubá (rychlá zkouška) | 2,0 mil. | 1,24–6,1 | 0,60–3,1 | 0,028 mm, 10 | 3–6 h | 20 GB |
+  | standardní (rychlé srovnání) | 3,5 mil. | 0,98–4,8 | 0,58–2,5 | 0,022 mm, 13 | 6–11 h | 26 GB |
+  | **jemná (výchozí, porovnání aut)** | 6,2 mil. | 0,77–3,8 | 0,46–1,95 | 0,017 mm, 16 | 10–19 h, na 4 uzlech 5–8 h | 39 GB |
+  | velmi jemná (ověření nejlepších) | 10,3 mil. | 0,61–3,0 | jako jemná | 0,017 mm, 18 | 10–19 h na 2 uzlech, 7–13 h na 4 | 38 GB, 26 GB |
+  | extra jemná | 17,2 mil. | 0,48–2,4 | jako jemná | 0,017 mm, 20 | 13–24 h na 3 uzlech, 11–20 h na 4 | 41 GB, 34 GB |
+
+  Čas a paměť jsou změřené (testy a studie): 6 s na milion buněk a iteraci i s vyhodnocením sil (`SEC_PER_MCELL`), paměť
+  uzlu = 5 GB uzel sám + 5,5 GB spuštěný Fluent bez sítě + 1,5 GB na milion buněk + 0,76 GB na milion ploch
+  (`SYSTEM_GB`, `FLUENT_GB`, `GB_PER_MCELL`, `GB_PER_MFACE`; na buňku 4 plochy), první uzel skupiny má až o 4 GB víc
+  (`GROUP_GB`). Mezní vrstva je u největších buněk karoserie asi 5 mm na všech sítích (poslední vrstva = 35 % buňky),
+  v kanálech a u hran tenčí.
+- **Místa s poloviční buňkou** (`car_cfd.ZOOM`, boxy z `refinement`), vybraná podle toho, kde se ve studii mezi sítěmi
+  měnily síly: každé kolo s podběhem, úplav 100 mm za ním nízko nad podlahou, záď (posledních 30 % délky auta po třech
+  stupních podle obrysu a 10 % za ní) a příď s hranou kapoty (14 %). Úplav za autem má buňky jako okolí auta do 0,6
+  délky auta (`WAKE`).
+- **Otisk sítí** (`car_batch.recipe`): každá dávka si pamatuje, s jakými velikostmi sítí vznikla. Když se změní, chce
+  box s testy nový Test simulací a Srovnání varuje, že auta nejsou na stejné síti (`car_eval.mixed`; stejně i u jiného
+  modelu turbulence nebo polohy auta). Auta srovnávat jen na stejné síti: chyba sítě je u nich podobná a z velké části
+  se odečte.
+- **Síť podle auta** (ověřeno na geometrii všech 13 aut z projektů a ve Fluentu na C4, třetí test): pevné velikosti by
+  úzkým místům nestačily.
+  - *Úzké kanály:* `duct_shapes` změří šířku kanálu; pod `NARROW` 9,9 mm se buňky zmenší úměrně šířce (`duct_size`), na
+    standardní síti jsou napříč aspoň 4 a mezní vrstvy k tomu (C4 na hrubé síti: 23–28 buněk i s vrstvami). Týká se C4
+    a Modelu G (štěrbiny 2–8 mm), C1–C3 mají 14–16 mm.
+  - *Kola:* při mezeře pod `TIGHT` 4,8 mm (Mezera u kola + Rozšíření oblouku) má kolo těsně kolem sebe ještě box se
+    čtvrtinovou buňkou (`tight_wheels`). Takové auto s kanály má na jemné síti podle odhadu 7,7 mil. buněk místo 5,7
+    a potřebuje dva uzly.
+  - *Štěrbina mezi kolem a vnitřní stěnou podběhu* (podle pravidel aspoň 2 mm): do `SLIT` 3 mm ji vyplní už geometrie
+    (`_slit_fill`), jinak ji obal na každé síti zacelí jinak a sítě by se nedaly porovnat.
+  - *Odhad buněk* (`mesh_cells`): po kontrole geometrie se z ploch, hran, kanálů a kol spočítá síť konkrétního auta
+    a podle ní čas, paměť a uzly. Proti šesti hotovým sítím (C1 na čtyřech, Model A a C4) vychází o −8 až +6 %. Rozsah
+    přes všech 13 aut: standardní 2,6–3,8 mil., jemná 4,8–6,9, velmi jemná 8,5–12,2, extra 15–22 mil. Jemnou síť unese
+    u každého z nich jeden uzel (nejvýš 42 GB), velmi jemnou dva, extra jemnou tři (Porsche 911 čtyři).
+- **Výplň objemu** (`set_fill` v `car_mesh.py`): úloha Update Region Settings mění výplň jen u oblastí v seznamech `Region…`
+  (nové hodnoty) a `OldRegion…` (původní); samotnou tabulku `AllRegion…` Fluent přijme, ale neudělá nic. Skript proto
+  výplň po nastavení přečte zpátky (`GlobalSettings.FTMRegionData`) a když nesedí, zkusí to znovu (nejvýš třikrát, potom
+  ještě v úloze Generate the Volume Mesh). Výsledek je v `mesh_info.json` (`fill_want`, `fill`). Druhý test potvrdil,
+  že to funguje (79 % mnohostěnů, 21 % krychlí, síť napoprvé). Stejnou chybu má `mesh.py`: všechny sítě chlazení jsou
+  hexcore se čtyřstěny. Kvůli srovnatelnosti dávek se to tam nemění.
+- **Kvalita a opakování sítě:** pár nejhorších buněk stačí, aby výpočet divergoval. Síťovač proto vylepšuje buňky už od
+  ortogonální kvality 0,1 (`QUALITY`, argument `OrthogonalQuality` úlohy Generate the Volume Mesh; Fluent má sám 0,04)
+  a na zbylé použije řešič Poor Mesh Numerics. Stupeň 0 poly-hexcore, 1 totéž s výchozí mezí 0,04, 2 hexcore s méně
+  vrstvami, 3 navíc s tenčí mezní vrstvou. Po nepovedené objemové síti skript vypíše `>> OPAKOVAT` a `run_item.sh`
+  spustí síťovač znovu od začátku o stupeň výš (`mesh_relax.txt`, nejvýš 4 pokusy); stejně po zaseknutí, časovém limitu
+  a pádu Fluentu. Průběh paměti zapisuje do `pamet.log`.
+- **Výpočet přes víc uzlů** (jen auta; dávky chlazení berou vždy jeden uzel): síť vznikne na jednom uzlu, výpočet může běžet
+  na dvou až čtyřech najednou (`MAX_GROUP`). **Rozhodnutí uživatele:** co se nevejde do paměti jednoho uzlu, má běžet
+  paralelně (jde i o přesnost, ne jen o rychlost); když je uzlů víc než aut, rozdělí se mezi auta všechny; uzly, které čekají
+  na síť, zůstanou zabrané; místo obsazeného uzlu se vezme jakýkoli jiný volný kromě prvního (n01) a uzlů pro FEM.
+  - Kolik uzlů auto potřebuje, určí předem odhad (`estimate`, nejvýš `SAFE_GB` 44 GB na uzel) a na clusteru znovu skutečný
+    počet buněk a ploch sítě (`pick_nodes` v `run_item.sh`). Když síť vyjde větší a do paměti se nevejde, vezme si skript
+    další volné uzly ze `spare.txt` (`grow_nodes`, nejvýš 8 celkem); bez nich skončí a napíše, kolik uzlů potřebuje.
+    Transition SST potřebuje na jemnou a velmi jemnou síť dva uzly, na extra jemnou čtyři.
+  - **Rozdělení** (`plan`): při aspoň tolika autech jako uzlech počítá každý uzel jedno auto a skupiny mají jen výpočty, které
+    jeden uzel neunese (počítat auta jedno po druhém na všech uzlech je pomalejší: zrychlení je menší než počet uzlů a síť
+    dělá vždy jen jeden). Když je uzlů víc než aut, rozdělí se mezi auta všechny (`own_groups`); další uzel dostane auto jen,
+    když ho zrychlí aspoň o 5 % (`WORTH`). n04 má jen 39 GB: do skupin pro velké sítě nepatří a jemnou síť sám
+    nevezme, počítá s tím plán i odhad času (`fits`, `pick_nodes` v `car_batch.py`). Když výpočet přes víc uzlů
+    v posledním testu nefungoval, dostanou skupinu jen auta, která ji musí mít.
+  - Skupinu spustí `worker.sh <id> <jader> n03,n04 <značka>` na každém uzlu; první ji vede, ostatní čekají na síť a po velkých
+    výpočtech berou auta samy. S `GROUP_ALL=1` bere skupina i auta, která by se vešla na jeden uzel.
+  - **Držení uzlů** (`HOLD=1`, `hold` ve `worker.sh`; jen auta, jejich testy a studie): Chronos nemá plánovač a uzel, na kterém
+    nic neběží, ukazuje ostatním jako volný. Worker se proto na svůj uzel přihlásí terminálem a `chronos status` pak hlásí
+    „is connected“; přihlášení skončí s workerem. Druhý test potvrdil, že to tak Chronos opravdu hlásí (čekající n22 byl
+    obsazený; `batch["test"]["held"]`, řádek v reportu). Aplikace bere čekající uzly jako obsazené vždycky (`cfd_batch.node_status`).
+  - **Náhrada obsazeného uzlu** (`cfd_batch.replace_busy`, stejná i pro dávky chlazení): při načtení stavu uzlů se místo
+    zaškrtnutého uzlu, který má někdo jiný nebo neběží, zaškrtne nejmíň zatížený volný (`swap_checked`; uzly s vlastním
+    výpočtem zůstanou) a znovu se to ověří těsně před spuštěním (`free_nodes`). Když se uzel skupiny obsadí až během
+    síťování, vezme `run_item.sh` jiný ze seznamu `spare.txt`, který s dávkou nahrála aplikace (`take_spare`: nikdo přihlášený,
+    zátěž pod 1, dost paměti); bez náhrady čeká 10 minut a dál počítá na uzlech, které má, když se na ně vejde, jinak až 2 h.
+  - Uzly spojuje TCP: `3ddp -t<všech jader> -cnf=fluent.hosts -ssh -peth` (ověřeno dvěma testy na n21 + n22, spojily se
+    napoprvé); ve starším výpočtu bez `-peth` Fluent hned spadl. n21 a n22 mají i rychlou kartu (40 Gb/s) a data jdou
+    přes ni (třetí test: 4,2 GB proti 0,05 GB obyčejnou sítí; řádky `zkouska odeslano` v env.txt). Když se uzly nespojí,
+    `run_item.sh` zkusí ještě dva způsoby (`MPI_WAYS`, logy `log.spojeni1–3`) a potom jeden uzel, pokud se na něj výpočet
+    vejde. Licence se berou po jádrech: když chybí, výpočet počká 5 minut, potom ubírá uzly (`fewer_nodes`) a teprve na
+    nejmenším možném počtu čeká až 2 h.
+  - Zrychlení: na dvou uzlech 1,53–1,63×, na čtyřech 3,2× (testy a studie; vyhodnocení sil se s uzly nezrychlí). Odhad
+    N / (1 + 0,17 · ∛(10,1 / mil. buněk) · (N − 1)) (`speedup`, `NODE_LOSS`) dává na 2 / 3 / 4 uzlech 1,6 / 2,0 / 2,3×
+    u standardní sítě, 1,7 / 2,1 / 2,5× u jemné, 1,7 / 2,2 / 2,7× u velmi jemné a 1,8 / 2,3 / 2,8× u extra jemné.
+- **Výpočet** (`car_solve.py`): k-ω SST (volitelně Transition SST) + energie, Coupled, ustáleně. Nejdřív 35 m/s, potom
+  45 a 25 m/s, obě z uloženého řešení 35 m/s. Ustálené řešení kmitá (úplavy), výsledek je proto průměr po iteracích
+  (`ITER`): rozjezd se vynechá (250 iterací, u dalších rychlostí 80), průměruje se všechno po něm a počítá se, dokud
+  nejistota průměru (dvě směrodatné chyby z pěti úseků, `settled`) neklesne pod 1 % u odporu, 1,5 % odporu u vztlaků
+  a 2 % u tepla; 450–900 iterací, další rychlosti 230–450. `summary.json` se zapisuje po každé rychlosti (`cases[].sem`,
+  `avg_from`, `level`, `tries`), síly po dílech do `forces.csv` po 5–11 iteracích. Aplikace ukazuje odpor s nejistotou
+  (±).
+  - **Divergence** (`LEVELS`): pozná se hned z první nesmyslné síly nebo tepla (`is_bad`) a rychlost se zkusí znovu
+    o stupeň opatrněji, nejvýš dvakrát: vylepšení sítě, Poor Mesh Numerics na víc buněk (kvalita pod 0,1 → 0,2 → 0,3),
+    pseudo-časový krok 1 → 0,5 → 0,3 a rozjezd 150–250 iterací 1. řádem. Když přišla až po rozjezdu, pokračuje se
+    z řešení uloženého po něm. Další rychlosti začnou na stupni, na kterém doběhla první.
+- **Model turbulence (rozhodnuto 26. 12. 2026):** pro všechna auta ustálený RANS k-ω SST. Úplav za autem (dva podélné
+  víry ze zádi a malá bublina) má na všech sítích stejný tvar a jde o pořadí aut, ne o absolutní čísla. Odhady na jemné
+  síti pro jednu rychlost: URANS 27–107 h (krok 0,1–0,2 ms, 3–12 tisíc iterací), DES / SBES 150–300 h, LES s rozlišenou
+  mezní vrstvou neproveditelné; DES navíc odpor aut spíš nadhodnocuje (až o 10 %). URANS má smysl nejvýš jako kontrola
+  dvou tří nejlepších aut, v aplikaci není.
+- **Testy** (box nad Chronosem v Nové simulaci, vždy pro vybrané auto; samostatné tlačítko Testovací dávka už není):
+  - **Test simulací** (`car_test`): hrubá síť a zkrácený výpočet všech tří rychlostí na jednom uzlu, asi 1,6 h. Report
+    porovná každou položku nastavení s hodnotou přečtenou z Fluentu (tabulka Zadáno × Ve Fluentu:
+    vyhovuje / nesedí / nejde ověřit), zkontroluje síť i její nejhorší buňky, síly, teplo, exporty, paměť a čas
+    a napíše, jestli se může spustit Convergence study (výplň poly-hexcore, paměť). Čísla auta z něj nejsou výsledek
+    (výpočet se neustálí). Na konci zkusí na 30 iterací i opatrné opakování (`careful`), ať je jisté, že po divergenci
+    bude fungovat. Se dvěma zaškrtnutými uzly (asi 1,8 h) ještě zopakuje 60 iterací přes oba (složka `uzly/` na
+    clusteru, `results/uzly.json|csv|log`): jestli se spojí, jak rychle počítají, kolik zaberou paměti a jestli vyjdou
+    stejné síly. Výsledek je v `report.json` → `pair`; když to nefunguje, dotazy před odesláním na to upozorní a studie
+    vezme jen sítě pro jeden uzel.
+  - **Convergence study** (`car_study`): stejné auto na třech nebo čtyřech sítích, jen 35 m/s, nejistota průměru do
+    0,6 % a aspoň 600 iterací. Sítě jsou nejjemnější, jaké zaškrtnuté uzly unesou (`study_jobs`): na jednom uzlu hrubá,
+    standardní a jemná (13–21 h), na dvou standardní, jemná a velmi jemná (14–22 h), od tří navíc extra jemná (tři uzly
+    20–31 h, čtyři 14–22 h, sedm 9–14 h, osm 8–12 h). Pro odpor, oba vztlaky a chladicí výkon dá řád konvergence a odhad
+    bez chyby sítě (ze tří nejjemnějších), nejistotu (GCI) a napíše, která síť stačí (`TOL`: odpor 2 %, vztlaky 3 %
+    odporu, teplo 3 %) a kde se síly mezi sítěmi mění nejvíc. Když se rozdíly se zjemněním nezmenšují, neextrapoluje.
+  - Box ukazuje jen poslední test a poslední studii; když se po testu studie nemá spustit, napíše proč (stejně i dotaz před
+    odesláním studie). Stav běžících se čte každých 60 s. Stažení rovnou spustí vyhodnocení
+    (`report.txt`, `report.json`), oko otevře stránku Dávka. Stav a logy se berou ze složky výpočtu, ne z `results/` (tam
+    mohou být z minulého pokusu); report z minulého běhu je tak označený (`car_test.outdated`).
+- **Únik do karoserie** (díra v obalu) hlídají dvě kontroly: plocha auta po obalení proti geometrii (`car_mesh.py`, poměr
+  > 1,5 = konec; na Chronosu Fluent plochy zón nevrací, takže tam neplatí) a objem tekutiny proti geometrii (`car_solve.py`,
+  o víc než 30 % objemu auta = konec).
+- **Vyhodnocení** (`car_eval`): síly po zónách fx, fz a moment kolem osy y v bodě (0, 0, 0): my = z·Fx − x·Fz. Snímače
+  x = ±130 mm, z = 0 (a = 130 mm): L_přední = L/2 + M/(2a), L_zadní = L/2 − M/(2a). Q = hotend + šroub jako žebro (stejně
+  jako CFD chlazení). Body **D + P** (odpor + chlazení, nejvýš 100) jsou proti nejlepšímu vlastnímu autu a jen když jsou
+  známé obě složky. Report testu porovná síly z Fluentu s integrálem tlaku a tření přes povrch auta
+  (`body_surface_force`; bez ploch schovaných v podvozku) – odhalí špatné znaménko nebo bod momentu.
+- **Stabilita** podle pravidel (`lift_ratio`, `stability`, `points`): poměr 100 · L_přední / L_zadní při 25, 35 a 45 m/s,
+  výsledek je jeho rozptyl, body = 50 · N_min / N proti nejlepšímu vlastnímu autu; potřebuje všechny tři rychlosti. Ukazuje
+  se zvlášť a do D + P se nepočítá: rozptyl je velmi citlivý, když je vztlak některé nápravy blízko nuly, a o pořadí by
+  rozhodovala nejistota CFD.
+- **Krok CFD** (lišta mezi Experimenty a Finální analýzou, rozložení podle náčrtků uživatele) má dole pod 3D oknem dvě
+  záložky. **Rozhodnutí uživatele:** výsledky aut nemají vlastní okno, všechno je ve 3D okně nebo místo něj.
+  - **Nová simulace:** vlevo Modely pro CFD, pod nimi box s testy a Chronos, uprostřed jen 3D s tunelem (přepínač Auto /
+    Tunel), vpravo Nastavení výpočtu s tlačítkem Odeslat. Klik na auto ho jen zobrazí, historie ani rozpracované změny se
+    nemění.
+  - **Vyhodnocení výsledků:** vlevo dávky a jejich auta (zaškrtnutá jsou ve srovnání, klik auto zobrazí), stažení,
+    Spustit / dopočítat, Zastavit, smazání a Chronos. Ve 3D je auto z výsledků: tlak Cp, smykové napětí nebo y+ na
+    povrchu, řezy a proudnice; vpravo čísla auta a volby zobrazení. Nahoře se místo 3D přepne Srovnání (tabulka, body,
+    grafy), Průběh, Řezy (na buňkách sítě), Kanály nebo Dávka.
+  - **Řezy ve 3D:** Podélný, Vodorovný a Příčný, i všechny najednou, s veličinou, se sítí výpočtu nebo „Jen síť“ (čáry, auto
+    je přes ně vidět). Se sítí řez přeskakuje mezi uloženými rovinami, bez ní jde posunout kamkoli. **Proudnice** kolem auta
+    nebo kanály; „Kreslit do“ říká, kam až podél auta se nakreslí (0 % = před autem, 100 % = za autem).
+  - **Paretova fronta** (přepínač Sloupce / Paretova fronta ve Srovnání, stejně i ve Výsledcích okna CFD chlazení): chladicí
+    výkon proti odporu, u chlazení Q proti odhadu D při jedné rychlosti. Na frontě je návrh, který žádný jiný nepředčí v obou
+    veličinách zároveň. Auto mimo frontu nemůže mít víc bodů D + P než to, které ho předčí, ať dopadnou ostatní týmy jakkoli;
+    pořadí na frontě závisí na nejlepším týmu (čárkovaná čára = stejně bodů jako nejlepší vlastní auto). Stabilita ve frontě
+    není. Prázdný bod = neustálený výsledek.
+  - Připojení je společné s oknem CFD chlazení (`cfd_send.CONN`, `login`, `logout`); server, jméno a uzly se ukládají jen
+    v počítači (`account`, `keep_account`). Kolečko myši nad polem v panelu hodnotu nezmění, dokud se do pole neklikne
+    (`widgets.guard_wheel`).
+- **Proud pro 3D** (`export_flow`, `FlowGrid` v `car_solve.py`): po každé rychlosti se z výpisu celého objemu (~1 GB, čte se
+  po kusech a hned se maže) spočítají mřížky podle `car_batch.flow_grids` – kolem auta, dál od něj a jemnější v kanálech
+  a heatboxu (úzké kanály mají vlastní `slit`, nejvýš 1,5 mil. políček) – a uloží se do `results/flow_<případ>.npz` (2 MB na
+  hrubé síti, desítky MB na extra jemné). Chyba exportu výpočet nezastaví. Bez tohoto souboru nejdou
+  proudnice a řezy mají barvy jen ve výchozí poloze. Ověřeno na skutečném proudění dávky chlazení `20261220_232338`: medián
+  odchylky rychlosti v mřížce 2 mm je 0,6–1,8 % v∞ a proudnice neprotínají stěny. Report testu porovná mřížku s řezem ze
+  sítě: v prvním testu byla odchylka mimo těsné okolí stěn 0,2 % (medián) a 5 % (95 % míst).
+- **Síť pro řezy ve 3D** (`export_cuts` v `car_solve.py`, roviny `car_batch.mesh_cuts`): jednou za auto se uloží síť asi v 60
+  rovinách po `CUT_STEP` 20 mm (příčné od 50 mm před autem do 200 mm za něj, podélné a vodorovné přes auto) do
+  `results/meshcuts.npz` (první test: 59 rovin, 10,6 MB, 35 s; nejvýš `CUTS_LIMIT` 15 minut). Chyba výpočet nezastaví,
+  ukáže ji report testu; bez souboru je síť jen ve výchozích polohách řezů (`slicemesh_<jméno>.npz`).
+- **Složky:** lokálně `cfd_auta/<id>/` a testy `cfd_auta_testy/<id>/` (obě mimo git); na clusteru
+  `~/SKODA/_auta/<návrh>/<id>/`, řízení dávky `~/SKODA/_auta/_batch/<id>/`, testy `~/SKODA/_test_auta/<id>/`. Geometrie se
+  posílá jako `system.stl.gz`. `item.env` nese limity, potřebnou paměť a počet uzlů: uzel s malou pamětí auto nevezme (`small`
+  ve `workers/`), na auto pro větší skupinu se musí zaškrtnout víc uzlů (`few`, věta z `car_eval.left_over`). Za zaseknutou se
+  bere síť, která při nečinném uzlu nic nepíše 10 min + 5,5 min na milion buněk (`STALL`; objemová síť mlčí asi 3 min na
+  milion buněk), a výpočet přes víc uzlů po hodině bez výpisu.
+- **Testy simulací** `20261224_105919` a `20261224_234952` (Model A), `20261225_145902` (C4): všech 19 položek nastavení
+  sedí, reporty sil souhlasí s integrálem tlaku a tření (1–2 %), teplo s ohřátím vzduchu (4 %) a chlazení s dávkou
+  chlazení (Q/ΔT bez účinnosti šroubu 0,44 proti 0,45–0,47 W/K u Modelu A, 0,400 proti 0,418 u C4). Odpor při 35 m/s 4,7
+  a 6,7 N; rozdíl dělají hlavně kola (0,92 proti 2,43 N), C4 má přední podběhy nahoře otevřené. Čísla jsou ze zkráceného
+  výpočtu na starých hrubých sítích, s dávkami je nesrovnávat. Potíže, které už jsou opravené: výplň hexcore místo
+  poly-hexcore, pád plynulých prizmat (proto stair-step). Z desky podvozku (`car_plate`) je vidět jen 595 mm² a síťovač
+  ji připojuje ke karoserii (celkové síly to nemění).
+- **Convergence study** `20261225_172420` (C1, 35 m/s, sítě z 25. 12. 2026 s 3,0 / 5,4 / 9,9 / 18,1 mil. buněk):
+  - Odpor 6,89 → 6,69 → 6,44 N, vztlak přední −0,06 → −0,04 → +0,04 N, zadní 4,50 → 4,35 → 4,73 N, Q 12,9 → 13,4 →
+    13,4 W, průtok 5,3 g/s. Extra jemná divergovala po 120 iteracích i při opatrném opakování: začalo to v kanálu K2
+    u heatboxu (čtyři buňky s kvalitou pod 0,04), první nesmyslná síla byla už v 80. iteraci a skript ji nehlídal.
+  - Chlazení je na jemné síti hotové, odpor ne: klesá o 2,8 a 3,8 %, hlavně tlak na šikmé zádi a zadní stěně a na
+    předních kolech; tření je na všech sítích 0,88 N. Skutečný odpor bude nejspíš o 10–20 % menší (jen orientační odhad
+    pro 2. a 1. řád: 5,9 a 5,3 N), u všech aut podobně. Proto nové boxy zjemnění a srovnávání jen na stejné síti.
+  - Rozjezd trval na všech sítích ~250 iterací, potom řešení kmitá s periodou 20–70 iterací a bez zjevného posunu. Nové
+    pravidlo ustálení by na těchto datech skončilo po 450–510 iteracích a od dlouhého průměru se lišilo nejvýš o 0,7 %.
+  - Za přední hranou kapoty C1 (x ≈ −233, z ≈ 66 mm) se proud na jemné síti odtrhl a na ostatních držel – je na mezi,
+    větší zaoblení hrany (R ≥ 6–8 mm) je jistější.
+- **Zjednodušení:** plně turbulentní proudění, bez snímačů, stojanu a otvoru v podlaze, turbulence v tunelu je odhad.
+  Pořadí podobných aut je spolehlivější než absolutní čísla a velikost rozdílů.
+
+## Rozpracováno (stav 27. 12. 2026) – odsud navázat
+- **Nové auto uživatele** (snímky z 27. 12. 2026) není v žádném uloženém projektu: střecha padala na konci až o 43° a jeden
+  bod půdorysu byl 13 mm za bokem podvozku. Opraví to tlačítka Pozvolný ostrý konec (Průřezy → Záď) a Srovnat na bok
+  podvozku (Půdorys).
+- **CFD celého auta:** Convergence study je rozebraná a její chyby opravené, další není potřeba. Nové sítě a skripty
+  zatím běžely jen na napodobenině clusteru a Fluentu; ve Fluentu se poprvé vyzkouší mez kvality 0,1, Poor Mesh
+  Numerics, vylepšení sítě a nové boxy zjemnění. Stejně jen na napodobenině je ověřená náhrada a přibrání uzlů, skupina
+  tří uzlů a ubírání licencí. Postup (spouští uživatel):
+  1. Test simulací na dvou uzlech (asi 1,8 h, s vířiči a clonou 2,6 h); v reportu hlavně řádky o síti a o opatrném
+     opakování.
+     Vybrat auto s vířiči a clonou, ať se zároveň ověří jejich síť (řádek, kolik plochy jim v síti zůstalo). Jinak stačí
+     jakékoli: test ověřuje nastavení a platí i pro další auta, dokud se nezmění sítě.
+  2. Dávka se všemi auty na jemné síti, uzel na auto (10–19 h, 35 m/s hotové za 5–10 h; s těsnými podběhy nebo
+     vířiči dva uzly). Skutečný počet buněk, paměť a čas porovnat s odhadem.
+  3. Dvě nejlepší auta na velmi jemné síti (obyčejná dávka, dva uzly na auto, 10–19 h): zůstane rozdíl mezi nimi?
+  4. Nejlepší auto s Transition SST; Q porovnat s dávkou chlazení při stejném průtoku.
+     Vířiče a clony: model duplikovat a v jedné dávce spočítat s nimi a bez nich, potom totéž se strmější zádí.
+  5. Další návrhy na jemné síti; hlavní výsledky do ~10. 1. 2027, ať zbude čas na výrobu (odevzdání 22. 1. 2027).
+- **Auta v projektech jsou jen testovací** (uživatel 26. 12. 2026), skutečná auta k porovnání teprve připraví. Celá cesta
+  nového modelu (založení, kanály, geometrie, skripty pro cluster) je ověřená na napodobenině.
+- **Nový model splňuje pravidlo o interiéru hned po založení** (od 26. 12. 2026): interiér je uprostřed mezi koly 3 mm nad
+  deskou, vpředu dosedá na základnu držáku nápravy a při stavbě se musí o ty 3 mm podložit. Vůle ke karoserii je nahoře
+  2,4 mm a u podběhů 5 mm, na jemné síti vychází 5,7 mil. buněk a jeden uzel. Zbývá jen upozornění Šířka (bok odkrytý na
+  25 % délky), to patří k výchozímu půdorysu. Nižší poloha (x +26,6, z +2 mm) projde jen s těsnými podběhy (Rozšíření
+  oblouku 1, Zaoblení hrany 3 mm): vůle 0,8 mm a na jemné síti dva uzly.
+- **Testovací auta porušují pravidla** (stav 26. 12. 2026, tlačítko Pravidla vpravo nahoře): u C1–C4 interiér vyčnívá
+  až o 7 mm do zadního podběhu a o 3–4 mm horními hranami (z 95–116 mm), o 0,5 mm se dotýká zadních kol a u C1–C3
+  zasahuje 4 mm do kanálu K2; podobně Model A, B, G a DS. Výpočet to nezastaví: vyčnívající kus se obtéká, kanál je
+  v něm volný. U skutečných aut tvar opravit před dávkou, po opravě se čísla změní.
+- **Model B** se zatím počítat nedá: konec K2 je 4 mm od otvoru heatboxu, karoserie proto nejde uzavřít. Neuzavře se
+  ani C4, když se mu sání K1 zkusmo přepne na NACA (v projektu má obyčejné).
+- **Dávka chlazení `20261220_232338`** (přepočet dávky 19. 12., standardní síť, 35 m/s, τ/80) je kompletní, 27 z 27. S dopočtem
+  v čase 26 návrhů (všechny Coupled, žádný nedivergoval), Model A (celý model) skončil ustáleně. Průměr se na 1 %
+  neustálil u 4 návrhů; 6 návrhů má okno jen 2,4–2,9 τ, protože iterace trvaly 9–12 s a došel časový rozpočet.
+  Q s účinností šroubu (W): O1_up 19,5, O1 19,3, O2 19,2, O2_up 19,1, dlouha_side_kapota 18,6, hbback_back_sides 17,5,
+  C3 17,2 … C4 15,6, C1_up 15,4, C1 14,3 … kratka_jen_kapota 11,7. Q roste hlavně s průtokem (O1_up 11,1 g/s, C1 5,0 g/s).
+  Odpor D a Q/D v okně chlazení jsou jen odhad (neberou směr a profil proudu na výstupu); skutečný odpor dá CFD auta.
+  Na Paretově frontě Q proti D je 10 návrhů: Model B, Model C, hbback_back, C4, dlouha_side, hbback_back_sides,
+  dlouha_side_kapota, O2, O1, O1_up. Nahoře je plochá: O1 a O1_up chladí jen o 0,4 a 1,8 % víc než O2 (v mezích
+  nejistoty), D mají o 17 a 43 % větší. Na body je výhodný horní konec, protože D je jen část odporu auta: se zbytkem
+  odporu 2–8 N při 35 m/s (odhad, stejná karoserie pro všechny) vyjdou O2, O1 a O1_up nejlíp a téměř stejně, Model C
+  asi o 10–13 bodů hůř.
+- **Další kroky chlazení:** studie kroku τ/40 proti τ/80 (O1_up, O2_up, C1_up) – při rozdílu Q < 1–2 % výchozí τ/40;
+  případně úprava sítě u šikmo seříznutých výstupů (stair-step prizmata).
 
 ## Boční obrys (od 21. 12. 2026)
 - Krajní body horní a spodní křivky jsou nezávislé: kratší křivka se u čela / zádě protáhne úsečkou ke krajnímu bodu
@@ -204,31 +462,115 @@ mm; x podélně (**předek auta = −x**), y příčně (levý bok −y, pravý 
   (`Design.arch_track`) a upozorní „nad kolem bez materiálu“ / „kolo shora odkryté“. Parametr Lem blatníku
   (`arches["fender"]`, mm, `_fender`): do R_vnější + lem zůstane karoserie v plné šířce z půdorysu (přechod
   `FENDER_BLEND` 8 mm).
-- `default_design` je beze změny (základ i pro staré projekty: bez přilepení, bez lemu). Nové modely dostanou
-  `fresh_defaults` (přilepený spodek, lem 5 mm) do kořenového uzlu (`Controller._seed_fresh`).
+- `default_design` je beze změny (základ i pro staré projekty: bez přilepení, bez lemu). Nové modely dostanou do kořenového
+  uzlu `fresh_defaults`: přilepený spodek, lem 5 mm a střechu, která k zádi klesá nejvýš o 11° (`Controller._seed_fresh`),
+  po sestavení kolizí i výchozí rozmístění a střechu výš o zdvih interiéru (`_place_fresh`). Stejnou karoserii má i nový
+  model z importu chladicí soustavy.
+
+## Průřezy, konec karoserie a odtržení proudu (od 27. 12. 2026)
+- **Zadání uživatele:** boční body nesmí přes mez, čistý konec karoserie, v průřezech ostrá hrana i ostré spojení bodů
+  a navíc poslední průřez. Kvůli stabilitě se má proud odtrhnout vždy na stejném místě: pozvolný, ale ostrý konec.
+- **Půdorys:** body nejdou přes bok podvozku (`plan_limit` ±95 mm) při tažení, v polích ani při přidání. Bod staršího
+  projektu za mezí zůstane, dokud se půdorys neupraví; panel ho nabídne srovnat (Srovnat na bok podvozku).
+- **Šikmý konec** (`Design.ring_frame`): karoserie se staví z prstenců – průřezů po délce. K šikmému konci se jejich rovina
+  postupně natáčí (úsek `TILT_LEN` = 4× šikmost konce) a poslední leží celý v rovině konce: konec je rovná plocha
+  s ostrým okrajem. Dřív se svislé prstence pod úsečkou konce jen zplošťovaly v plné šířce a zůstal hrot s přehybem.
+  `body_grid` bere jmenovité polohy prstenců (`ring_range`; x bodu dá `ring_x`, opačně `ring_of`), svislé řezy v daném
+  x dává jen `slice_grid` (řez kanálů, pravidla, Čelo v Kanálech). Svislé konce mají tvar na bit stejný jako dřív.
+- **Koncové průřezy** (`end_sections`): `Design.stations` začíná přídí (u = 0) a končí zádí (u = 1), mezi nimi jsou S1,
+  S2 …; `Design.real` = indexy skutečných průřezů. Dokud koncový průřez nikdo neupraví, je automatický (`"auto"`,
+  v pásu čárkovaně): bere tvar souseda, karoserii nemění a do projektu se neukládá (`Controller.edit`).
+- **Ostré hrany** jsou nepovinné položky průřezu: `"sharp"` (roh v bodě, křivky zůstanou) a `"line"` (rovná úsečka mezi
+  body j a j + 1). Hrany sousedních průřezů, které na sebe navazují, jdou podél auta jednou čárou (`_crease_tracks`,
+  `Design.creases`). `body_mesh` má podél nich body dvakrát kvůli stínování; kdo potřebuje uzavřenou síť, musí je sloučit
+  (`cut` to dělá). Ovládání: pravé tlačítko na bodu nebo čáře v Čele a zaškrtávátka v panelu, pro celé auto Ostrost ve
+  všech průřezech, pro celý průřez Vše ostře / Vše plynule.
+- **Překmit:** tvar mezi průřezy se prokládá Catmull-Rom. U průřezů těsně vedle sebe (vlastní záď za S7, poměr rozestupů
+  přes `CROWD` 9) by překmitl a z karoserie by vyrostl hrot, proto tam má tečny PCHIP.
+- **Odtržení proudu** (panel průřezu zádě): `Design.tail` měří na ploše sklon střechy, boků a spodku k zádi; do `TAIL_MAX`
+  12° (boky za zadním kolem do `SIDE_MAX` 10°, `tail_max`) má proud vydržet až k hraně. Hrana má být ostrá a zadní stěna
+  strmější než `FACE_MIN` 45°. Kde je sklon větší, vede v Boku a Půdorysu čárkovaná čára (`tail_guide`); tlačítko
+  Pozvolný ostrý konec (`gentle_tail`) na ni body posune a zruší zaoblení hrany – délka, příď a největší výška i šířka
+  zůstanou, zpět to vrátí jeden krok. Ze 24 zkoušených tvarů ho dostane pod mez u 23, zbylý (Model B) má strmé přechody
+  mezi samotnými průřezy. Tupější záď, než je potřeba, zvětšuje odpor, proto se přísnější mez netýká boku nad kolem.
+- **Meze** jsou z literatury: nejmenší odpor zužující se zádě je kolem 12–15°, nad 16° se proud trhá už na jejím začátku;
+  Ahmedovo těleso má minimum u 12,5° a zlom u 30°. Hotové výsledky jim odpovídají a boky za kolem zpřísnily (35 m/s,
+  směr proudu 4–8 mm od stěny podle sklonu plochy; C1 na třech sítích, C4 a Model A na hrubé):
+  - Střecha a bok nad kolem: do 16° se proud nikde neobrací. Na střeše C1 a C4 (až 42°) se obrací od 16–20° (1–5 %
+    plochy), nad 20° asi 10 %; u Modelu A, který klesá pozvolněji, až nad 25°.
+  - Bok za zadním kolem je citlivější: u C1 a C4 do 10° nic, 10–13° 3–6 % plochy, 16–20° 31–46 % (úplav kola), u Modelu A
+    nic do 25°.
+  - Je to ustálený RANS s plně turbulentní mezní vrstvou, skutečný model (Re podle délky jen 0,8–1,4 mil.) se může trhat
+    dřív. U nového auta zkontrolovat smykové napětí a proudnice u zádě.
+- **Ostré hrany a síť:** okraj zádě síť ve Fluentu zachová (C1: uzly do 0,05 mm od hrany na 80–91 % její délky, zbytek do
+  ~1 mm). Hrany podél auta přidají na jemné síti nejvýš 0,4 mil. buněk (všechny průřezy ostré, 6 %), odhad `mesh_cells`
+  je nepočítá.
+
+## Experimenty: vířiče a vzduchové clony (od 27. 12. 2026)
+- **Zadání uživatele:** vířiče kamkoli na auto, aby proud držel až ke konci zádě (kvůli stabilitě) a záď mohla být strmější
+  s menším úplavem; velikost automaticky z tloušťky mezní vrstvy; vzduchové clony vpředu; vlastní zjemnění sítě. Záložka
+  má být čistá a jednoduchá, další volby do ní nepřidávat: řada má jen polohu x, vzdálenost od osy a šířku, clona jen
+  zapnuto / vypnuto.
+- **Data** `experiments` = `{"vg": [{"x", "s", "w"}], "curtain": {"on"}}`; s = vzdálenost středu řady od osy po povrchu,
+  s > 0 = stejná řada i na druhé straně. Do `body_key` nepatří, tvar karoserie se nemění.
+- **Vířiče:** trojúhelníkové lamely v protiběžných dvojicích. δ = 1,2 · 0,37 · s / Re_s^0,2 (s po povrchu od přídě,
+  35 m/s; 1,2 změřeno na střeše C1 v Convergence study), výška 0,4 δ (1,5–8 mm), délka 3 výšky, sklon ±18°, rozteč
+  dvojic asi 7 výšek, tloušťka 0,8 mm (dvě čáry trysky 0,4). Poměry jsou z měření (Godard a Stanislas 2006, Baldacchino
+  2018, Lin 2002). Příklad C1: δ 9,8 mm, lamely 3,9 × 11,7 mm, 10 kusů na 120 mm.
+  - Přidat řadu = klik ve 3D, potom tažení myší, Delete. Navrhnout dá řadu 8 výšek před místo, kde střecha začne klesat
+    víc než o `TAIL_MAX`; na pozvolnější zádi nenavrhne nic. Lamela, pod kterou je podběh, otvor kanálu, ostrá hrana nebo
+    jiná řada nebo nad kterou přečnívá hrdlo sání, se vynechá a panel to napíše.
+  - Do uzavřené sítě se vloží přesně (`add_vanes`, `owner` −2, `info["vanes"]`): půdorys se vyřízne z povrchu a nad ním se
+    postaví stěny. Ověřeno na všech 13 autech z projektů i s kanály a clonou a na 246 náhodně umístěných řadách:
+    vložily se všechny lamely a síť zůstala uzavřená (Model B má otevřenou síť i bez vířičů).
+- **Clona** je krátký souměrný kanál: sání v rohu přídě (9–14 mm široké, do 22 mm vysoké), štěrbina 3,5 × do 28 mm těsně
+  před podběhem podél vnějšího boku kola. Celá se počítá z tvaru přídě. `Design.tubes` = kanály chlazení + clona (to, co se
+  vyřízne z karoserie), `Design.channels` jsou dál jen kanály chlazení, takže CFD chlazení se nezmění.
+- **Pravidla:** vířiče se počítají do rozměrů (na nejširším místě boku proto poruší šířku), clona má pravidlo `clona`
+  (kolize s kanálem, interiérem, heatboxem, držákem). Export STL obsahuje obojí.
+- **Síť v CFD auta** (`exp_cfd`): bez zjemnění by z víru po 3 cm zbyla asi polovina, s ním si podle odhadu (rozmazání na
+  buňkách proti turbulentní vazkosti) na jemné síti udrží 88–99 % síly.
+  - Zóna `car_vg`: buňky 0,2–0,4 mm (výška / 12), na všech sítích stejné. Zóna `wall_clona`: jako úzký kanál.
+  - Kvádry `ref_exp…`: osminová buňka okolí kolem lamel do 8 výšek za ně a kolem štěrbiny, potom čtvrtinová do 40 výšek
+    (nejdál konec auta) a podél kola; na jemné síti 0,48 a 0,95 mm.
+  - Auta se stejnou karoserií v jedné dávce dostanou stejné kvádry (`car_batch.same_body`), i to bez vířičů. **Vliv
+    vířičů a clon se proto porovnává jen v jedné dávce;** jinak Srovnání varuje (`car_eval.mixed`).
+  - `car_solve.py` po načtení sítě porovná plochu `car_vg` a `wall_clona` s geometrií (`fine_parts`); když se ztratí,
+    napíšou to výsledky i report testu (`car_eval.fine_text`).
+  - Odhad buněk C1 na jemné síti: 6,2 mil., s clonami 7,2, s řadou vířičů 120 mm 8,3, s obojím 9,2. S vířiči potřebuje
+    auto dva uzly.
+  - Proud pro 3D má pro ně vlastní mřížky `vg` a `jet`.
+- **Co čekat:** na dnešní C1 proud na střeše z velké části drží (obrací se jen na několika procentech plochy), vířiče tam
+  můžou odpor i zvýšit. Přínos se čeká u strmější zádě. Clony na skutečných autech mění odpor jen o málo.
+- **Stav:** ve Fluentu zatím neběželo nic z toho, jen generování skriptů a mřížky proudu na umělých datech.
 
 ## Kolize dílů
 - Heatbox, interiér a podvozek se nesmí protínat: `Controller.move_part` / `rotate_part` jdou přes `collision.move_limit` / `rotate_limit` (tažení v 2D editoru a kroužky ve 3D spojitě, pole a nabídky skokem na nejbližší volnou polohu). Díl, který už koliduje (starší projekt, jiná platforma), se smí hýbat jen tak, aby se průnik nezvětšil; panel Rozmístění pak ukáže upozornění a tlačítko Odsunout díly z kolize. Pravidlo Uložení dílů hlásí přesné kolize. Interiér jde posouvat i ve výšce (pole „posun z“ v Boku, tažení
   v Boku a Čele) – dolů ho zastaví deska nebo kola; odsunutí z kolize ho posouvá jen vodorovně.
-- Interiér (od 20. 12. 2026 `resources/interier.stp`) má stejný vnější tvar a polohu jako interiér v platformě SAC_2025, liší se spodkem: rovný kanál 50 × 20 mm po celé délce místo stupňovitého (70 mm se zápichy 4 mm na základnu držáků). Základna předního držáku nápravy (|y| < 50, u konce x = −100 jen 3 mm nad deskou) proto interiéru vadí víc: ve výchozí poloze v ní leží ~27 mm → nové modely dostanou rozmístění z `default_layout` (interiér i heatbox x +26,6 mm; se starým interiérem bylo +4,7 mm) v datech kořenového uzlu. Starší projekty se nemění; `hb_vepredu` (C1–C4, interiér +45 mm) má interiér 0,5 mm v horní části zadních kol, ukázka `porsche_911` (+26,0 mm) je 0,6 mm v předním držáku.
+- Interiér (od 20. 12. 2026 `resources/interier.stp`) má stejný vnější tvar a polohu jako interiér v platformě SAC_2025, liší se spodkem: rovný kanál 50 × 20 mm po celé délce místo stupňovitého (70 mm se zápichy 4 mm na základnu držáků). Základna předního držáku nápravy (|y| < 50, u konce x = −100 jen 3 mm nad deskou) proto interiéru vadí víc: v poloze z platformy v ní leží ~27 mm. Nové modely proto mají (`default_layout`, v datech kořenového uzlu) interiér uprostřed mezi koly a zvednutý, až na základnu dosedne (x +16,6, z +3,0 mm), heatbox x +16,6 mm a střechu o 3 mm výš. Do 26. 12. 2026 dostávaly oba díly x +26,6 mm bez zvednutí a interiér zasahoval 4 mm do zadních podběhů. Starší projekty se nemění; `hb_vepredu` (C1–C4, interiér +45 mm) má interiér 0,5 mm v horní části zadních kol, ukázka `porsche_911` (+26,0 mm) je 0,6 mm v předním držáku.
 
 ## Zásady pro práci na projektu
 - Netestovat v lokálním Fluentu. Výpočty běží jen na clusteru Chronos.
-- Dávky spouští a výsledky stahuje uživatel v aplikaci (tab Odeslání / Výsledky); asistent se na cluster nepřipojuje
-  a rozebírá stažená data v `cfd_batches/<id>/` a `cfd_tests/<id>/` – číst ano, neměnit (zkoušky na kopii mimo
-  projekt). Před ostrou dávkou s novými skripty Testovací dávka a rozbor jejího `report.txt` a logů.
+- Dávky spouští a výsledky stahuje uživatel v aplikaci (chlazení tab Odeslání / Výsledky, auta krok CFD);
+  asistent se na cluster nepřipojuje a rozebírá stažená data v `cfd_batches/<id>/`, `cfd_tests/<id>/`, `cfd_auta/<id>/`
+  a `cfd_auta_testy/<id>/` – číst ano, neměnit (zkoušky na kopii mimo projekt). Před ostrou dávkou s novými skripty Testovací dávka (chlazení) nebo Test simulací (auto) a rozbor `report.txt` a logů.
 - Vydání (commit + push na `main`, uživatelům se nahraje samo) jen na výslovný pokyn uživatele („Ano, vydej“).
-  `examples/model_ds.acd` je netrackovaný soubor uživatele – necommitovat.
+  `examples/model_ds.acd` a `examples/testcar.acd` jsou netrackované soubory uživatele – necommitovat (`publikovat.bat`
+  přidává všechny soubory).
 - Skripty pro cluster (`remote/*.py`, `*.sh`) jen ASCII (bez diakritiky i v komentářích a logu). V UI se divergence
   píše „diverguje“ / „divergoval“, nikdy „rozešlo se“.
 - Ověření GUI bez okna: `QT_QPA_PLATFORM=offscreen` (+ `QT_QPA_FONTDIR=C:/Windows/Fonts`, jinak jsou na snímcích
   čtverečky místo písmen), `MainWindow` počká na `ctrl.platform`, snímek `widget.grab().save(...)`. Na skutečných
-  datech dávek zkoušet na kopii (`cfd_batch.LOCAL_ROOT` přesměrovat).
+  datech dávek zkoušet na kopii (`cfd_batch.LOCAL_ROOT`, `car_batch.LOCAL_ROOT` a `TEST_ROOT` přesměrovat). Zkušební
+  skript musí nastavit totéž co `__main__.py` (styl Fusion, písmo Segoe UI 9), jinak ukazuje vady, které v aplikaci nejsou.
+  Vzhled ověřit i ve skutečném okně (`QT_QPA_PLATFORM=windows`): 3D okno bez obrazovky nemá OpenGL. Písma přes `ui_font` /
+  `mono_font` (seznam jmen v `theme.py`, použije se první nainstalované).
 - Panely vpravo (Boční obrys, Půdorys, Průřez) mají posuvnou oblast (`PanelPage(..., scroll=True)`): bez ní se obsah
   vyšší než okno stlačí a pole se překryjí.
-- Hesla jen v systémové klíčence (keyring), nikdy do souborů, logů ani nastavení. Adresa clusteru se zadává
-  v aplikaci a ukládá jen lokálně (ne do kódu ani repozitáře). Licenční server ANSYS se v aplikaci nezadává (bere ho
-  Fluent z nastavení clusteru) a do kódu ani repozitáře nepatří.
+- Hesla jen v systémové klíčence (keyring), nikdy do souborů, logů ani nastavení. Adresa clusteru a uživatelské jméno se
+  zadávají v aplikaci a ukládají jen v počítači (`local_settings`), ne do kódu, projektu ani repozitáře (`Controller.save`
+  je z projektu vynechá). Licenční server ANSYS se v aplikaci nezadává (bere ho Fluent z nastavení clusteru) a do kódu
+  ani repozitáře nepatří.
 - Projektové soubory uživatele (`chladici_soustavy/*.acd`) neměnit, pokud o to výslovně nežádá.
 - Výkon: nepoužívat `QPainterPath.simplified()` na sítích (zamrzne); nepřepočítávat drahé věci během tažení myší;
   kontrola pravidel běží ve vlákně, nejvýš jedna naráz.
@@ -296,5 +638,6 @@ přítlaku mezi nápravami mění s rychlostí.
 
 ## Nejasnosti v pravidlech (ověřit u pořadatelů)
 - Při jaké rychlosti a teplotě okolí se měří chlazení.
+- Letošní mezera pod koly a poloha auta v tunelu; jestli snímače přenášejí i moment a v jaké výšce auto drží.
 - U nestability je vztlak popsán „v příčném směru“ (pravděpodobně myšleno svisle).
 - Pravidla nic neříkají o CFD ani o limitech velikosti vstupních / výstupních otvorů.

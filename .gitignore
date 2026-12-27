@@ -23,3 +23,5 @@ instalace.bat
 
 # testovací dávky (podklady pro rozbor, stahují se z clusteru)
 cfd_tests/
+cfd_auta/
+cfd_auta_testy/

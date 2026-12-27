@@ -6,11 +6,12 @@ import math
 
 import numpy as np
 from PySide6.QtCore import QLineF, QObject, QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QPolygonF
+from PySide6.QtGui import QColor, QFontMetricsF, QImage, QPainter, QPainterPath, QPen, QPolygonF
 from PySide6.QtWidgets import QMenu, QWidget
 
 from .channels import sec_full
-from .geometry import ETA_MAX, ZETA_MAX
+from .geometry import (ETA_MAX, SIDE_MAX, TAIL_MAX, ZETA_MAX, insert_point, is_end, remove_point, section_corners,
+                       section_flags, store_flags)
 from .theme import K, MONO, qcolor
 
 PART_ORDER = [("podvozek", K["wood"], 0.85), ("drzaky", K["holder"], 0.9), ("ostatni", K["holder"], 0.9),
@@ -31,7 +32,7 @@ class ViewState(QObject):
         self.stage = "side"
         self.side_sel = None      # ("top"|"bottom", index)
         self.plan_sel = None      # index
-        self.station = 3          # index průřezu (seřazeno podle polohy)
+        self.station = 4          # index průřezu (Design.stations, 0 = příď, poslední = záď)
         self.sec_pt = None        # index řídicího bodu vybraného průřezu
         self.ghost = True
         self.car_opacity = 1.0    # průhlednost auta ve 2D pohledech (kvůli podkladu)
@@ -40,6 +41,7 @@ class ViewState(QObject):
         self.ch_item = None       # ("a",) | ("b",) | ("p", i) – vybraný bod trasy kanálu
         self.ch_sec = 0           # průřez kanálu (index v pořadí po délce, vč. automatických)
         self.ch_pt = None         # řídicí bod vybraného průřezu kanálu
+        self.vg = 0               # vybraná řada vířičů
         self.layers = {k: True for k in ("body", "side", "plan", "sections", "channels", "podvozek", "kola",
                                           "interier", "heatbox", "drzaky", "ostatni", "limits")}
 
@@ -276,6 +278,8 @@ class Editor2D(QWidget):
                 self._paint_channels(p)
             elif self._chan():
                 self._paint_channel_front(p)
+        if self.mode in ("side", "plan") and self.vs.layers.get("body", True):
+            self._paint_experiments(p)
         self._paint_marks(p)
         if self.calib is not None:
             self._paint_calib(p)
@@ -606,26 +610,44 @@ class Editor2D(QWidget):
         X, Y = (ox + s * A[:, 0]).tolist(), (oy - s * A[:, 1]).tolist()
         return QPolygonF([QPointF(x, y) for x, y in zip(X, Y)])
 
-    def _point(self, p, pt, col, selected, small=False):
-        if selected:
-            p.setPen(QPen(QColor(K["text"]), 2))
-            p.setBrush(QColor(col))
-            p.drawEllipse(pt, 6.5, 6.5)
+    def _point(self, p, pt, col, selected, small=False, square=False):
+        """Řídicí bod; square = ostrá hrana (čtvereček místo kolečka)"""
+        r = 6.5 if selected else (3.5 if small else 4.5)
+        p.setPen(QPen(QColor(K["text"]), 2) if selected else QPen(QColor(col), 1.8))
+        p.setBrush(QColor(col if selected else K["vp"]))
+        if square:
+            r *= 0.9
+            p.drawRect(QRectF(pt.x() - r, pt.y() - r, 2 * r, 2 * r))
         else:
-            p.setPen(QPen(QColor(col), 1.8))
-            p.setBrush(QColor(K["vp"]))
-            r = 3.5 if small else 4.5
             p.drawEllipse(pt, r, r)
 
-    def _station_lines(self, p, lo, hi):
+    def _station_lines(self, p, ends):
+        """Čáry průřezů v Boku a Půdorysu; ends(x) = krajní body čáry průřezu s polohou x."""
         if not self.vs.layers.get("sections", True) or self._chan():
             return
         d = self.design
         for i in range(len(d.st_u)):
-            x = d.station_x(i)
             sel = i == self.vs.station and self.vs.stage == "sections"
             p.setPen(self._dash(K["amber"] if sel else K["secc"], 1.4 if sel else 1, 0.9 if sel else 0.25, (3, 3)))
-            p.drawLine(self.S(x, lo(x)), self.S(x, hi(x)))
+            a, b = ends(d.station_x(i))
+            p.drawLine(self.S(*a), self.S(*b))
+
+    def _paint_tail(self, p, guide, text, mirror=False, below=False):
+        """Obrys se k zádi zužuje strměji, než proud udrží: čárkovaně, kudy by musel vést, a jak strmý je (text nad
+        čarou nebo pod ní)."""
+        if guide is None or self.vs.stage not in ("side", "plan", "sections"):
+            return
+        x0, z0, x1, z1, deg = guide
+        p.setPen(self._dash(K["amber"], 1.3, 0.85, (5, 4)))
+        for sgn in ((1, -1) if mirror else (1,)):
+            p.drawLine(self.S(x0, sgn * z0), self.S(x1, sgn * z1))
+        text = text % (deg, SIDE_MAX if mirror else TAIL_MAX)
+        f = p.font()
+        f.setFamily(MONO.split(",")[0])
+        f.setPointSizeF(8)
+        c = self.S(x0, z0) + QPointF(0, 22 if below else -14)
+        c.setX(max(min(c.x(), self.width() - 18 - QFontMetricsF(f).horizontalAdvance(text)), 0.0))
+        self._label(p, c, text, K["amber"], 0.95)
 
     def _paint_side(self, p):
         d = self.design
@@ -683,7 +705,10 @@ class Editor2D(QWidget):
             p.setBrush(Qt.NoBrush)
             p.drawPolyline(self._poly(list(zip(gx, gt))))
             p.drawPolyline(self._poly(list(zip(gx, gb))))
-        self._station_lines(p, lambda x: float(d.zbot(x)), lambda x: float(d.ztop(x)))
+        def ring_line(x):
+            xt, zt_, xb, zb_ = (float(v) for v in d.ring_frame(x))
+            return (xb, zb_), (xt, zt_)
+        self._station_lines(p, ring_line)
         if not self.vs.layers.get("side", True):
             return
         p.setBrush(Qt.NoBrush)
@@ -699,6 +724,9 @@ class Editor2D(QWidget):
             pts = d.top if curve == "top" else d.bottom
             for i, (x, z) in enumerate(pts):
                 self._point(p, self.S(x, z), K["acc"], self.vs.side_sel == (curve, i))
+        self._paint_tail(p, d.tail_guide("top"), "střecha klesá až %.0f° – proud spolehlivě drží do %.0f°")
+        self._paint_tail(p, d.tail_guide("bottom"), "spodek se zvedá až o %.0f° – proud spolehlivě drží do %.0f°",
+                         below=True)
 
     def _paint_plan(self, p):
         d = self.design
@@ -717,7 +745,11 @@ class Editor2D(QWidget):
             p.setBrush(Qt.NoBrush)
             p.drawPolyline(self._poly(list(zip(gx, gb))))
             p.drawPolyline(self._poly(list(zip(gx, -gb))))
-        self._station_lines(p, lambda x: -float(d.bhalf(x)), lambda x: float(d.bhalf(x)))
+        def ring_line(x):
+            xt, _zt, xb, _zb = (float(v) for v in d.ring_frame(x))
+            x = (xt + xb) / 2                         # natočený průřez u šikmého konce: uprostřed jeho výšky
+            return (x, -float(d.bhalf(x))), (x, float(d.bhalf(x)))
+        self._station_lines(p, ring_line)
         if not self.vs.layers.get("plan", True):
             return
         p.setBrush(Qt.NoBrush)
@@ -735,6 +767,8 @@ class Editor2D(QWidget):
             p.setPen(QPen(qcolor(K["teal"], 0.45), 1.2))
             p.setBrush(Qt.NoBrush)
             p.drawEllipse(self.S(x, -y), 3, 3)
+        self._paint_tail(p, d.tail_guide("plan"), "boky se zužují až o %.0f° – proud spolehlivě drží do %.0f°",
+                         mirror=True)
 
     def _sel_station(self):
         n = len(self.design.st_u)
@@ -752,14 +786,13 @@ class Editor2D(QWidget):
                     p.setBrush(Qt.NoBrush)
                     p.drawPolygon(self._poly(d.ring(d.station_half(k))))
         x = d.station_x(i)
-        b, zb, zt = float(d.bhalf(x)), float(d.zbot(x)), float(d.ztop(x))
         if self.vs.ghost and self.prev is not None and len(self.prev.st_u) > i:
             p.setPen(self._dash(GHOST, 1.3, 1, (5, 4)))
             p.drawPolygon(self._poly(self.prev.ring(self.prev.station_half(i))))
         # obálka z obrysů: šířka z půdorysu, výška z bočního obrysu
         p.setPen(self._dash(K["dim"], 1, 0.6, (3, 3)))
         p.setBrush(Qt.NoBrush)
-        p.drawRect(QRectF(self.S(-b, zt), self.S(b, zb)))
+        p.drawPolygon(self._poly(d.ring(d.station_envelope(i))))
         act = d.ring(d.actual_half(x))
         ring = d.ring(d.station_half(i))
         if np.abs(act - ring).max() > 0.5:
@@ -774,6 +807,7 @@ class Editor2D(QWidget):
         p.drawPath(path)
         ctrl = d.station_controls(i)
         iw = d.stations[i]["iw"]
+        corner = section_corners(d.stations[i])
         low = d.plate_corner              # spodek na hraně podvozku: body pod napojením na půdorys tvar nemění
         p.setPen(self._dash(K["amber"], 1, 0.35, (2, 3)))
         p.drawPolyline(self._poly(ctrl[iw:] if low else ctrl))
@@ -800,9 +834,13 @@ class Editor2D(QWidget):
                     r = 7 if sel else 5.5
                     p.setPen(QPen(QColor(K["text"] if sel else K["vp"]), 1.8))
                     p.setBrush(QColor(K["teal"]))
-                    p.drawPolygon(QPolygonF([c + QPointF(0, -r), c + QPointF(r, 0), c + QPointF(0, r), c + QPointF(-r, 0)]))
+                    if corner[j]:
+                        p.drawRect(QRectF(c.x() - 0.85 * r, c.y() - 0.85 * r, 1.7 * r, 1.7 * r))
+                    else:
+                        p.drawPolygon(QPolygonF([c + QPointF(0, -r), c + QPointF(r, 0), c + QPointF(0, r),
+                                                 c + QPointF(-r, 0)]))
                 else:
-                    self._point(p, c, K["amber"], self.vs.sec_pt == j)
+                    self._point(p, c, K["amber"], self.vs.sec_pt == j, square=bool(corner[j]))
 
     # ------------------------------------------------------------ kanály
     def _chan(self):
@@ -875,6 +913,32 @@ class Editor2D(QWidget):
         left = np.column_stack([ca + na * hi, cb + nb * hi])
         right = np.column_stack([ca + na * lo, cb + nb * lo])
         return np.vstack([left, right[::-1]])
+
+    def _paint_experiments(self, p):
+        """Vířiče a vzduchová clona (upravují se ve 3D v kroku Experimenty); kreslí se, až když jsou spočítané."""
+        from .experiments import ready
+        res = ready(self.design)
+        if res is None:
+            return
+        rows, curtain = res
+        edit = self.vs.stage == "experiments"
+        for i, row in enumerate(rows):
+            on = edit and i == self.vs.vg
+            p.setPen(QPen(qcolor(K["amber"] if on else K["secc"], 1.0 if on else 0.75), 1.4))
+            p.setBrush(qcolor(K["amber"] if on else K["secc"], 0.35))
+            for v in row.vanes:
+                a, b = v.O - v.u * v.len / 2, v.O + v.u * v.len / 2
+                P = np.array([a, b, b + v.n * v.h, a + v.n * v.nose])
+                p.drawPolygon(self._poly(zip(*self._proj(P))))
+        if curtain.channel is not None:
+            ch, (t0, t1) = curtain.channel, curtain.span
+            m = (ch.t >= t0) & (ch.t <= t1)
+            p.setPen(QPen(qcolor(K["chan"], 0.8), 1.1))
+            p.setBrush(qcolor(K["chan"], 0.1))
+            for rings, C in zip(ch.ring_sets(), ch.axis_sets()):
+                out = self._chan_outline(ch, rings[m], C[m])
+                if out is not None:
+                    p.drawPolygon(self._poly(out))
 
     def _paint_channels(self, p):
         d = self.design
@@ -1049,7 +1113,7 @@ class Editor2D(QWidget):
         d = self.design
         if not d.xf < x < d.xr:
             return
-        ring = d.body_grid([x])[0][:, 1:3]
+        ring = d.slice_grid([x])[0][:, 1:3]
         path = QPainterPath()
         path.addPolygon(self._poly(ring))
         path.closeSubpath()
@@ -1301,6 +1365,24 @@ class Editor2D(QWidget):
                     chk(("sec", i, j, -1), self.S(-yy, zz))
         return best
 
+    def _section_link(self, a, b):
+        """Mezi kterými body (j, j + 1) vybraného průřezu leží místo (a, b) v Čele -> (j, eta, zeta). U přilepeného
+        spodku se nabízejí jen spojení, která tvar opravdu mění."""
+        d, i = self.design, self._sel_station()
+        x, st = d.station_x(i), d.stations[i]
+        P, q = d.to_world(x, np.asarray(st["pts"], float)), np.array([abs(a), b])
+        first = st["iw"] if d.plate_corner else 0
+        P = P[first:]
+        V = np.diff(P, axis=0)
+        t = np.clip(((q - P[:-1]) * V).sum(axis=1) / np.maximum((V * V).sum(axis=1), 1e-12), 0, 1)
+        k = int(np.argmin(np.linalg.norm(P[:-1] + t[:, None] * V - q, axis=1)))
+        return (first + k,) + d.from_world(x, a, b)
+
+    def _near_section(self, a, b, px=25):
+        """Leží místo (a, b) v Čele u křivky vybraného průřezu (do px pixelů)?"""
+        half = self.design.actual_half(self.design.station_x(self._sel_station()))
+        return float(np.hypot(half[:, 0] - abs(a), half[:, 1] - b).min()) * self._t()[0] < px
+
     def _hit_part(self, pos):
         a, b = self.W(pos)
         for cat in MOVABLE:
@@ -1445,38 +1527,20 @@ class Editor2D(QWidget):
             if k <= 0 or k >= len(us) or u - us[k - 1] < 0.004 or us[k] - u < 0.004:
                 self.message.emit("Příliš blízko existujícímu bodu.")
                 return
-            y = max(abs(b), 1.0)
-            self.ctrl.edit("plan", lambda data: data["pts"].insert(k, [round(u, 4), round(y, 1)]))
+            half = plan_limit(self.ctrl.platform)
+
+            def fn(data):
+                data["pts"].insert(k, [round(u, 4), 1.0])
+                move_plan_point(data, k, u, abs(b), half)
+            self.ctrl.edit("plan", fn)
             self.vs.set(plan_sel=k)
         elif self.mode == "front":
             i = self._sel_station()
             if i is None:
                 return
-            x = d.station_x(i)
-            bh, zb, zt = float(d.bhalf(x)), float(d.zbot(x)), float(d.ztop(x))
-            eta = min(abs(a) / bh, ETA_MAX)
-            zeta = min(max((b - zb) / max(zt - zb, 1e-6), 0.0), ZETA_MAX)
-            ctrl = np.asarray(d.stations[i]["pts"], float)
-            q = np.array([eta, zeta])
-            best, bk = 1e9, 0
-            for k in range(len(ctrl) - 1):
-                p0, p1 = ctrl[k], ctrl[k + 1]
-                v = p1 - p0
-                t = np.clip(np.dot(q - p0, v) / max(np.dot(v, v), 1e-12), 0, 1)
-                dist = np.linalg.norm(p0 + t * v - q)
-                if dist < best:
-                    best, bk = dist, k
-            ins = bk + 1
-
-            def fn(data):
-                st = sorted(data["stations"], key=lambda s: s["u"])
-                data["stations"] = st
-                s = st[i]
-                s["pts"].insert(ins, [round(eta, 4), round(zeta, 4)])
-                if ins <= s["iw"]:
-                    s["iw"] += 1
-            self.ctrl.edit("sections", fn)
-            self.vs.set(sec_pt=ins)
+            k, eta, zeta = self._section_link(a, b)
+            self.ctrl.edit("sections", lambda data: insert_point(_sorted_stations(data)[i], k + 1, (eta, zeta)))
+            self.vs.set(sec_pt=k + 1)
 
     def wheelEvent(self, e):
         if self.design is None:
@@ -1515,7 +1579,10 @@ class Editor2D(QWidget):
 
     def _context(self, e):
         hit = self._hit(e.position())
-        if hit is None and self._hit_part(e.position()) == "heatbox":
+        # čára průřezu vede v Čele často přes heatbox: těsně u ní patří nabídka jí
+        curve = (self.mode == "front" and not self._chan() and self._sel_station() is not None
+                 and self._near_section(*self.W(e.position()), px=8))
+        if hit is None and not curve and self._hit_part(e.position()) == "heatbox":
             self.partContext.emit("heatbox", e.globalPosition().toPoint())
             return
         m = QMenu(self)
@@ -1544,13 +1611,52 @@ class Editor2D(QWidget):
                 self.vs.set(plan_sel=hit[1])
             else:
                 self.vs.set(sec_pt=hit[2])
+                self._sharp_menu(m, hit[1], hit[2])
             m.addAction("Smazat bod", self.delete_selected)
         else:
             a, b = self.W(e.position())
+            i = self._sel_station() if self.mode == "front" else None
+            if i is not None and self._near_section(a, b):
+                k = self._section_link(a, b)[0]
+                self._check(m, "Ostré spojení v tomto úseku", section_flags(self.design.stations[i])[1][k],
+                            lambda on: self.ctrl.edit("sections", lambda data: set_link(data, i, k, on)))
             m.addAction("Přidat bod sem", lambda: self.add_point_at(a, b))
         m.addSeparator()
         m.addAction("Přizpůsobit pohled", self.fit)
         m.exec(e.globalPosition().toPoint())
+
+    @staticmethod
+    def _check(m, text, on, slot):
+        act = m.addAction(text)
+        act.setCheckable(True)
+        act.setChecked(bool(on))
+        act.toggled.connect(slot)
+        return act
+
+    def _sharp_menu(self, m, i, j):
+        """Ostrá hrana a ostrá spojení bodu j průřezu i v nabídce pravého tlačítka."""
+        st = self.design.stations[i]
+        sharp, line = section_flags(st)
+        low, up = link_range(self.design, i, j)
+        edge = self._check(m, "Ostrá hrana", section_corners(st)[j],
+                           lambda on: self.ctrl.edit("sections", lambda data: set_sharp(data, i, j, on)))
+        edge.setEnabled(not (line[j - 1] or line[j]))                 # u ostrého spojení je roh vždycky
+        for k, ok, text in ((j - 1, low, "Ostré spojení s bodem níž"), (j, up, "Ostré spojení s bodem výš")):
+            if ok:
+                self._check(m, text, line[k],
+                            lambda on, k=k: self.ctrl.edit("sections", lambda data: set_link(data, i, k, on)))
+        m.addAction("Ostrost ve všech průřezech", self.sharp_same)
+        m.addSeparator()
+
+    def sharp_same(self):
+        """Hranu a spojení vybraného bodu dostane stejný bod všech průřezů."""
+        i, j = self._sel_station(), self.vs.sec_pt
+        if i is None or j is None:
+            return
+        box = {}
+        self.ctrl.edit("sections", lambda data: box.update(n=sharp_everywhere(data, i, j)))
+        self.message.emit("Ostrost bodu B%d mají stejnou i ostatní průřezy (%d)." % (j + 1, box["n"]) if box["n"] else
+                          "Žádný jiný průřez nemá stejný počet bodů.")
 
     # ------------------------------------------------------------ úpravy
     def delete_selected(self, kind=None):
@@ -1592,14 +1698,7 @@ class Editor2D(QWidget):
             if len(st["pts"]) <= 4:
                 return
 
-            def fn(data):
-                ss = sorted(data["stations"], key=lambda s: s["u"])
-                data["stations"] = ss
-                s = ss[i]
-                s["pts"].pop(j)
-                if j < s["iw"]:
-                    s["iw"] -= 1
-            self.ctrl.edit("sections", fn)
+            self.ctrl.edit("sections", lambda data: remove_point(_sorted_stations(data)[i], j))
             self.vs.set(sec_pt=None)
 
     def _apply_drag(self, hit, a, b, key, start):
@@ -1646,14 +1745,11 @@ class Editor2D(QWidget):
             self.ctrl.edit("side", lambda data: move_side_point(data, curve, i, a, b, **bd), key=key)
         elif hit[0] == "plan":
             _, i, _sgn = hit
-            u = float(d.u_of(a))
-            self.ctrl.edit("plan", lambda data: move_plan_point(data, i, u, abs(b)), key=key)
+            u, half = float(d.u_of(a)), plan_limit(self.ctrl.platform)
+            self.ctrl.edit("plan", lambda data: move_plan_point(data, i, u, abs(b), half), key=key)
         elif hit[0] == "sec":
             _, i, j, _sgn = hit
-            x = d.station_x(i)
-            bh, zb, zt = float(d.bhalf(x)), float(d.zbot(x)), float(d.ztop(x))
-            eta = min(abs(a) / bh, ETA_MAX)
-            zeta = min(max((b - zb) / max(zt - zb, 1e-6), 0.0), ZETA_MAX)
+            eta, zeta = d.from_world(d.station_x(i), a, b)
             self.ctrl.edit("sections", lambda data: set_section_point(data, i, j, eta, zeta), key=key)
         elif hit[0] == "part":
             _, cat, off0 = hit
@@ -1752,12 +1848,27 @@ def glue_bottom(d, on, lim=None, plate=None):
         q[1] = round(float(plate[2]) if on_plate(plate, q[0]) else max(q[1], float(plate[2])), 1)
 
 
-def move_plan_point(d, i, u, y):
+def plan_limit(plat):
+    """Největší pološířka půdorysu [mm]: bok podvozku. Karoserie s ním má lícovat a nesmí přes něj přečnívat."""
+    return float(plat.half_width) if plat is not None else np.inf
+
+
+def move_plan_point(d, i, u, y, half=np.inf):
+    """Posun bodu půdorysu (d = data etapy "plan"). Bod se zastaví na mezi half (plan_limit) a body, které jsou za ní
+    (starší projekt), se k ní s úpravou stáhnou."""
     pts = d["pts"]
     n = len(pts)
     if 0 < i < n - 1:
         pts[i][0] = round(min(max(u, pts[i - 1][0] + 0.004), pts[i + 1][0] - 0.004), 4)
-    pts[i][1] = round(max(float(y), 1.0), 1)
+    pts[i][1] = float(y)
+    for q in pts:
+        q[1] = round(min(max(float(q[1]), 1.0), half), 1)
+
+
+def trim_plan(d, half):
+    """Body půdorysu, které leží za mezí half (starší projekt), srovná na ni."""
+    for q in d["pts"]:
+        q[1] = min(float(q[1]), half)
 
 
 def _sorted_stations(d):
@@ -1776,11 +1887,69 @@ def set_section_point(d, i, j, eta, zeta):
 
 
 def set_station_u(d, i, u):
+    """Posun průřezu po délce; koncové průřezy (příď, záď) leží vždy na konci karoserie. Vrací nové pořadí průřezu."""
     st = _sorted_stations(d)
     obj = st[i]
-    obj["u"] = round(float(u), 4)
+    if is_end(obj):
+        return i
+    obj["u"] = round(min(max(float(u), INNER_U), 1.0 - INNER_U), 4)
     st.sort(key=lambda s: s["u"])
-    return st.index(obj)
+    return next(k for k, s in enumerate(st) if s is obj)
+
+
+INNER_U = 0.01        # vnitřní průřez nejblíž ke konci karoserie (podíl délky)
+
+
+# --- ostré hrany a ostrá spojení v průřezech (geometry: "sharp", "line")
+def link_range(design, i, j):
+    """(jde spojit bod j průřezu i s bodem níž, s bodem výš) – u přilepeného spodku tvar pod napojením na půdorys
+    určuje hrana podvozku."""
+    st = design.stations[i]
+    n = len(st["pts"])
+    return 0 < j < n and not (design.plate_corner and j <= st["iw"]), 0 <= j < n - 1
+
+
+def set_sharp(d, i, j, on):
+    """Ostrá hrana v bodě j průřezu i (křivky k sousedním bodům zůstanou)."""
+    s = _sorted_stations(d)[i]
+    sharp, line = section_flags(s)
+    sharp[j] = bool(on)
+    store_flags(s, sharp, line)
+
+
+def set_link(d, i, j, on):
+    """Ostré (rovné) spojení bodů j a j + 1 průřezu i, nebo zase plynulé."""
+    s = _sorted_stations(d)[i]
+    sharp, line = section_flags(s)
+    line[j] = bool(on)
+    store_flags(s, sharp, line)
+
+
+def set_all_sharp(d, i, on):
+    """Celý průřez i z rovných úseček, nebo celý plynulý."""
+    s = _sorted_stations(d)[i]
+    n = len(s["pts"])
+    store_flags(s, [False] * n, [bool(on)] * (n - 1))
+
+
+def sharp_everywhere(d, i, j):
+    """Hranu a spojení bodu j průřezu i dostane stejný bod všech průřezů, které mají stejný počet bodů – vznikne jedna
+    ostrá čára podél auta (automatické koncové průřezy ji převezmou od sousedů). Vrací počet upravených průřezů."""
+    st = _sorted_stations(d)
+    src = st[i]
+    sharp, line = section_flags(src)
+    n = 0
+    for s in st:
+        if s is src or s.get("auto") or len(s["pts"]) != len(src["pts"]) or s["iw"] != src["iw"]:
+            continue
+        a, b = section_flags(s)
+        a[j] = sharp[j]
+        for k in (j - 1, j):
+            if 0 <= k < len(b):
+                b[k] = line[k]
+        store_flags(s, a, b)
+        n += 1
+    return n
 
 
 # ---------------------------------------------------------------- úpravy kanálů

@@ -18,6 +18,7 @@ from PySide6.QtGui import QCursor
 from PySide6.QtWidgets import (QCheckBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QSlider, QToolButton,
                                QVBoxLayout, QWidget)
 
+from . import experiments
 from .theme import K
 
 pv.global_theme.allow_empty_mesh = True
@@ -35,6 +36,8 @@ MOVABLE = ("interier", "heatbox")
 AXIS_COLORS = {0: "#E2574C", 1: "#5CD88E", 2: "#4DA3FF"}
 GIZMO_LEN = 26.0
 RING_PX = 9.0          # vzdálenost kurzoru od kroužku (px), do které ho lze chytit
+# v kroku CFD se místo mřížky podlahy a hranic pravidel kreslí tunel; obrysy a průřezy by jen rušily
+TUNNEL_HIDES = {"grid", "limits", "side", "plan", "sections"}
 
 
 def _lines(polylines, closed=False):
@@ -140,6 +143,11 @@ class ViewOptions(QFrame):
 class Viewport3D(QWidget):
     picked = Signal(object)        # výběr bodu kanálu: {"kind": "point"|"port", "p": (3,), "key": ...} nebo None
     _cutDone = Signal(object)      # výsledek řezu kanálů z vlákna
+    _vanesDone = Signal(object)    # vířiče spočítané ve vlákně
+    expReady = Signal()            # vířiče a clona jsou spočítané (panel Experimenty ukáže rozměry)
+    rowPicked = Signal(int)        # klik na řadu vířičů
+    rowMoved = Signal(int, object)      # řada vířičů přetažená na jiné místo {"x", "s"}
+    rowDelete = Signal()           # Delete v kroku Experimenty
     partContext = Signal(str, object)   # pravé tlačítko na dílu (kategorie, globální poloha kurzoru)
     rotateModeChanged = Signal(bool)    # otáčení heatboxu vypnuté z pohledu (Esc)
     bodyToggled = Signal(bool)          # zaškrtávátko Karoserie v panelu vlevo nahoře
@@ -152,6 +160,10 @@ class Viewport3D(QWidget):
         self.plotter = QtInteractor(self, auto_update=False)
         lay.addWidget(self.plotter.interactor)
         self.plotter.set_background(K["vp"])
+        try:                           # dvojklik by vrátil obsluhu myši PyVisty (kvůli grafům, které tu nejsou)
+            self.plotter.iren.untrack_click_position("left")
+        except Exception:
+            pass
         try:
             self.plotter.enable_depth_peeling(number_of_peels=6)
         except Exception:
@@ -192,13 +204,23 @@ class Viewport3D(QWidget):
         self._drag_n = 0
         self._cand = None
         self._sgn = 1.0
+        self.tunnel_mode = False       # krok CFD: tunel, podlaha a místa snímačů
+        self.results_mode = False      # výsledky CFD: auto z projektu je schované, kreslí car_scene.CarScene
+        self.results_bounds = None     # obálka auta ve výsledcích [x0, x1, y0, y1, z0, z1]
+        self.legend = None             # panel se stupnicemi výsledků (místo panelu viditelnosti)
+        self.tunnel_frame = "auto"     # záběr v kroku CFD: "auto" | "tunel"
+        self._tunnel = None            # (rozměry oblasti z car_cfd.tunnel_box, x snímačů, z spodku desky)
         self.pick = None               # "a" | "b" – čeká se na klik pro vstup/výstup kanálu
         self._body_tri = None
         self._port_pts, self._port_keys = np.zeros((0, 3)), []
         self.chan_actors = {}
         self._mesh_design, self._mesh_fine = None, False
         self._cut_gen, self._cut_active, self._walls = 0, False, {}
+        self._cut_sig = None           # pro jaké kanály, díly a clonu platí zobrazený řez
+        self._vanes, self.vane_actors = [], {}      # vířiče po řadách: síť, středy lamel a jejich normály
+        self._sel_actor = None         # obrys vybraného průřezu
         self._cutDone.connect(self._on_cut)
+        self._vanesDone.connect(self._on_vanes)
         self._body_sig, self._body_fine = None, None
         self._cut_timer = QTimer(self, singleShot=True, interval=350, timeout=self._start_cut)
         self.rotate_mode = False       # kroužky pro otáčení heatboxu
@@ -229,15 +251,21 @@ class Viewport3D(QWidget):
 
     def showEvent(self, e):
         super().showEvent(e)
-        if getattr(self, "opts", None) is not None:
-            self.opts.show()
-            self.opts.raise_()
+        self._place_corner()
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
-        if getattr(self, "opts", None) is not None:
-            self.opts.move(10, 10)
-            self.opts.raise_()
+        self._place_corner()
+
+    def _place_corner(self):
+        """Panel v levém horním rohu: viditelnost dílů, ve výsledcích CFD stupnice barev."""
+        if getattr(self, "opts", None) is None:
+            return
+        self.opts.setVisible(not self.results_mode)
+        for w in (self.opts, self.legend):
+            if w is not None:
+                w.move(10, 10)
+                w.raise_()
 
     def set_opacity(self, key, val):
         """Viditelnost (neprůhlednost) karoserie, interiéru nebo stěn heatboxu; pamatuje se v tomto počítači."""
@@ -261,6 +289,7 @@ class Viewport3D(QWidget):
         self.wire_actor = None
         self.grid_actors = []
         self.gizmo_actors = {}
+        self.vane_actors, self._vanes = {}, []
         for k, part in enumerate(plat.parts):
             faces = np.column_stack([np.full(len(part.tris), 3), part.tris]).ravel()
             mesh = pv.PolyData(part.points, faces).compute_normals(split_vertices=True, feature_angle=35, auto_orient_normals=False)
@@ -296,10 +325,13 @@ class Viewport3D(QWidget):
                                                       line_width=1, name="lim_l_%d" % x, pickable=False))
         for k in ("body", "side", "plan", "rings", "sel", "wire", "grid3d", "verts", "hover",
                   "chan", "chan_sel", "chan_axis", "chan_a", "chan_b", "chan_p", "chan_ring", "ports", "pick_hover",
-                  "walls", "walls_sel"):
+                  "walls", "walls_sel", "vanes", "vanes_sel", "vane_line",
+                  "tun_floor", "tun_grid", "tun_edges", "tun_sensors", "tun_wind"):
             self.meshes[k] = pv.PolyData()
+        self._build_tunnel()
         self.chan_actors = {}
         self._mesh_design, self._cut_active, self._walls = None, False, {}
+        self._cut_sig = None
         self._body_sig, self._body_fine = None, None
         self._has_camera = False
         self._first = True
@@ -307,6 +339,83 @@ class Viewport3D(QWidget):
 
     def _reg(self, layer, actor):
         self.layers.setdefault(layer, []).append(actor)
+
+    # ------------------------------------------------------------ tunel (krok CFD)
+    def _build_tunnel(self):
+        p = self.plotter
+        for key, st in (("tun_floor", dict(color="#1A241E", opacity=0.55)),
+                        ("tun_grid", dict(color=K["grid2"], line_width=1)),
+                        ("tun_edges", dict(color="#5E7567", line_width=1.5)),
+                        ("tun_sensors", dict(color=K["amber"], ambient=0.35)),
+                        ("tun_wind", dict(color=K["chan"], ambient=0.35))):
+            self._reg("tunnel", p.add_mesh(self.meshes[key], name=key, pickable=False, **st))
+        self._update_tunnel()
+
+    def set_tunnel(self, box, sensors, z_plate):
+        """Rozměry tunelu (car_cfd.tunnel_box), x míst snímačů a výška spodku desky podvozku."""
+        new = (dict(box), [float(x) for x in sensors], float(z_plate))
+        if new == self._tunnel:
+            return
+        self._tunnel = new
+        self._update_tunnel()
+        self.plotter.render()
+
+    def _update_tunnel(self):
+        if self._tunnel is None or "tun_floor" not in self.meshes:
+            return
+        b, sensors, zp = self._tunnel
+        x0, x1, y, z0, z1 = b["x0"], b["x1"], b["y"], b["z0"], b["z1"]
+        floor = np.array([[x0, -y, z0], [x1, -y, z0], [x1, y, z0], [x0, y, z0]], float)
+        # mřížka podlahy po 100 mm od místa auta, ať je z ní poznat měřítko; o chlup nad podlahou kvůli hloubce
+        g = [[[x, -y, z0 + 0.2], [x, y, z0 + 0.2]] for x in np.arange(np.ceil(x0 / 100) * 100, x1 + 1e-6, 100)]
+        g += [[[x0, v, z0 + 0.2], [x1, v, z0 + 0.2]] for v in np.arange(np.ceil(-y / 100) * 100, y + 1e-6, 100)]
+        top = floor + [0, 0, z1 - z0]
+        edges = [np.vstack([floor, floor[:1]]), np.vstack([top, top[:1]])]
+        edges += [np.array([a, c]) for a, c in zip(floor, top)]
+        self.meshes["tun_floor"].copy_from(pv.PolyData(floor, faces=[4, 0, 1, 2, 3]), deep=True)
+        self.meshes["tun_grid"].copy_from(_lines(g), deep=True)
+        self.meshes["tun_edges"].copy_from(_lines(edges), deep=True)
+        # místa snímačů: sloupek od podlahy k zapuštěné ploše podvozku
+        posts = [pv.Arrow(start=(x, 0.0, z0), direction=(0, 0, 1), scale=max(zp - z0, 1.0), tip_length=0.35,
+                          tip_radius=0.13, shaft_radius=0.05) for x in sensors]
+        self.meshes["tun_sensors"].copy_from(posts[0].merge(posts[1:]) if posts else pv.PolyData(), deep=True)
+        xc = float(np.mean(sensors)) if sensors else 0.0
+        self.meshes["tun_wind"].copy_from(pv.Arrow(start=(xc - 470.0, 0.0, 60.0), direction=(1, 0, 0), scale=130.0,
+                                                   tip_length=0.22, tip_radius=0.05, shaft_radius=0.014), deep=True)
+
+    def set_tunnel_mode(self, on):
+        """Krok CFD: místo mřížky a hranic pravidel tunel; obrysy a průřezy se schovají (vrstvy se nemění)."""
+        if bool(on) == self.tunnel_mode:
+            return
+        self.tunnel_mode = bool(on)
+        self._apply_visibility()
+        self.plotter.render()
+
+    def set_results_mode(self, on, bounds=None):
+        """Výsledky CFD místo auta z projektu; bounds = obálka zobrazeného auta (pro Přizpůsobit pohled)."""
+        self.results_bounds = bounds if on else None
+        if bool(on) == self.results_mode:
+            return
+        self.results_mode = bool(on)
+        if not on and not self._cut_active:
+            self._cut_timer.start(350)             # řez kanálů se během výsledků nepočítal
+        self._place_corner()
+        self._apply_visibility()
+
+    def set_tunnel_frame(self, frame):
+        self.tunnel_frame = frame
+        self.reset_camera()
+
+    def camera_state(self):
+        c = self.plotter.camera
+        return (tuple(c.position), tuple(c.focal_point), tuple(c.up), float(c.view_angle),
+                bool(c.parallel_projection), float(c.parallel_scale))
+
+    def restore_camera(self, st):
+        c = self.plotter.camera
+        c.position, c.focal_point, c.up, c.view_angle, c.parallel_projection, c.parallel_scale = st
+        self.plotter.renderer.reset_camera_clipping_range()
+        self.plotter.render()
 
     def _ensure_design_actors(self):
         if self.body_actor is not None:
@@ -322,7 +431,8 @@ class Viewport3D(QWidget):
         self._reg("plan", p.add_mesh(self.meshes["plan"], color=K["teal"], line_width=2.5, name="plancurve"))
         self.rings_actor = p.add_mesh(self.meshes["rings"], color=K["secc"], line_width=1.6, name="rings")
         self._reg("sections", self.rings_actor)
-        self._reg("sections", p.add_mesh(self.meshes["sel"], color=K["amber"], line_width=3.5, name="selring"))
+        self._sel_actor = p.add_mesh(self.meshes["sel"], color=K["amber"], line_width=3.5, name="selring")
+        self._reg("sections", self._sel_actor)
         ca = self.chan_actors
         ca["chan"] = p.add_mesh(self.meshes["chan"], color=K["chan"], opacity=0.55, smooth_shading=True,
                                 specular=0.3, specular_power=20, name="chan")
@@ -345,6 +455,14 @@ class Viewport3D(QWidget):
                                       render_points_as_spheres=True, name="pick_hover", pickable=False)
         for k in ("chan", "chan_sel", "chan_axis", "chan_ring", "chan_a", "chan_b", "chan_p"):
             self._reg("channels", ca[k])
+        # vířiče: součást karoserie, vybraná řada v kroku Experimenty oranžová; čára = kam řada při umísťování přijde
+        va = self.vane_actors
+        va["vanes"] = p.add_mesh(self.meshes["vanes"], color=K["secc"], name="vanes")
+        va["vanes_sel"] = p.add_mesh(self.meshes["vanes_sel"], color=K["amber"], name="vanes_sel")
+        va["vane_line"] = p.add_mesh(self.meshes["vane_line"], color=K["amber"], line_width=5, name="vane_line",
+                                     pickable=False)
+        for k in ("vanes", "vanes_sel"):
+            self._reg("body", va[k])
         # stejný hloubkový posun jako karoserie: plášť hrdla (součást karoserie) a stěny kanálu jsou
         # od sebe jen o tloušťku stěny – bez toho by stěny při šikmém pohledu překryly plášť
         for k in ("chan", "chan_sel", "walls", "walls_sel"):
@@ -450,11 +568,14 @@ class Viewport3D(QWidget):
             self._cut_timer.stop()
             sig = self._body_signature(design)
             body_same = sig == self._body_sig and self._body_fine is not None
+            cut_sig = sig + self._cut_signature(design)
+            keep = body_same and self._cut_active and cut_sig == self._cut_sig      # změnily se jen vířiče
             if body_same:
                 # mění se jen kanály nebo rozmístění: síť karoserie zůstává, jen se zruší starý řez
-                if self._cut_active:
+                if self._cut_active and not keep:
                     self.meshes["body"].copy_from(self._body_fine, deep=True)
             else:
+                self._vanes = []                       # na novém tvaru by vířiče visely ve vzduchu
                 pts, faces = design.body_mesh(coarse=coarse)
                 body = pv.PolyData(pts, faces).compute_normals(split_vertices=True, feature_angle=80,
                                                                auto_orient_normals=False, consistent_normals=False)
@@ -470,16 +591,19 @@ class Viewport3D(QWidget):
                 xs, zt, zb = design.side_samples(200)
                 self.meshes["side"].copy_from(_lines([np.column_stack([xs, np.zeros_like(xs), zt]),
                                                       np.column_stack([xs, np.zeros_like(xs), zb])]), deep=True)
-                b = design.bhalf(xs)
-                self.meshes["plan"].copy_from(_lines([np.column_stack([xs, b, zb + 0.3]),
-                                                      np.column_stack([xs, -b, zb + 0.3])]), deep=True)
+                # půdorys vede po spodní hraně karoserie; u šikmého konce končí v jeho spodním rohu
+                s = np.unique(np.clip(np.r_[xs, np.linspace(*design.ring_range, 200)], *design.ring_range))
+                _xt, _zt, xb, zb = design.ring_frame(s)
+                b = design.bhalf(xb)
+                self.meshes["plan"].copy_from(_lines([np.column_stack([xb, b, zb + 0.3]),
+                                                      np.column_stack([xb, -b, zb + 0.3])]), deep=True)
                 if not coarse or self.show_wire:
                     self._update_wire(design)
-            self._cut_active = False
+            self._cut_active = keep
             self._mesh_design, self._mesh_fine = design, (not coarse) or body_same
             if self._mesh_fine:
-                self._cut_design = design
-                self._cut_timer.start()
+                self._cut_design, self._cut_sig = design, cut_sig
+                self._cut_timer.start(60 if keep else 350)
         n = len(design.st_u)
         if n:
             sx = np.array([design.station_x(i) for i in range(n)])
@@ -511,11 +635,10 @@ class Viewport3D(QWidget):
         self.plotter.render()
 
     def _update_wire(self, design):
-        xs = np.linspace(design.xf, design.xr, 60)
-        G = design.body_grid(xs)
+        G = design.body_grid(np.linspace(*design.ring_range, 60))
         R = G.shape[1]
         cols = np.unique(np.r_[np.arange(0, R, 6), R // 2])
-        G2 = design.body_grid(np.linspace(design.xf, design.xr, 200))
+        G2 = design.body_grid(np.linspace(*design.ring_range, 200))
         lines = [np.vstack([g, g[:1]]) for g in G] + [G2[:, c] for c in cols]
         self.meshes["wire"].copy_from(_lines(lines), deep=True)
 
@@ -527,22 +650,43 @@ class Viewport3D(QWidget):
         return json.dumps([d.get(k) for k in ("side", "plan", "sections", "arches")], sort_keys=True,
                           default=str) + repr((d.get("_platform") or {}).get("wheels"))
 
+    @staticmethod
+    def _cut_signature(design):
+        """Na čem kromě karoserie závisí řez: kanály, poloha dílů a vzduchová clona."""
+        import json
+        d = design.data
+        return json.dumps([d.get("channels"), d.get("layout"), experiments.data_of(d.get("experiments"))["curtain"]],
+                          sort_keys=True, default=str)
+
     def _start_cut(self):
         design = getattr(self, "_cut_design", None)
-        if design is None or design is not self._mesh_design or self._body_fine is None:
+        if design is None or design is not self._mesh_design or self._body_fine is None or self.results_mode:
             return
-        chs = design.channels
-        if not any(c is not None for c in chs):
+        exp, keep = experiments.active(design.data.get("experiments")), self._cut_active
+        chs = design.channels                      # vyhodnotit kanály v hlavním vlákně
+        if not exp:
+            self._set_vanes([])
+        if not exp and not any(c is not None for c in chs):
             self._walls = {}
             return
         gen = self._cut_gen
         # síť s normálami rozdělenými na ostrých hranách (čelo, podběhy) – po řezu se jen interpolují
-        body = self._body_fine.triangulate()
+        body = None if keep else self._body_fine.triangulate()
 
         def work():
             from . import cut as cutmod
+            tubes = chs
             try:
-                res = cutmod.cut(design, body, chs, cancel=lambda: gen != self._cut_gen)
+                if exp:
+                    rows = [(experiments.row_mesh(design, r), np.array([v.O for v in r.vanes]).reshape(-1, 3),
+                             np.array([v.n for v in r.vanes]).reshape(-1, 3)) for r in design.vg_rows]
+                    tubes = design.tubes
+                    if gen != self._cut_gen:
+                        return
+                    self._vanesDone.emit((gen, rows))
+                if keep or not any(c is not None for c in tubes):
+                    return
+                res = cutmod.cut(design, body, tubes, cancel=lambda: gen != self._cut_gen)
                 if res is not None:
                     bc, walls = res
                     walls = {ci: w.compute_normals(auto_orient_normals=False, consistent_normals=False)
@@ -568,6 +712,72 @@ class Viewport3D(QWidget):
         self._set_walls()
         self._apply_visibility()
         self.plotter.render()
+
+    # ------------------------------------------------------------ vířiče (krok Experimenty)
+    def _exp_stage(self):
+        return self.vs is not None and self.vs.stage == "experiments" and not self.results_mode
+
+    def _on_vanes(self, payload):
+        gen, rows = payload
+        if gen != self._cut_gen or "vanes" not in self.meshes:
+            return
+        self._set_vanes(rows)
+        self.expReady.emit()
+        self.plotter.render()
+
+    def _set_vanes(self, rows=None):
+        """Vířiče do 3D: vybraná řada v kroku Experimenty zvlášť."""
+        if rows is not None:
+            self._vanes = rows
+        if "vanes" not in self.meshes:
+            return
+        sel = min(self.vs.vg, len(self._vanes) - 1) if self._exp_stage() else -1
+        for key, items in (("vanes_sel", [r[0] for i, r in enumerate(self._vanes) if i == sel]),
+                           ("vanes", [r[0] for i, r in enumerate(self._vanes) if i != sel])):
+            P, F, off = [], [], 0
+            for pts, tri in items:
+                P.append(pts)
+                F.append(tri + off)
+                off += len(pts)
+            m = pv.PolyData()
+            if off:
+                F = np.vstack(F)
+                m = pv.PolyData(np.vstack(P), np.column_stack([np.full(len(F), 3), F]).ravel())
+            self.meshes[key].copy_from(m, deep=True)
+
+    def _row_line(self, r):
+        """Čára na karoserii, kam řada r = {"x", "s", "w"} přijde (None = schovat)."""
+        lines = experiments.track(self.design, r) if r else []
+        n = experiments.skin(self.design) if lines else None
+        lift = []
+        for L in lines:                                      # o chlup nad povrch, ať v něm čára nezapadne
+            mid = L[len(L) // 2]
+            lift.append(L + 0.6 * n.normal(mid, 3.0) if len(lines) > 1 else L + [0.0, 0.0, 0.6])
+        self.meshes["vane_line"].copy_from(_lines(lift), deep=True)
+        self.vane_actors["vane_line"].SetVisibility(bool(lift))
+        self.plotter.render()
+
+    def _row_target(self, width=None):
+        """Kam přijde řada pod kurzorem: {"x", "s", "w"} nebo None (kurzor mimo karoserii)."""
+        tgt = self._pick_target()
+        r = experiments.closest(self.design, tgt["p"]) if tgt else None
+        if r is None:
+            return None
+        return dict(r, w=experiments.free_width(self.design, r["x"], r["s"]) if width is None else width)
+
+    def _pick_row(self):
+        """Řada vířičů pod kurzorem (jen lamely přivrácené ke kameře) nebo None."""
+        ex, ey = self._event_pos()
+        cam = np.array(self.plotter.renderer.GetActiveCamera().GetPosition())
+        best, bd = None, 14.0
+        for i, (_mesh, O, N) in enumerate(self._vanes):
+            front = ((cam - O) * N).sum(axis=1) > 0 if len(O) else np.zeros(0, bool)
+            if front.any():
+                xy, _ = self._to_display(O[front])
+                d = float(np.hypot(xy[:, 0] - ex, xy[:, 1] - ey).min())
+                if d < bd:
+                    best, bd = i, d
+        return best
 
     def _set_walls(self):
         if "walls" not in self.meshes:
@@ -646,19 +856,23 @@ class Viewport3D(QWidget):
         self._port_keys = keys
         if self._cut_active:
             self._set_walls()
+        self._set_vanes()
+        self._install_style()
         self._apply_visibility()
 
     def set_pick_mode(self, what):
-        """Klik ve 3D určí bod vstupu ("a") nebo výstupu ("b") kanálu; None = konec výběru."""
+        """Klik ve 3D určí bod vstupu ("a") nebo výstupu ("b") kanálu, u "vg" místo řady vířičů; None = konec výběru."""
         self.pick = what
         self.meshes.get("pick_hover", pv.PolyData()).copy_from(pv.PolyData(), deep=True)
+        if self.vane_actors:
+            self._row_line(None)
         self._install_style()
         self._apply_visibility()
         self.plotter.render()
 
     def _pick_target(self):
         ex, ey = self._event_pos()
-        if len(self._port_pts):
+        if len(self._port_pts) and self.pick in ("a", "b"):
             xy, _ = self._to_display(self._port_pts)
             dist = np.hypot(xy[:, 0] - ex, xy[:, 1] - ey)
             k = int(np.argmin(dist))
@@ -799,6 +1013,11 @@ class Viewport3D(QWidget):
             self.grid_actors[0].GetProperty().SetColor(pv.Color("#2E7A50" if self.opaque else K["acc"]).float_rgb)
             self.grid_actors[0].GetProperty().SetOpacity(0.7 if self.opaque else 0.35)
             self.grid_actors[1].GetProperty().SetColor(pv.Color("#1E9A5A" if self.opaque else K["acc"]).float_rgb)
+        if self.vane_actors:                          # stejná barva jako karoserie, vybraná řada oranžová
+            col = self.paint if self.render_mode else "#B9C6BC" if self.opaque else K["secc"]
+            self.vane_actors["vanes"].GetProperty().SetColor(pv.Color(col).float_rgb)
+            self.vane_actors["vanes_sel"].GetProperty().SetColor(
+                pv.Color(col if self.render_mode else K["amber"]).float_rgb)
         if self.chan_actors.get("walls") is not None:
             if self.render_mode:
                 col = np.array(pv.Color(self.paint).float_rgb) * 0.72
@@ -827,7 +1046,7 @@ class Viewport3D(QWidget):
             self._overlay.SetActiveCamera(self.plotter.renderer.GetActiveCamera())
         for st, (act, pd) in self.mark_actors.items():
             P = [np.asarray(m, float) for m, s in self._marks if s == st and len(m)]
-            if P and not self.render_mode:
+            if P and not self.render_mode and not self.results_mode:
                 pts = np.vstack(P)
                 pd.copy_from(pv.PolyData(pts), deep=True)
                 pd.Modified()
@@ -843,21 +1062,25 @@ class Viewport3D(QWidget):
     def _apply_visibility(self):
         hidden_in_render = {"side", "plan", "limits", "interier", "heatbox"}
         for layer, actors in self.layers.items():
-            on = self.visible.get(layer, True)
+            on = self.tunnel_mode if layer == "tunnel" else self.visible.get(layer, True)
+            if self.tunnel_mode and layer in TUNNEL_HIDES or self.results_mode and layer != "tunnel":
+                on = False
             if self.render_mode and layer in hidden_in_render:
                 on = False
             if self.opaque and layer in ("interier", "heatbox"):
                 on = False
             if self.render_mode and layer == "sections":
                 on = on and self.render_sections
-            if self.render_mode and layer == "body":
+            if self.render_mode and layer == "body" and not self.results_mode:
                 on = True
             for a in actors:
                 a.SetVisibility(on)
+        if self._exp_stage() and self._sel_actor is not None:
+            self._sel_actor.SetVisibility(False)              # vybraná je tu řada vířičů, ne průřez
         if self.wire_actor is not None:
-            self.wire_actor.SetVisibility(self.show_wire)
+            self.wire_actor.SetVisibility(self.show_wire and not self.results_mode)
         if self.chan_actors:
-            on = self.visible.get("channels", True)
+            on = self.visible.get("channels", True) and not self.results_mode
             helpers = on and self._chan_stage() and not self.render_mode
             for k in ("chan_axis", "chan_ring", "chan_a", "chan_b", "chan_p"):
                 self.chan_actors[k].SetVisibility(helpers)
@@ -865,8 +1088,9 @@ class Viewport3D(QWidget):
                 self.chan_actors[k].SetVisibility(on and not self._cut_active and not self.render_mode)
             for k in ("walls", "walls_sel"):
                 self.chan_actors[k].SetVisibility(on and self._cut_active)
-            self.chan_actors["ports"].SetVisibility((self._chan_stage() or self.pick is not None) and not self.render_mode)
-            self.chan_actors["pick_hover"].SetVisibility(self.pick is not None)
+            self.chan_actors["ports"].SetVisibility((self._chan_stage() or self.pick in ("a", "b"))
+                                                    and not self.render_mode)
+            self.chan_actors["pick_hover"].SetVisibility(self.pick in ("a", "b"))
         for a in self.grid_actors:
             a.SetVisibility(self.edit_mode and not self.render_mode)
         self._update_gizmo()
@@ -876,7 +1100,18 @@ class Viewport3D(QWidget):
     def reset_camera(self):
         p = self.plotter
         p.camera_position = [(-620, -520, 330), (0, 0, 40), (0, 0, 1)]
-        p.reset_camera()
+        if self.tunnel_mode and self._tunnel is not None:       # tunel je velký, záběr se řídí volbou Auto / Tunel
+            b = self._tunnel[0]
+            d = self.design
+            if self.tunnel_frame == "tunel" or d is None and self.results_bounds is None:
+                box = (b["x0"], b["x1"], -b["y"], b["y"], b["z0"], b["z1"])
+            elif self.results_bounds is not None:
+                box = self.results_bounds
+            else:
+                box = (d.xf, d.xr, -100.0, 100.0, b["z0"], float(np.max(d.side_samples(60)[1])))
+            p.renderer.reset_camera(render=False, bounds=box)
+        else:
+            p.reset_camera()
         p.camera.zoom(1.25)
         p.render()
 
@@ -896,9 +1131,9 @@ class Viewport3D(QWidget):
         self.plotter.render()
 
     def _install_style(self):
-        """Vlastní obsluha myši při úpravě sítě a při výběru bodů kanálu, jinak původní styl."""
+        """Vlastní obsluha myši při úpravě sítě, výběru bodů kanálu a v kroku Experimenty, jinak původní styl."""
         iren = self.plotter.iren.interactor
-        if self.edit_mode or self.pick is not None or self.rotate_mode:
+        if self.edit_mode or self.pick is not None or self.rotate_mode or self._exp_stage():
             from vtkmodules.vtkInteractionStyle import vtkInteractorStyleTrackballCamera
             if self._edit_style is None:
                 st = vtkInteractorStyleTrackballCamera()
@@ -922,13 +1157,16 @@ class Viewport3D(QWidget):
             self.set_rotate_mode(False)
             self.rotateModeChanged.emit(False)
             return
+        if self._exp_stage() and self.pick is None and obj.GetInteractor().GetKeySym() in ("Delete", "BackSpace"):
+            self.rowDelete.emit()
+            return
         obj.OnKeyPress()
 
     def _update_edit_grid(self):
         if not self.edit_mode or self.design is None or "grid3d" not in self.meshes:
             return
         d = self.design
-        xs = np.linspace(d.xf, d.xr, 44)
+        xs = np.linspace(*d.ring_range, 44)
         xs = np.unique(np.round(np.concatenate([xs, [d.station_x(i) for i in range(len(d.st_u))]]), 2))
         G = d.body_grid(xs)
         R = G.shape[1]
@@ -950,7 +1188,7 @@ class Viewport3D(QWidget):
         if j >= len(ctrl) or j in (0, len(ctrl) - 1):
             return None
         y, z = ctrl[j]
-        return np.array([d.station_x(i), self._sgn * y, z]), i, j
+        return np.array([float(d.ring_x(d.station_x(i), z)), self._sgn * y, z]), i, j
 
     def _update_gizmo(self):
         if not self.gizmo_actors:
@@ -1053,6 +1291,12 @@ class Viewport3D(QWidget):
             if not self.edit_mode:
                 obj.OnLeftButtonDown()
                 return
+        if self._exp_stage() and not self.edit_mode and not self.render_mode:
+            i = self._pick_row()
+            if i is not None:
+                self._drag = ("row", i, None, self._event_pos())
+                self.rowPicked.emit(i)
+                return
         if not self.edit_mode or self.ctrl is None:
             obj.OnLeftButtonDown()
             return
@@ -1072,6 +1316,14 @@ class Viewport3D(QWidget):
                 self._axis_drag_to()
             elif self._drag[0] == "rot":
                 self._rot_drag_to(bool(obj.GetInteractor().GetShiftKey()))
+            elif self._drag[0] == "row":               # řada se přesune až po puštění, při tažení se kreslí jen čára
+                rows = experiments.data_of(self.design.data.get("experiments"))["vg"]
+                _, i, r, p0 = self._drag
+                if r is None and np.hypot(*np.subtract(self._event_pos(), p0)) < 5:      # jen klik, ne tažení
+                    return
+                r = self._row_target(rows[i]["w"]) if i < len(rows) else None
+                self._drag = ("row", i, r, p0)
+                self._row_line(r)
             else:
                 self._drag_to()
             return
@@ -1082,6 +1334,9 @@ class Viewport3D(QWidget):
                 self._rot_hover = ring
                 self._update_rot_gizmo()
                 self.plotter.render()
+        if self.pick == "vg":
+            self._row_line(self._row_target())
+            return
         if self.pick is not None:
             tgt = self._pick_target()
             self.meshes["pick_hover"].copy_from(pv.PolyData(np.array([tgt["p"]])) if tgt else pv.PolyData(), deep=True)
@@ -1096,8 +1351,13 @@ class Viewport3D(QWidget):
 
     def _on_release(self, obj, ev):
         if self._drag is not None:
-            was_rot = self._drag[0] == "rot"
+            was_rot, row = self._drag[0] == "rot", self._drag if self._drag[0] == "row" else None
             self._drag = None
+            if row is not None:
+                self._row_line(None)
+                if row[2] is not None:
+                    self.rowMoved.emit(row[1], row[2])
+                return
             if was_rot:
                 self._update_rot_gizmo()
                 self.plotter.render()
@@ -1105,31 +1365,30 @@ class Viewport3D(QWidget):
         obj.OnLeftButtonUp()
 
     def _start_drag(self, v):
-        from .geometry import fit_controls
+        from .editor2d import INNER_U
+        from .geometry import fit_controls, insert_point
         ctrl = self.ctrl
         d = ctrl.design()
         x, y, z = map(float, v)
+        s = d.ring_of(x, z)                              # u šikmého konce jsou průřezy natočené
         self._drag_n += 1
         key = "mesh%d" % self._drag_n
         n = len(d.st_u)
-        i = int(np.argmin([abs(d.station_x(k) - x) for k in range(n)])) if n else -1
-        if i < 0 or abs(d.station_x(i) - x) > 1.5:
-            obj = fit_controls(d.profiles([x])[0])
-            obj["u"] = round(float(np.clip(d.u_of(x), 0.0, 1.0)), 4)
+        i = int(np.argmin([abs(d.station_x(k) - s) for k in range(n)])) if n else -1
+        if i < 0 or abs(d.station_x(i) - s) > 1.5:
+            obj = fit_controls(d.profiles([s])[0], d.creases)
+            obj["u"] = round(float(np.clip(d.u_of(s), INNER_U, 1.0 - INNER_U)), 4)
             box = {}
 
             def add(data):
                 st = data["stations"]
                 st.append(obj)
                 st.sort(key=lambda s: s["u"])
-                box["i"] = st.index(obj)
+                box["i"] = next(k for k, s in enumerate(st) if s is obj)
             ctrl.edit("sections", add, key=key)
             i = box["i"]
             d = ctrl.design()
-        xs = d.station_x(i)
-        b, zb, zt = float(d.bhalf(xs)), float(d.zbot(xs)), float(d.ztop(xs))
-        h = max(zt - zb, 1e-6)
-        q = np.array([min(abs(y) / b, 1.0), (z - zb) / h])
+        q = np.array(d.from_world(d.station_x(i), y, z))
         pts = np.asarray(d.stations[i]["pts"], float)
         cand = list(range(1, len(pts) - 1))
         dist = [np.linalg.norm(pts[j] - q) for j in cand]
@@ -1146,32 +1405,32 @@ class Viewport3D(QWidget):
             j = bk + 1
 
             def ins(data):
-                s = sorted(data["stations"], key=lambda s: s["u"])
-                data["stations"] = s
-                s[i]["pts"].insert(j, [round(float(q[0]), 4), round(float(q[1]), 4)])
-                if j <= s[i]["iw"]:
-                    s[i]["iw"] += 1
+                data["stations"].sort(key=lambda s: s["u"])
+                insert_point(data["stations"][i], j, q)
             ctrl.edit("sections", ins, key=key)
         self._sgn = 1.0 if y >= 0 else -1.0
-        self._drag = ("free", i, j, xs, key, np.array([x, y, z]))
+        self._drag = ("free", i, j, key, np.array([x, y, z]))
         if self.vs is not None:
             self.vs.set(station=i, sec_pt=j)
 
     def _drag_to(self):
         from .editor2d import set_section_point
-        _, i, j, xs, key, v0 = self._drag
+        _, i, j, key, v0 = self._drag
         o, dvec = self._ray()
-        if abs(dvec[0]) > 0.2 * np.linalg.norm(dvec):
-            P = o + (xs - o[0]) / dvec[0] * dvec
+        d = self.ctrl.design()
+        xs = d.station_x(i)
+        xt, zt, xb, zb = (float(v) for v in d.ring_frame(xs))
+        plane = np.array([max(zt - zb, 0.2), 0.0, xb - xt])           # normála roviny průřezu (svislý: osa x)
+        plane /= np.linalg.norm(plane)
+        if abs(np.dot(dvec, plane)) > 0.2 * np.linalg.norm(dvec):
+            P = o + np.dot(np.array([xb, 0.0, zb]) - o, plane) / np.dot(dvec, plane) * dvec
         else:
             nrm = dvec / np.linalg.norm(dvec)
             P = o + np.dot(v0 - o, nrm) / max(np.dot(dvec, nrm), 1e-9) * dvec
-        d = self.ctrl.design()
-        b, zb, zt = float(d.bhalf(xs)), float(d.zbot(xs)), float(d.ztop(xs))
-        eta = min(abs(P[1]) / b, 1.0)
-        zeta = (P[2] - zb) / max(zt - zb, 1e-6)
+        eta, zeta = d.from_world(xs, P[1], P[2])
         self.ctrl.edit("sections", lambda data: set_section_point(data, i, j, eta, zeta), key=key)
-        self.meshes["hover"].copy_from(pv.PolyData(np.array([[xs, self._sgn * eta * b, zb + zeta * (zt - zb)]])), deep=True)
+        y, z = d.to_world(xs, np.array([[eta, zeta]]))[0]
+        self.meshes["hover"].copy_from(pv.PolyData(np.array([[float(d.ring_x(xs, z)), self._sgn * y, z]])), deep=True)
 
     def _start_axis_drag(self, ax):
         P, i, j = self._sel_point()
@@ -1202,10 +1461,7 @@ class Viewport3D(QWidget):
                 self._drag = ("axis", ax, ni, j, P0, m0, sdir, key)
                 self.vs.set(station=ni)
             return
-        xs = d.station_x(i)
-        b, zb, zt = float(d.bhalf(xs)), float(d.zbot(xs)), float(d.ztop(xs))
-        eta = min(abs(P[1]) / b, 1.0)
-        zeta = (P[2] - zb) / max(zt - zb, 1e-6)
+        eta, zeta = d.from_world(d.station_x(i), P[1], P[2])
         self.ctrl.edit("sections", lambda data: set_section_point(data, i, j, eta, zeta), key=key)
 
     # ------------------------------------------------------------ otáčení heatboxu
