@@ -131,13 +131,16 @@ def study(meshes):
 
 
 def car_time(m):
-    """Jak dlouho by na téhle síti trvalo jedno auto se třemi rychlostmi, podle časů ze studie: "3–6 h"."""
-    spi, nodes = m["row"]["case"].get("s_per_iter"), (m["state"].get("nodes") or "").split()
+    """Jak dlouho by na téhle síti a stejném počtu uzlů trvalo jedno auto se třemi rychlostmi, podle časů ze studie:
+    "3–6 h"."""
+    spi, n = m["row"]["case"].get("s_per_iter"), len((m["state"].get("nodes") or "").split()) or 1
     if not spi:
         return "–"
-    return ce.hours_text(tuple((float(spi) * cbt.iterations(cbt.ITER, 3, k) + float(
-        m["minfo"].get("seconds") or 0.0)) / 3600.0 for k in ("min", "max"))) + (
-        " na %d uzlech" % len(nodes) if len(nodes) > 1 else "")
+    s, mil = dict((m["item"]["info"] or {}).get("setup") or {}, speeds=list(cc.SPEEDS)), m["cells"] / 1e6
+    e = cbt.estimate(s, m["mesh"], None, n, mil, pace=cbt.pace_of(
+        s, spi, mil, n, m["row"]["case"].get("eval_s_per_iter")))
+    more = float(m["minfo"].get("seconds") or 0.0) / 3600.0 - e["mesh_h"]
+    return ce.hours_text((e["hours_min"] + more, e["hours"] + more)) + (" na %d uzlech" % n if n > 1 else "")
 
 
 def _pct(x):

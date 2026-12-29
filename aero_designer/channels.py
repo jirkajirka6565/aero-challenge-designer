@@ -14,6 +14,9 @@ import numpy as np
 NS = 120             # vzorky po délce kanálu
 RING = 48            # body po obvodu průřezu
 DEFAULT_R = 8.0      # výchozí poloměr kanálu [mm]
+# Kanál a jeho zrcadlo těsně vedle sebe u osy auta: s přesahem přes osu do TOUCH se jen dotýkají a dostanou mezi sebe
+# přepážku (tloušťka DIVIDER, u sacího hrdla jako jeho stěna), s větším se spojí do jednoho.
+TOUCH, DIVIDER = 1.0, 1.0
 PORT_SIDES = {
     "-x": (0, -1.0, "přední stěna (−x)"),
     "+x": (0, 1.0, "zadní stěna (+x)"),
@@ -605,7 +608,12 @@ class Channel:
         self.C = C
         self.T, self.U, self.V = _frames(C, self._V0)
         self._sections()
+        self.divider, self._apart = 0.0, []
         R = self.section_curves(self.t)
+        if self.mirror:
+            self._find_divider(R)
+            if self._apart:
+                R = self.section_curves(self.t)
         self.R = R
         self.rings = C[:, None, :] + self.U[:, None, :] * R[:, :, 0:1] + self.V[:, None, :] * R[:, :, 1:2]
 
@@ -682,7 +690,42 @@ class Channel:
         span = np.maximum(tk[i + 1] - tk[i], 1e-9)
         f = np.clip((ts - tk[i]) / span, 0, 1)
         f = f * f * (3 - 2 * f)
-        return Rk[i] * (1 - f)[:, None, None] + Rk[i + 1] * f[:, None, None]
+        R = Rk[i] * (1 - f)[:, None, None] + Rk[i + 1] * f[:, None, None]
+        return self._divided(ts, R) if self._apart else R
+
+    # --- přepážka mezi kanálem a jeho zrcadlem
+    def _find_divider(self, R):
+        """Úseky [(t od, t do)], kde se kanál svého zrcadla u osy auta jen dotýká (TOUCH), a tloušťka přepážky."""
+        side = -1.0 if np.median(self.C[:, 1]) < 0 else 1.0
+        thick = max([DIVIDER] + [self.wall(w) for w in ("a", "b") if self.end_mode(w) == "scoop"])
+        over = -side * (self.C[:, None, 1] + self.U[:, None, 1] * R[:, :, 0] + self.V[:, None, 1] * R[:, :, 1])
+        over = over.max(axis=1)                                              # o kolik průřez přesahuje osu
+        flat = self.U[:, 1] ** 2 + self.V[:, 1] ** 2 > 0.25                  # kanál vede podél osy, ne napříč
+        near = np.nonzero(over > -0.5 * thick)[0]
+        runs = [r for r in np.split(near, np.nonzero(np.diff(near) > 1)[0] + 1) if len(r)]
+        last = len(self.t) - 1
+        self._apart = [(self.t[max(r[0] - 1, 0)], self.t[min(r[-1] + 1, last)]) for r in runs
+                       if over[r].max() < TOUCH and flat[r].all()]
+        self.divider, self._side = (thick if self._apart else 0.0), side
+
+    def _divided(self, ts, R):
+        """Průřezy R v místech ts bez části, která leží k ose blíž než půl přepážky."""
+        C, _T, U, V = self._along(ts)
+        y = C[:, None, 1] + U[:, None, 1] * R[:, :, 0] + V[:, None, 1] * R[:, :, 1]
+        on = np.any([(ts >= a) & (ts <= b) for a, b in self._apart], axis=0)
+        d = np.where(on[:, None], np.maximum(0.5 * self.divider - self._side * y, 0.0), 0.0) * self._side
+        d /= np.maximum(U[:, 1] ** 2 + V[:, 1] ** 2, 0.25)[:, None]          # posun v rovině průřezu
+        return R + np.stack([d * U[:, None, 1], d * V[:, None, 1]], axis=-1)
+
+    def _along(self, ts):
+        """Body osy a rámce (C, T, U, V) v místech ts."""
+        k = np.clip(np.searchsorted(self.t, ts), 1, len(self.t) - 1)
+        a = ((ts - self.t[k - 1]) / np.maximum(self.t[k] - self.t[k - 1], 1e-12))[:, None]
+        C = self.C[k - 1] * (1 - a) + self.C[k] * a
+
+        def nrm(X):
+            return X / np.maximum(np.linalg.norm(X, axis=1, keepdims=True), 1e-9)
+        return (C,) + tuple(nrm(X[k - 1] * (1 - a) + X[k] * a) for X in (self.T, self.U, self.V))
 
     def frame_at(self, t):
         t = float(np.clip(t, 0, 1))
@@ -742,15 +785,7 @@ class Channel:
         Konce se prodlouží – volné ven z karoserie (o ext_free), napojené jen o kousek (překryv)."""
         n = int(np.clip(self.length / step, 40, 600))
         ts = np.linspace(0, 1, n)
-        k = np.clip(np.searchsorted(self.t, ts), 1, len(self.t) - 1)
-        a = ((ts - self.t[k - 1]) / np.maximum(self.t[k] - self.t[k - 1], 1e-12))[:, None]
-        C = self.C[k - 1] * (1 - a) + self.C[k] * a
-
-        def nrm(X):
-            return X / np.maximum(np.linalg.norm(X, axis=1, keepdims=True), 1e-9)
-        T = nrm(self.T[k - 1] * (1 - a) + self.T[k] * a)
-        U = nrm(self.U[k - 1] * (1 - a) + self.U[k] * a)
-        V = nrm(self.V[k - 1] * (1 - a) + self.V[k] * a)
+        C, T, U, V = self._along(ts)
         R = self.section_curves(ts)
         ext = {"free": float(ext_free), "port": 1.0, "join": 1.5}
         ea, eb = ext[self.end_kind("a")], ext[self.end_kind("b")]
@@ -774,9 +809,11 @@ class Channel:
         im = len(C) // 2
         g["scoop"] = {w: (self.wall(w), C[im].copy(), T[im].copy()) for w in ("a", "b") if self.end_mode(w) == "scoop"}
         g["naca"] = dict(self.naca) if self.naca is not None else None
+        g["divider"] = self.divider
         out = [g]
         if self.mirror:
-            gm = dict(C=self.mirror_pts(C), T=T * MIRROR, U=U * MIRROR, V=V * MIRROR, R=R, caps=g["caps"])
+            gm = dict(C=self.mirror_pts(C), T=T * MIRROR, U=U * MIRROR, V=V * MIRROR, R=R, caps=g["caps"],
+                      divider=self.divider)
             gm["scoop"] = {w: (t, self.mirror_pts(c), tt * MIRROR) for w, (t, c, tt) in g["scoop"].items()}
             gm["naca"] = None if self.naca is None else {k: (v * MIRROR if isinstance(v, np.ndarray) else v)
                                                          for k, v in self.naca.items()}

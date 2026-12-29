@@ -5,7 +5,8 @@
 #  Spousti se z run_item.sh jako solve.py:  fluent 3ddp -g -tN -i solve.py
 #  Postup: sit -> k-omega SST (nebo Transition SST) + energie, vzduch s konstantnimi vlastnostmi -> vstup rychlost,
 #  vystup tlak, tunel pevne steny, nastavec pred merici casti klouzavy, hotend 60 C -> Coupled, 2. rad, ustalene.
-#  Prvni rychlost (35 m/s) od inicializace, jeji reseni se ulozi (base.dat.h5) a dalsi rychlosti z nej pokracuji.
+#  Prvni rychlost (35 m/s) od inicializace, jeji reseni se ulozi (base.dat.h5) a dalsi rychlosti z nej pokracuji -
+#  bud po sobe, nebo zaroven v samostatnych behech, kazdy na casti uzlu (slozky cast_*, ridi je run_item.sh).
 #  Vysledek kazde rychlosti = prumer pres vsechny iterace po rozjezdu (uplav za autem kmita, jedna iterace nestaci);
 #  pocita se, dokud neni nejistota prumeru dost mala. Kdyz vypocet diverguje, zopakuje se opatrneji (LEVELS).
 #  Sily [N] a momenty [N m] kolem osy y v bode (0, 0, 0) po dilech: fx (odpor), fz (vztlak), my = z*Fx - x*Fz.
@@ -24,19 +25,47 @@ import sys
 import time
 import traceback
 
-# Zkouska vypoctu pres vic uzlu: run_item.sh ji na konci Testu simulaci spusti ve slozce uzly/. Stejna sit i nastaveni,
-# jen prvni rychlost, par iteraci a zadne exporty.
-NODES_RUN = os.path.basename(os.getcwd()) == "uzly"
-if NODES_RUN:
-    MESH_FILE, CASES = os.path.join("..", MESH_FILE), CASES[:1]
-    ITER = dict(ITER, first={"max": 60, "min": 60, "skip": 20, "avg": 40})
+# Ktere rychlosti ma spocitat tenhle beh, je v pripady.txt (bez nej vsechny). Beh ve slozce cast_* (PART) pokracuje
+# z hotoveho reseni prvni rychlosti ../results/<START>.cas.h5 a .dat.h5; bez nich zacne od site.
+ALL_CASES, START = list(CASES), CASES[0]["name"]
+PART = os.path.basename(os.getcwd()).startswith("cast_")
+if os.path.isfile("pripady.txt"):
+    with open("pripady.txt") as fh:
+        _todo = fh.read().split()
+    CASES = [c for c in CASES if c["name"] in _todo]
+BASE, SPENT = os.path.abspath("base.dat.h5"), 0.0       # reseni prvni rychlosti; cas, ktery uz spotreboval jeji beh [s]
+BEFORE = {}                                             # summary.json behu, na ktery cast navazuje
+if PART:
+    _done = os.path.join("..", "results", START)
+    if os.path.isfile(_done + ".cas.h5") and os.path.isfile(_done + ".dat.h5"):
+        MESH_FILE, BASE = _done + ".cas.h5", os.path.abspath(_done + ".dat.h5")
+    else:
+        MESH_FILE = os.path.join("..", MESH_FILE)
+    try:
+        with open(os.path.join("..", "results", "summary.json")) as fh:
+            BEFORE = json.load(fh)
+        SPENT = float(BEFORE.get("seconds") or 0.0)
+    except (OSError, ValueError):
+        pass
 T0 = time.time()
 PROBLEMS = []
 THERMAL = dict({"t_inf": 298.15, "t_hot": 333.15, "hot": [], "obstacles": []}, **(globals().get("THERMAL") or {}))
-TEST = dict(globals().get("TEST") or {})
+TEST = {} if PART else dict(globals().get("TEST") or {})
+
+
+def node_count():
+    """Na kolika uzlech tenhle beh pocita (seznam uzlu pro Fluent zapisuje run_item.sh)."""
+    try:
+        with open("fluent.hosts") as fh:
+            return max(1, len(fh.read().split()))
+    except OSError:
+        return 1
+
+
+NODES = node_count()
 SUMMARY = {"kind": "auto", "case": CASE,
            "params": {"air": AIR, "turb": TURB, "iter": ITER, "thermal": THERMAL, "sensors": SENSORS},
-           "cases": [], "warnings": PROBLEMS}
+           "nodes": NODES, "cases": [], "warnings": PROBLEMS}
 if TEST:
     SUMMARY["test"] = TEST
 ENERGY = bool(THERMAL["hot"])
@@ -121,6 +150,10 @@ if key(state(child(viscous, "model"))) == key("k-omega"):
             set_choice(tm, _mt[2], "modul prechodu")
         else:
             warn("model prechodu neni k dispozici - pocita se k-omega SST")
+if TURB.get("curvature"):
+    # zdroj turbulence se v jadre podelnych viru zmensi, model by je jinak utlumil rychleji nez ve skutecnosti
+    set_value(path("setup", "models", "viscous", "options", "curvature_correction", "enabled"), True,
+              "oprava na zakriveni proudnic")
 SUMMARY["viscous"] = str(state(viscous))[:600]
 log("Model: %s" % str(state(viscous))[:300])
 #@@BLOK solve.py:vzduch@@
@@ -386,7 +419,8 @@ def force_report(kind, name, zones, vector):
     if box is None:
         return False
     try:
-        box.create(name)
+        if name not in box.get_object_names():   # soubor .cas.h5 z prvni rychlosti uz ho ma
+            box.create(name)
     except Exception:
         try:
             box[name] = {}
@@ -414,14 +448,25 @@ def force_report(kind, name, zones, vector):
 
 
 t_rep = time.time()
+KINDS = (("fx", "drag", (1.0, 0.0, 0.0)), ("fz", "lift", (0.0, 0.0, 1.0)), ("my", "moment", (0.0, 1.0, 0.0)))
 for p, zs in PART_Z.items():
-    for q_, kind, vec in (("fx", "drag", (1.0, 0.0, 0.0)), ("fz", "lift", (0.0, 0.0, 1.0)),
-                          ("my", "moment", (0.0, 1.0, 0.0))):
+    for q_, kind, vec in KINDS:
         rn = "%s-%s" % (q_, p.replace("_", "-"))
         if not force_report(kind, rn, zs, vec):
             stop("report sily %s se nezalozil" % rn)
         FORCE[(p, q_)] = rn
-log("Reporty sil: %d (%.0f s)" % (len(FORCE), time.time() - t_rep))
+# Cele auto jednim reportem na kazdou slozku. Jeden report trva na deseti uzlech skoro sekundu a po dilech jich je
+# kolem ctyriceti, proto se po dilech vyhodnocuje jen kazda PARTS_EVERY-ta kontrola (car_forces).
+PARTS_EVERY, WHOLE, LAST, CHECKS = 3, {}, {}, [0]
+n_prob = len(PROBLEMS)
+for q_, kind, vec in KINDS:
+    if force_report(kind, q_ + "-cele-auto", [z for zs in PART_Z.values() for z in zs], vec):
+        WHOLE[q_] = q_ + "-cele-auto"
+if len(WHOLE) < len(KINDS):
+    WHOLE.clear()
+    log("Sily celeho auta jednim reportem nejdou, vyhodnoti se vzdy po dilech")
+del PROBLEMS[n_prob:]
+log("Reporty sil: %d (%.0f s)" % (len(FORCE) + len(WHOLE), time.time() - t_rep))
 FORCE_MODE = [None]                          # "compute" = primo, "file" = soubor s reporty (zapisuje Fluent)
 REPORT_FILE = [None]
 
@@ -489,6 +534,68 @@ def forces():
         return f
     del PROBLEMS[n0:]
     return {}
+
+
+def whole_forces():
+    """Sily celeho auta {"fx", "fz", "my"} ze tri reportu WHOLE; {} = nejde."""
+    n0 = len(PROBLEMS)
+    v = compute(list(WHOLE.values()))
+    if all(rn in v for rn in WHOLE.values()):
+        return {q_: v[rn] for q_, rn in WHOLE.items()}
+    del PROBLEMS[n0:]
+    return {}
+
+
+def car_forces():
+    """Sily po dilech jako forces(), jen rychleji: mezi uplnymi vyhodnocenimi se spocita soucet za cele auto, dily
+    zustanou z posledniho uplneho vyhodnoceni a karoserie je zbytek do souctu. Soucet je proto presny pokazde. Pri
+    prvnim uplnem vyhodnoceni se overi, ze oba zpusoby davaji totez."""
+    if WHOLE and LAST and CHECKS[0] % PARTS_EVERY:
+        t = whole_forces()
+        if t:
+            CHECKS[0] += 1
+            f = {p: dict(v) for p, v in LAST.items()}
+            for q_ in t:
+                f["car_body"][q_] = t[q_] - sum(v[q_] for p, v in f.items() if p != "car_body")
+            return f
+        WHOLE.clear()
+        log("  soucet sil celeho auta nejde zjistit, dal se vyhodnocuje vzdy po dilech")
+    f = forces()
+    if f and FORCE_MODE[0] != "compute":
+        WHOLE.clear()
+    if f and WHOLE and not LAST:
+        t = whole_forces()
+        size = sum(abs(v[q_]) for v in f.values() for q_ in ("fx", "fz")) or 1.0
+        off = max([abs(t[q_] - sum(v[q_] for v in f.values())) for q_ in t] or [size]) / size
+        if finite(size) and not off <= 1e-3:
+            WHOLE.clear()
+            log("  soucet sil celeho auta nesedi s dily (%.2g), dal se vyhodnocuje vzdy po dilech" % off)
+    LAST.clear()
+    LAST.update(f)
+    CHECKS[0] += 1
+    return f
+
+
+HOT_AREA = {}
+
+
+def hot_heat():
+    """Teplo [W] po teplych zonach jako heat_zones(), ale jednim dotazem: plochy se nemeni, ctou se jen jednou."""
+    if HOT_AREA:
+        try:
+            r = _only(SI.get_area_weighted_avg(surface_names=list(HOT_Z), report_of="heat-flux"), HOT_Z)
+            return {n: abs(float(sum(r[z] * HOT_AREA[z] for z in zones_for(n)))) for n in HOT_ORDER}
+        except Exception as e:
+            log("  teplo jednim dotazem nejde (%s)" % str(e)[:150])
+            HOT_AREA.clear()
+            return heat_zones()[0]
+    q = heat_zones()[0]
+    if q and CHECKS[0] <= 1:
+        try:
+            HOT_AREA.update(_only(SI.get_area(surface_names=list(HOT_Z)), HOT_Z))
+        except Exception:
+            HOT_AREA.clear()
+    return q
 
 
 def totals(f):
@@ -739,6 +846,20 @@ def export_probes(tag):
     return fn
 
 
+SHEAR = [None]
+
+
+def shear_fields():
+    """Slozky smykoveho napeti (smer proudu primo na povrchu, aplikace podle nich ukaze odtrzeni). Jestli je Fluent
+    pod temito jmeny ma, se zjisti dotazem; [] = nema."""
+    if SHEAR[0] is None:
+        names_ = [a + "-wall-shear" for a in "xyz"]
+        SHEAR[0] = names_ if all(_query("avg", PART_Z["car_body"], n) is not None for n in names_) else []
+        if not SHEAR[0]:
+            log("  slozky smykoveho napeti nejdou zjistit (%s)" % str(getattr(_query, "err", "?"))[:150])
+    return SHEAR[0]
+
+
 def export_all(tag, full):
     files = []
 
@@ -752,11 +873,12 @@ def export_all(tag, full):
         if nm and p.get("export", True) and (full or name_ == "auto"):
             add(export_points("slice_%s_%s" % (name_, tag), [nm], FIELDS, keep))
     walls = [z for zs in PART_Z.values() for z in zs]
-    n0 = len(PROBLEMS)
-    fn = export_points("surface_%s" % tag, walls, ["pressure", "wall-shear", "y-plus"])
-    if fn is None:
+    n0, fn, basic = len(PROBLEMS), None, ["pressure", "wall-shear", "y-plus"]
+    for fields in ([basic + shear_fields()] if shear_fields() else []) + [basic, ["pressure"]]:
         del PROBLEMS[n0:]
-        fn = export_points("surface_%s" % tag, walls, ["pressure"])
+        fn = export_points("surface_%s" % tag, walls, fields)
+        if fn:
+            break
     add(fn)
     if full and HB_SLICES:
         c = [v * 0.001 for v in HB_CENTER]
@@ -773,8 +895,8 @@ class FlowGrid:
     """Pravidelna mrizka FLOW, na kterou se prevede proud z uzlu site. Hodnota ve stredu policka je z nejblizsiho uzlu
     v kazde z osmi okolnich osmin (vaha podle vzdalenosti), takze ji neposouva hustota uzlu v mezni vrstve. Policko bez
     uzlu je mimo proud (auto) a neuklada se. "cubes" = jen policka v krychlich [x, y, z, polovina hrany], "boxes" jen
-    v kvadrech [x0, y0, z0, x1, y1, z1]. Pamet uzlu je pri vypoctu skoro plna, proto float16 (na 3 platne cislice, stejne
-    jako vysledek)."""
+    v kvadrech [x0, y0, z0, x1, y1, z1]. Pamet uzlu je pri vypoctu skoro plna, proto float16 (na 3 platne cislice,
+    stejne jako vysledek)."""
 
     def __init__(self, g, m):
         self.name, self.h = g["name"], float(g["h"])
@@ -898,7 +1020,6 @@ def export_flow(tag, case):
 
 
 # ======================= 7) VYPOCET =================================
-BASE = os.path.abspath("base.dat.h5")
 CSV = {"fh": None}
 PARTS_ORDER = list(PART_Z)
 HOT_ORDER = [n for n in THERMAL["hot"] if zones_for(n)]
@@ -1014,7 +1135,8 @@ def run_speed(case, lim, t_limit, level=0, again=False, fresh=True):
     most, least = start + lim["max"], start + lim["min"]
     hist, rows, it, k = [], [], 0, 0
     out_ = {"state": "ok", "hist": hist, "rows": rows, "converged": False, "from": None, "sem": {}, "drift": {}}
-    t1 = time.time()
+    t1, eval_s = time.time(), 0.0
+    LAST.clear()                             # prvni vyhodnoceni bude po dilech
     numerics(level, bool(start), bool(start) and fresh)
     while it < most:
         n = min(int(ITER["check"][k % len(ITER["check"])]), most - it, start - it if it < start else most)
@@ -1023,7 +1145,8 @@ def run_speed(case, lim, t_limit, level=0, again=False, fresh=True):
             out_["state"] = "failed"
             break
         it += n
-        f = forces()
+        t2 = time.time()
+        f = car_forces()
         if not f and FORCE_MODE[0] is None:
             # prime vyhodnoceni nejde -> soubor s reporty; prvni radek vznikne az s dalsi iteraci
             log("Prime vyhodnoceni reportu nejde (%s) - prechazim na soubor s reporty" % getattr(compute, "err", "?"))
@@ -1038,8 +1161,9 @@ def run_speed(case, lim, t_limit, level=0, again=False, fresh=True):
         if not f:
             stop("sily nejde vyhodnotit (zpusob: %s)" % FORCE_MODE[0])
         t = totals(f)
-        qz, _az = heat_zones() if ENERGY else ({}, {})
+        qz = hot_heat() if ENERGY else {}
         q = sum(qz.values()) if qz else None
+        eval_s += time.time() - t2
         t["it"], t["Q"] = it, q
         hist.append(t)
         rows.append((f, qz))
@@ -1055,7 +1179,7 @@ def run_speed(case, lim, t_limit, level=0, again=False, fresh=True):
         if it >= least and good:
             out_["converged"] = True
             break
-        if fresh and not NODES_RUN and it - n < skip <= it and case is CASES[0]:
+        if fresh and it - n < skip <= it and case is CASES[0]:
             MIDWAY[0] = it if save_base() else None          # kdyby vypocet divergoval az pozdeji
         if time.time() - t1 > t_limit:
             log("  casovy rozpocet teto rychlosti (%.1f h) vycerpan" % (t_limit / 3600.0))
@@ -1065,7 +1189,7 @@ def run_speed(case, lim, t_limit, level=0, again=False, fresh=True):
         before = [0] + [h["it"] for h in hist[:-1]]
         out_["from"] = next((i for i, b in enumerate(before) if b >= skip and i <= len(hist) - 3), len(hist) // 2)
         out_["sem"], out_["drift"] = quality(hist[out_["from"]:])
-    out_.update(iterations=it, seconds=time.time() - t1)
+    out_.update(iterations=it, seconds=time.time() - t1, eval_s=eval_s)
     return out_
 
 
@@ -1080,7 +1204,8 @@ def summarize(case, r):
            "converged": r["converged"], "drift": r["drift"], "sem": r["sem"], "avg_samples": len(h),
            "avg_from": r["hist"][r["from"] - 1]["it"] if r["from"] else 0, "forces": parts_, "total": tot,
            "band": band, "std": std, "force_mode": FORCE_MODE[0], "seconds": round(r["seconds"], 1),
-           "s_per_iter": round(r["seconds"] / max(1, r["iterations"]), 3)}
+           "s_per_iter": round(r["seconds"] / max(1, r["iterations"]), 3), "nodes": NODES,
+           "eval_s_per_iter": round(r["eval_s"] / max(1, r["iterations"]), 3)}
     if r.get("budget"):
         res["budget"] = True
     if ENERGY:
@@ -1183,6 +1308,41 @@ def check_fine():
         log("Plocha %s v siti: %.0f mm2, z geometrie %.0f mm2" % (n, a * 1e6, want))
 
 
+def continue_from_first():
+    """Cast: nacte reseni prvni rychlosti a sily z nej srovna s poslednim radkem ../results/forces.csv. False = neda se
+    z nej pokracovat. Case je ulozeny i s numerikou stupne, na kterem prvni rychlost dobehla."""
+    lev = LEVELS[START_LEVEL]
+    NUMERICS.update(scale=lev["scale"], relax=lev["relax"])
+    if not read_dat(BASE):
+        return False
+    want = {}
+    try:
+        with open(os.path.join("..", "results", "forces.csv")) as fh:
+            head = fh.readline().strip().split(",")
+            row = [ln for ln in fh if ln.startswith(START + ",")][-1].strip().split(",")
+        for k, x in zip(head[2:], row[2:]):
+            p, _sep, q_ = k.partition(":")
+            if p in PARTS_ORDER:
+                want.setdefault(p, {})[q_] = float(x)
+        want = totals(want)
+    except (OSError, ValueError, IndexError, KeyError) as e:
+        log("  sily prvni rychlosti nejde precist (%s)" % str(e)[:120])
+        want = {}
+    f = forces()
+    if not want or not f:
+        log("Reseni %s nactene, sily se neoverily" % START)
+        return True
+    got = totals(f)
+    off = max(abs(got[k] - want[k]) for k in ("D", "Lf", "Lr")) / max(abs(want["D"]), 1e-9)
+    SUMMARY["start"] = {"from": START, "D": got["D"], "off": off}
+    log("Reseni %s nactene: odpor %.4f N, sily se lisi nejvys o %.2f %% odporu" % (START, got["D"], 100.0 * off))
+    if off < 0.02:
+        return True
+    warn("nactene reseni %s nesedi se silami jeho behu (rozdil %.1f %% odporu) - pocita se od zacatku"
+         % (START, 100.0 * off))
+    return False
+
+
 def readback():
     """Okrajove podminky tak, jak je Fluent opravdu drzi (precteno zpet) - report testu je srovna se zadanim."""
     out_ = {}
@@ -1205,13 +1365,18 @@ for zs in IN_Z.values():
 if ENERGY:
     set_hot_walls()
 readback()
-initialize()
-if check_scale():
+# stupen opatrnosti, na kterem dobehla prvni rychlost; na stejne siti plati i pro ostatni
+START_LEVEL = next((c.get("level") or 0 for c in BEFORE.get("cases") or [] if c["name"] == START), 0)
+at_base = PART and MESH_FILE.endswith(".cas.h5") and continue_from_first()
+if not at_base:
+    BASE = os.path.abspath("base.dat.h5")
     initialize()
-check_volume()
-check_fine()
-if not NODES_RUN:
-    make_planes()
+    if check_scale():
+        initialize()
+    check_volume()
+    check_fine()
+make_planes()
+if not PART:                                 # sit je pro vsechny rychlosti stejna, uklada ji jen prvni beh
     export_meshes()
     try:
         export_cuts()
@@ -1220,20 +1385,24 @@ if not NODES_RUN:
 save_summary()
 probe("po_inicializaci")
 
-base_ok, at_base, level = False, False, 0
+base_ok, level = at_base, START_LEVEL
+SHARED_BASE = at_base                        # reseni patri prvnimu behu: nemazat, neprepisovat
 for i_case, case in enumerate(CASES):
-    lim = ITER["first"] if i_case == 0 else ITER["next"]
-    left = BUDGET_S - (time.time() - T0)
-    weight = lim["max"] / float(lim["max"] + ITER["next"]["max"] * (len(CASES) - 1 - i_case))
+    first = i_case == 0 and not base_ok      # od zacatku
+    lim = ITER["first"] if first else ITER["next"]
+    left = BUDGET_S - SPENT - (time.time() - T0)
+    # rychlosti, ktere jeste prijdou: i ty, ktere spocitaji zaroven jine behy, trvaji stejne dlouho jako po sobe
+    rest = len(CASES if PART else ALL_CASES) - 1 - i_case
+    weight = lim["max"] / float(lim["max"] + ITER["next"]["max"] * rest)
     t_limit = left * weight
-    if i_case and t_limit < 600:
+    if (i_case or PART) and t_limit < 600:
         warn("%s se nepocital - vycerpany cas" % case["name"])
         SUMMARY.setdefault("skipped", []).append(case["name"])
         continue
     log("FAZE: Pripad %s (v = %g m/s, q = %.1f Pa, nejvys %.1f h)" % (case["name"], case["v"], case["q"],
                                                                      t_limit / 3600.0))
     if i_case and base_ok and not at_base:
-        log("  pokracuje z reseni %s" % CASES[0]["name"])
+        log("  pokracuje z reseni %s" % (START if SHARED_BASE else CASES[0]["name"]))
         read_dat(BASE)
     at_base = False
     for zs in IN_Z.values():
@@ -1243,10 +1412,10 @@ for i_case, case in enumerate(CASES):
     if FORCE_MODE[0] == "file":
         report_file(case["name"])
     # na stejne siti plati stupen opatrnosti, na kterem dobehla predchozi rychlost
-    r, lev, tries = solve_case(case, lim, t_limit, i_case == 0, base_ok, level)
+    r, lev, tries = solve_case(case, lim, t_limit, first, base_ok, level)
     if r["state"] != "ok":
         what = "divergoval" if r["state"] == "diverged" else "skoncil chybou"
-        if i_case == 0:
+        if first:
             stop("%s: vypocet %s i opatrne - bez prvni rychlosti nejde pokracovat" % (case["name"], what))
         warn("%s: vypocet %s i opatrne - tato rychlost nema platny vysledek" % (case["name"], what))
         SUMMARY["cases"].append({"name": case["name"], "v": case["v"], "q": case["q"], "diverged": True,
@@ -1266,9 +1435,7 @@ for i_case, case in enumerate(CASES):
            (", teplo %.4g W" % res["thermal"]["q_hot"]) if (res.get("thermal") or {}).get("q_hot") else ""))
     log("  prumer od iterace %d, nejistota %s" % (res["avg_from"], ", ".join(
         "%s +-%.2f %%" % (k, 200.0 * r["sem"][k]) for k in ("D", "Lf", "Lr", "Q") if k in r["sem"]) or "nejde urcit"))
-    if NODES_RUN:
-        break
-    if i_case == 0:
+    if first:
         base_ok = save_base()
         at_base = True
     try:
@@ -1277,7 +1444,7 @@ for i_case, case in enumerate(CASES):
         warn("y+ sten nejde zjistit (%s)" % e)
     t_exp = time.time()
     try:
-        res["files"] = export_all(case["name"], i_case == 0)
+        res["files"] = export_all(case["name"], first and not PART)
     except Exception as e:
         log_exception("pri exportu %s" % case["name"], e)
         warn("%s: export poli selhal (%s)" % (case["name"], str(e)[:150]))
@@ -1289,22 +1456,23 @@ for i_case, case in enumerate(CASES):
         log_exception("pri ukladani proudu %s" % case["name"], e)
         warn("%s: proud pro 3D se neulozil (%s)" % (case["name"], str(e)[:150]))
     log("Export %s: %.0f s, %s" % (case["name"], time.time() - t_exp, ", ".join(res.get("files") or [])))
-    if i_case == 0:
+    if first and not PART:
         write_data(os.path.join("results", case["name"]))
     else:
         write_dat(os.path.abspath(os.path.join("results", "%s.dat.h5" % case["name"])))
     save_summary()
 
-try:
-    os.remove(BASE)
-except OSError:
-    pass
+if not SHARED_BASE:
+    try:
+        os.remove(BASE)
+    except OSError:
+        pass
 if CSV["fh"]:
     CSV["fh"].close()
 probe("konec")
 SUMMARY["ok"] = any(not c.get("diverged") for c in SUMMARY["cases"])
 save_summary()
-if TEST.get("careful") and not NODES_RUN:
+if TEST.get("careful"):
     try:
         try_careful()
     except Exception as e:

@@ -6,12 +6,14 @@ import math
 
 import numpy as np
 from PySide6.QtCore import QLineF, QObject, QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QFontMetricsF, QImage, QPainter, QPainterPath, QPen, QPolygonF
+from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QPolygonF
 from PySide6.QtWidgets import QMenu, QWidget
 
 from .channels import sec_full
-from .geometry import (ETA_MAX, SIDE_MAX, TAIL_MAX, ZETA_MAX, insert_point, is_end, remove_point, section_corners,
-                       section_flags, store_flags)
+from .geometry import (ETA_MAX, LINE_DU, N_LOW, ZETA_MAX, Design, add_line_point, insert_point, is_end, line_col,
+                       line_free, move_line_point, remove_line_point, remove_point, section_corners, section_flags,
+                       store_flags)
+from .model import CENTERED
 from .theme import K, MONO, qcolor
 
 PART_ORDER = [("podvozek", K["wood"], 0.85), ("drzaky", K["holder"], 0.9), ("ostatni", K["holder"], 0.9),
@@ -20,6 +22,9 @@ MOVABLE = ("heatbox", "interier")
 PPM = 4.0  # rozlišení rastru platformy [px/mm]
 HIT = 9
 GHOST = "#6E7C71"
+TAIL_ANGLES = (10, 20, 30, 15, 5)     # čáry úhlů u zádě [°]; kde se popisky nevejdou vedle sebe, zůstanou dřívější
+TAIL_EDGE = 30.0                      # kratší šikmý kus u konce je jen hrana zádě a čáry nedostane [mm]
+NEAR_SECTION = 6.0                    # bod bočního obrysu do této vzdálenosti patří v Čele k průřezu [mm]
 
 
 class ViewState(QObject):
@@ -34,6 +39,8 @@ class ViewState(QObject):
         self.plan_sel = None      # index
         self.station = 4          # index průřezu (Design.stations, 0 = příď, poslední = záď)
         self.sec_pt = None        # index řídicího bodu vybraného průřezu
+        self.line = None          # vybraná podélná čára (Design.lines)
+        self.line_pt = None       # její vybraný bod
         self.ghost = True
         self.car_opacity = 1.0    # průhlednost auta ve 2D pohledech (kvůli podkladu)
         self.marks = []           # [(body (n,3), "fail"|"warn")] – porušení pravidel
@@ -46,6 +53,14 @@ class ViewState(QObject):
                                           "interier", "heatbox", "drzaky", "ostatni", "limits")}
 
     def set(self, **kw):
+        """Vybraný je vždycky jen jeden bod: průřezu, podélné čáry, nebo obrysu. Výběr průřezu zruší čáru i obrys."""
+        picked = [k for k in ("line", "side_sel", "plan_sel", "sec_pt") if kw.get(k) is not None]
+        if picked or "station" in kw:
+            for k in ("line", "side_sel", "plan_sel", "sec_pt"):
+                if k not in picked and (picked or k in ("line", "side_sel")):
+                    kw.setdefault(k, None)
+        if "line" in kw:
+            kw.setdefault("line_pt", None)
         for k, v in kw.items():
             setattr(self, k, v)
         self.changed.emit()
@@ -94,6 +109,7 @@ class Editor2D(QWidget):
         self.tf, self.auto = {}, {}
         self.raster = {}            # (mode, kategorie) -> (QImage, a0, b1)
         self.drag = None
+        self._grab = None           # odkud se táhne bod podélné čáry nebo obrysu (až od prvního pohybu)
         self._drag_n = 0
         self._press = None
         self._pan = None
@@ -171,13 +187,13 @@ class Editor2D(QWidget):
         return (pt.x() - ox) / s, (oy - pt.y()) / s
 
     def resizeEvent(self, e):
-        if self.auto.get(self.mode, True) and self.drag is None:
-            self.tf.pop(self.mode, None)
-        elif self.mode in self.tf and e.oldSize().width() > 0:
-            s, ox, oy = self.tf[self.mode]
-            dx = (e.size().width() - e.oldSize().width()) / 2
-            dy = (e.size().height() - e.oldSize().height()) / 2
-            self.tf[self.mode] = (s, ox + dx, oy + dy)
+        dx = (e.size().width() - e.oldSize().width()) / 2
+        dy = (e.size().height() - e.oldSize().height()) / 2
+        for mode, (s, ox, oy) in list(self.tf.items()):          # i pohledy, které zrovna nejsou vidět
+            if self.auto.get(mode, True) and (mode != self.mode or self.drag is None):
+                self.tf.pop(mode)
+            elif e.oldSize().width() > 0:
+                self.tf[mode] = (s, ox + dx, oy + dy)
         super().resizeEvent(e)
 
     # ------------------------------------------------------------ platforma
@@ -272,6 +288,7 @@ class Editor2D(QWidget):
             self._paint_front_body(p)
         else:
             self._paint_front(p)
+        self._paint_lines(p)
         p.restore()
         if self.vs.layers.get("channels", True):
             if self.mode in ("side", "plan"):
@@ -610,11 +627,11 @@ class Editor2D(QWidget):
         X, Y = (ox + s * A[:, 0]).tolist(), (oy - s * A[:, 1]).tolist()
         return QPolygonF([QPointF(x, y) for x, y in zip(X, Y)])
 
-    def _point(self, p, pt, col, selected, small=False, square=False):
-        """Řídicí bod; square = ostrá hrana (čtvereček místo kolečka)"""
+    def _point(self, p, pt, col, selected, small=False, square=False, filled=False):
+        """Řídicí bod; square = ostrá hrana (čtvereček místo kolečka), filled = bod podélné čáry s vlastní polohou"""
         r = 6.5 if selected else (3.5 if small else 4.5)
         p.setPen(QPen(QColor(K["text"]), 2) if selected else QPen(QColor(col), 1.8))
-        p.setBrush(QColor(col if selected else K["vp"]))
+        p.setBrush(QColor(col if selected or filled else K["vp"]))
         if square:
             r *= 0.9
             p.drawRect(QRectF(pt.x() - r, pt.y() - r, 2 * r, 2 * r))
@@ -632,22 +649,23 @@ class Editor2D(QWidget):
             a, b = ends(d.station_x(i))
             p.drawLine(self.S(*a), self.S(*b))
 
-    def _paint_tail(self, p, guide, text, mirror=False, below=False):
-        """Obrys se k zádi zužuje strměji, než proud udrží: čárkovaně, kudy by musel vést, a jak strmý je (text nad
-        čarou nebo pod ní)."""
-        if guide is None or self.vs.stage not in ("side", "plan", "sections"):
+    def _paint_angles(self, p, which):
+        """Tenké čáry pod různými úhly u zádě, aby šel sklon obrysu odhadnout od oka. Každá vychází z místa, od kterého
+        se obrys zužuje strměji než ona."""
+        if self.vs.stage not in ("side", "plan", "sections"):
             return
-        x0, z0, x1, z1, deg = guide
-        p.setPen(self._dash(K["amber"], 1.3, 0.85, (5, 4)))
-        for sgn in ((1, -1) if mirror else (1,)):
-            p.drawLine(self.S(x0, sgn * z0), self.S(x1, sgn * z1))
-        text = text % (deg, SIDE_MAX if mirror else TAIL_MAX)
-        f = p.font()
-        f.setFamily(MONO.split(",")[0])
-        f.setPointSizeF(8)
-        c = self.S(x0, z0) + QPointF(0, 22 if below else -14)
-        c.setX(max(min(c.x(), self.width() - 18 - QFontMetricsF(f).horizontalAdvance(text)), 0.0))
-        self._label(p, c, text, K["amber"], 0.95)
+        d, down = self.design, -1.0 if which == "bottom" else 1.0
+        right = min(self.S(max(d.xr, self.ctrl.platform.x_lim[1]), 0).x() + 8, self.width() - 32)
+        used = []
+        for a, x, z in d.tail_angles(which, TAIL_ANGLES, TAIL_EDGE):
+            c = self.S(x, z)
+            e = QPointF(right, c.y() + down * (right - c.x()) * math.tan(math.radians(a)))
+            if right - c.x() < 30 or any(abs(e.y() - y) < 11 for y in used):
+                continue
+            used.append(e.y())
+            p.setPen(QPen(qcolor(K["muted"], 0.65), 1))
+            p.drawLine(c, e)
+            self._label(p, e + QPointF(-4, 12), "%d°" % a, K["muted"])
 
     def _paint_side(self, p):
         d = self.design
@@ -724,9 +742,8 @@ class Editor2D(QWidget):
             pts = d.top if curve == "top" else d.bottom
             for i, (x, z) in enumerate(pts):
                 self._point(p, self.S(x, z), K["acc"], self.vs.side_sel == (curve, i))
-        self._paint_tail(p, d.tail_guide("top"), "střecha klesá až %.0f° – proud spolehlivě drží do %.0f°")
-        self._paint_tail(p, d.tail_guide("bottom"), "spodek se zvedá až o %.0f° – proud spolehlivě drží do %.0f°",
-                         below=True)
+        self._paint_angles(p, "top")
+        self._paint_angles(p, "bottom")
 
     def _paint_plan(self, p):
         d = self.design
@@ -767,8 +784,7 @@ class Editor2D(QWidget):
             p.setPen(QPen(qcolor(K["teal"], 0.45), 1.2))
             p.setBrush(Qt.NoBrush)
             p.drawEllipse(self.S(x, -y), 3, 3)
-        self._paint_tail(p, d.tail_guide("plan"), "boky se zužují až o %.0f° – proud spolehlivě drží do %.0f°",
-                         mirror=True)
+        self._paint_angles(p, "plan")
 
     def _sel_station(self):
         n = len(self.design.st_u)
@@ -808,27 +824,29 @@ class Editor2D(QWidget):
         ctrl = d.station_controls(i)
         iw = d.stations[i]["iw"]
         corner = section_corners(d.stations[i])
-        low = d.plate_corner              # spodek na hraně podvozku: body pod napojením na půdorys tvar nemění
+        low = d.low_locked(i)             # spodek na hraně podvozku: body pod napojením na půdorys tvar nemění
         p.setPen(self._dash(K["amber"], 1, 0.35, (2, 3)))
         p.drawPolyline(self._poly(ctrl[iw:] if low else ctrl))
         for j, (yy, zz) in enumerate(ctrl):
             if low and 0 < j < iw:
                 continue
-            fixed = j == 0 or j == len(ctrl) - 1
+            fixed = {0: "bottom", len(ctrl) - 1: "top"}.get(j)
             for sgn in (1, -1):
                 c = self.S(sgn * yy, zz)
                 if sgn == -1:
-                    if j == 0 or j == len(ctrl) - 1:
+                    if fixed:
                         continue
                     p.setPen(QPen(qcolor(K["amber"], 0.4), 1.2))
                     p.setBrush(Qt.NoBrush)
                     p.drawEllipse(c, 3, 3)
                     continue
-                if fixed:
-                    col = K["acc"]
-                    p.setPen(QPen(QColor(K["vp"]), 1.5))
-                    p.setBrush(QColor(col))
-                    p.drawRect(QRectF(c.x() - 4, c.y() - 4, 8, 8))
+                if fixed:                             # výška bočního obrysu v místě průřezu
+                    k = self._outline_at(fixed, i)[0]
+                    sel = k is not None and self.vs.side_sel == (fixed, k)
+                    r = 5.5 if sel else 4.5 if self._outline_moves(fixed, i) else 3.0
+                    p.setPen(QPen(QColor(K["text"] if sel else K["vp"]), 1.8))
+                    p.setBrush(QColor(K["acc"] if r > 3.0 else K["dim"]))
+                    p.drawRect(QRectF(c.x() - r, c.y() - r, 2 * r, 2 * r))
                 elif j == iw:
                     sel = self.vs.sec_pt == j
                     r = 7 if sel else 5.5
@@ -841,6 +859,178 @@ class Editor2D(QWidget):
                                                  c + QPointF(-r, 0)]))
                 else:
                     self._point(p, c, K["amber"], self.vs.sec_pt == j, square=bool(corner[j]))
+
+    # ------------------------------------------------------------ podélné čáry (krok Průřezy)
+    def _line_shapes(self):
+        """Podélné čáry v tomto pohledu: [(čára, bok ±1, její průmět nebo None, {bod: jeho průmět})]. V Čele je z čáry
+        vidět jen místo, kde v rovině vybraného průřezu protíná karoserii (bod None = čára tam svůj bod nemá)."""
+        d, out = self.design, []
+        if self.vs.stage != "sections" or not d.lines or not self.vs.layers.get("sections", True):
+            return out
+        if self.mode == "front":
+            i = self._sel_station()
+            half, u = d.actual_half(d.station_x(i)), float(d.st_u[i])
+            for n, q in enumerate(d.lines):
+                j = next((j for j, pt in enumerate(q["knots"]) if abs(pt[0] - u) < LINE_DU / 2), None)
+                out += [(n, sg, None, {j: half[line_col(q["q"])] * [sg, 1.0]}) for sg in (1.0, -1.0)]
+            return out
+        cols = [0, 2] if self.mode == "side" else [0, 1]
+        for n, (C, P) in enumerate(d.line_curves()):
+            for sg in (1.0,) if self.mode == "side" else (1.0, -1.0):
+                f = np.array([1.0, sg, 1.0])
+                out.append((n, sg, (C * f)[:, cols], dict(enumerate((P * f)[:, cols]))))
+        return out
+
+    def _paint_lines(self, p):
+        for n, _sg, C, pts in self._line_shapes():
+            sel, knots = n == self.vs.line, self.design.lines[n]["knots"]
+            if C is not None:
+                p.setPen(QPen(qcolor(K["guide"], 1.0 if sel else 0.75), 2.6 if sel else 1.5))
+                p.setBrush(Qt.NoBrush)
+                p.drawPolyline(self._poly(C))
+            for j, q in pts.items():
+                if j is None:                         # čára tu bod nemá, jen tudy prochází
+                    p.setPen(Qt.NoPen)
+                    p.setBrush(qcolor(K["guide"], 1.0 if sel else 0.75))
+                    p.drawEllipse(self.S(*q), 2.5, 2.5)
+                    continue
+                self._point(p, self.S(*q), K["guide"], sel and j == self.vs.line_pt, small=not sel,
+                            filled=len(knots[j]) > 1)
+
+    def _hit_line(self, pos):
+        """Podélná čára pod kurzorem mezi svými body: ("line", čára, None, místo po délce u, bok ±1) nebo None."""
+        best, bd = None, 7.0
+        m = np.array([pos.x(), pos.y()])
+        for n, sg, C, _pts in self._line_shapes():
+            if C is None:
+                continue
+            s, ox, oy = self._t()
+            A = np.column_stack([ox + s * C[:, 0], oy - s * C[:, 1]])
+            V = np.diff(A, axis=0)
+            t = np.clip(((m - A[:-1]) * V).sum(1) / np.maximum((V * V).sum(1), 1e-9), 0.0, 1.0)
+            dist = np.hypot(*(A[:-1] + t[:, None] * V - m).T)
+            k = int(np.argmin(dist))
+            if dist[k] < bd:
+                Q = self.design.line_curves()[n][0]
+                q = Q[k] + t[k] * (Q[k + 1] - Q[k])
+                best, bd = ("line", n, None, float(self.design.u_of(self.design.ring_of(q[0], q[2]))), sg), dist[k]
+        return best
+
+    def _drag_line(self, hit, a, b, key, start):
+        """Tažení bodu podélné čáry v rovině pohledu. Mezi body se čára jen vybírá, nový bod přidá dvojklik."""
+        _, i, j, _u, sg = hit
+        d = self.ctrl.design()
+        if j is None or i >= len(d.lines):
+            return
+        da, db = a - start[0], b - start[1]
+        if self._grab is None:
+            if math.hypot(da, db) * self._t()[0] < 3:                                   # jen klik, ne tažení
+                return
+            self._grab = d.line_place(i, j)
+        move = {"side": (da, 0.0, db), "plan": (da, sg * db, 0.0), "front": (0.0, sg * da, db)}[self.mode]
+        put_line_point(self.ctrl, i, j, self._grab + move, key)
+
+    def add_line_point(self, i, u):
+        """Nový bod čáry i v místě u; tvar se nezmění."""
+        box, spot = {}, self.ctrl.design().line_spot(i, u)
+        self.ctrl.edit("sections", lambda data: box.update(j=add_line_point(data, i, u, spot)))
+        self.vs.set(line=i, line_pt=box["j"])
+
+    def add_line_at(self, col, u):
+        """Nová podélná čára vedená co nejblíž vzorku průřezu col, vybraný má bod v místě u. Tvar nezmění, mezi
+        vytaženými čarami jen o desetiny mm."""
+        d = self.ctrl.design()
+        col = line_free(d.lines, col)
+        if col is None:
+            self.message.emit("Další čára se mezi stávající nevejde.")
+            return
+        line = d.new_line(col, u)
+        self.ctrl.edit("sections", lambda data: data.setdefault("lines", []).append(line))
+        self.vs.set(line=len(d.lines), line_pt=int(np.argmin([abs(p[0] - u) for p in line["knots"]])))
+        self.message.emit("Bod táhněte myší nebo za šipku osy, dvojklik na čáře přidá další. Delete bod smaže.")
+
+    def delete_line(self, whole=False):
+        """Smaže vybraný bod podélné čáry (krajní jen uvolní); když žádný vybraný není (nebo whole), celou čáru."""
+        i, j, lines = self.vs.line, None if whole else self.vs.line_pt, self.ctrl.design().lines
+        if i is None or i >= len(lines):
+            return
+        end = j is not None and not 0 < j < len(lines[i]["knots"]) - 1
+        if end and len(lines[i]["knots"][j]) == 1:
+            self.message.emit("Krajní bod čáry leží na konci auta, smazat ho nejde.")
+            return
+        self.ctrl.edit("sections", lambda data: remove_line_point(data, i, j))
+        self.vs.set(line=None if j is None else i, line_pt=j if end else None)
+
+    # ------------------------------------------------------------ boční obrys v Čele a z 3D pohledu
+    def _outline_at(self, curve, i):
+        """Bod horní ("top") nebo spodní křivky bočního obrysu, který patří k průřezu i, nebo None, když tam žádný není;
+        a místo x, ve kterém průřez křivku protíná."""
+        d = self.design
+        xt, _zt, xb, _zb = (float(v) for v in d.ring_frame(d.station_x(i)))
+        x, pts = (xt, d.top) if curve == "top" else (xb, d.bottom)
+        end = is_end(d.stations[i])
+        k = {-1: 0, 1: len(pts) - 1}.get(end, int(np.argmin(np.abs(pts[:, 0] - x))))
+        return (k if end or abs(pts[k, 0] - x) <= NEAR_SECTION else None), x
+
+    def _outline_moves(self, curve, i):
+        """Jde výškou obrysu v průřezu i hýbat?"""
+        return not glued_at(self.design, self.ctrl.platform, curve, self._outline_at(curve, i)[1])
+
+    def _drag_outline(self, curve, i, b, key, start):
+        """Tažení zeleného čtverečku v Čele: boční obrys projde v místě průřezu i výškou b. Když tam svůj bod nemá,
+        dostane ho."""
+        if self._grab is None:
+            if abs(b - start[1]) * self._t()[0] < 3:                                    # jen klik, ne tažení
+                return
+            self._grab = start[1] - self._outline_z(self.design, curve, i)
+            k, x = self._outline_at(curve, i)
+            if k is None:
+                self.add_side_point(curve, x, key=key)
+        d, (k, _x) = self.design, self._outline_at(curve, i)
+        if k is None:
+            return
+        want, x = b - self._grab, float((d.top if curve == "top" else d.bottom)[k, 0])
+        z = [float((d.top if curve == "top" else d.bottom)[k, 1])]
+        z.append(z[0] + want - self._outline_z(d, curve, i))
+        side = {c: [list(p) for p in d.data["side"][c]] for c in ("top", "bottom")}
+        side[curve][k][1] = z[1]                       # u zaoblené hrany nebo vedle bodu křivka jeho posun celý nepřevezme
+        got = self._outline_z(Design(dict(d.data, side=dict(d.data["side"], **side))), curve, i) if z[1] != z[0] else want
+        rate = (got - want) / (z[1] - z[0]) + 1.0 if z[1] != z[0] else 1.0
+        put_side_point(self.ctrl, curve, k, x, z[0] + (z[1] - z[0]) / min(max(rate, 0.3), 1.5), key)
+        if self.vs.side_sel != (curve, k):
+            self.vs.set(side_sel=(curve, k))
+
+    @staticmethod
+    def _outline_z(d, curve, i):
+        """Výška bočního obrysu v místě průřezu i."""
+        return float(d.ring_frame(d.station_x(i))[1 if curve == "top" else 3])
+
+    def add_side_point(self, curve, x, z=None, key=None):
+        """Nový bod horní ("top") nebo spodní křivky bočního obrysu v místě x: na křivce, nebo ve výšce z. Vybere ho."""
+        d = self.ctrl.design()
+        pts = (d.top if curve == "top" else d.bottom)[:, 0]
+        k = int(np.searchsorted(pts, x))
+        if not 0 < k < len(pts):
+            self.message.emit("Bod musí ležet mezi krajními body %s křivky." % ("horní" if curve == "top" else "spodní"))
+            return
+        if min(x - pts[k - 1], pts[k] - x) < 1:
+            self.message.emit("Příliš blízko existujícímu bodu.")
+            return
+        z = float((d.ztop if curve == "top" else d.zbot)(x)) if z is None else z
+        bd = side_bounds(self.ctrl.platform)
+
+        def fn(data):
+            data[curve].insert(k, [round(x, 1), round(z, 1)])
+            move_side_point(data, curve, k, x, z, **bd)              # meze (podvozek, přilepený spodek)
+        self.ctrl.edit("side", fn, key=key)
+        self.vs.set(side_sel=(curve, k))
+
+    def add_curve_point(self, kind, which, at):
+        """Dvojklik ve 3D na podélnou čáru which v místě u = at, nebo na křivku bočního obrysu which v místě x = at."""
+        if kind == "line":
+            self.add_line_point(which, at)
+        else:
+            self.add_side_point(which, at)
 
     # ------------------------------------------------------------ kanály
     def _chan(self):
@@ -920,7 +1110,13 @@ class Editor2D(QWidget):
         res = ready(self.design)
         if res is None:
             return
-        rows, curtain = res
+        rows, curtain, cowls = res
+        p.setPen(QPen(qcolor(K["secc"], 0.8), 1.1))
+        p.setBrush(qcolor(K["secc"], 0.12))
+        axes = {"side": [0, 2], "plan": [0, 1]}.get(self.mode, [1, 2])
+        for c in cowls:
+            if c.problem is None:
+                p.drawPolygon(self._poly(c.outline(self.design, axes)))
         edit = self.vs.stage == "experiments"
         for i, row in enumerate(rows):
             on = edit and i == self.vs.vg
@@ -1358,29 +1554,36 @@ class Editor2D(QWidget):
             if i is not None:
                 ctrl = d.station_controls(i)
                 iw = d.stations[i]["iw"]
+                for curve, (yy, zz) in (("top", ctrl[-1]), ("bottom", ctrl[0])):
+                    if self._outline_moves(curve, i):
+                        chk(("outline", curve, i), self.S(yy, zz))
                 for j, (yy, zz) in enumerate(ctrl):
-                    if j == 0 or j == len(ctrl) - 1 or (d.plate_corner and j < iw):
+                    if j == 0 or j == len(ctrl) - 1 or (d.low_locked(i) and j < iw):
                         continue
                     chk(("sec", i, j, 1), self.S(yy, zz))
                     chk(("sec", i, j, -1), self.S(-yy, zz))
-        return best
+        for n, sg, _C, pts in self._line_shapes():
+            for j, q in pts.items():
+                u = float(d.st_u[self._sel_station()]) if j is None else d.lines[n]["knots"][j][0]
+                chk(("line", n, j, u, sg), self.S(*q))
+        return best or self._hit_line(pos)
 
     def _section_link(self, a, b):
         """Mezi kterými body (j, j + 1) vybraného průřezu leží místo (a, b) v Čele -> (j, eta, zeta). U přilepeného
         spodku se nabízejí jen spojení, která tvar opravdu mění."""
         d, i = self.design, self._sel_station()
-        x, st = d.station_x(i), d.stations[i]
-        P, q = d.to_world(x, np.asarray(st["pts"], float)), np.array([abs(a), b])
-        first = st["iw"] if d.plate_corner else 0
+        st = d.stations[i]
+        P, q = d.station_controls(i), np.array([abs(a), b])
+        first = st["iw"] if d.low_locked(i) else 0
         P = P[first:]
         V = np.diff(P, axis=0)
         t = np.clip(((q - P[:-1]) * V).sum(axis=1) / np.maximum((V * V).sum(axis=1), 1e-12), 0, 1)
         k = int(np.argmin(np.linalg.norm(P[:-1] + t[:, None] * V - q, axis=1)))
-        return (first + k,) + d.from_world(x, a, b)
+        return (first + k,) + d.from_world(d.station_x(i), a, b)
 
     def _near_section(self, a, b, px=25):
         """Leží místo (a, b) v Čele u křivky vybraného průřezu (do px pixelů)?"""
-        half = self.design.actual_half(self.design.station_x(self._sel_station()))
+        half = self.design.station_half(self._sel_station())
         return float(np.hypot(half[:, 0] - abs(a), half[:, 1] - b).min()) * self._t()[0] < px
 
     def _hit_part(self, pos):
@@ -1421,7 +1624,7 @@ class Editor2D(QWidget):
             self.vs.set(ch=hit[1], ch_item=None, ch_sec=0, ch_pt=None)
             return
         self._drag_n += 1
-        self.drag = (hit, "drag%d" % self._drag_n, self.W(e.position()))
+        self.drag, self._grab = (hit, "drag%d" % self._drag_n, self.W(e.position())), None
         if hit[0] == "chk":
             self.vs.set(ch_item=hit[2])
         elif hit[0] == "chs":
@@ -1434,6 +1637,13 @@ class Editor2D(QWidget):
             self.vs.set(plan_sel=hit[1])
         elif hit[0] == "sec":
             self.vs.set(sec_pt=hit[2])
+        elif hit[0] == "line":
+            self.vs.set(line=hit[1], line_pt=hit[2])
+        elif hit[0] == "outline":
+            k = self._outline_at(*hit[1:])[0]
+            if k is not None:
+                self.vs.set(side_sel=(hit[1], k))
+            self.message.emit("Tažením nahoru a dolů se mění výška bočního obrysu v místě průřezu.")
 
     def mouseMoveEvent(self, e):
         if self.design is None:
@@ -1455,9 +1665,13 @@ class Editor2D(QWidget):
             self.update()
             return
         if self.drag is None:
-            if self._hit(e.position()):
-                self.setCursor(Qt.PointingHandCursor)
-            elif self._hit_part(e.position()):
+            hit = self._hit(e.position())
+            part = None if hit else self._hit_part(e.position())
+            if hit:
+                self.setCursor(Qt.SizeVerCursor if hit[0] == "outline" else Qt.PointingHandCursor)
+            elif part in CENTERED and self.mode != "side":         # jen podél auta (Půdorys) nebo na výšku (Čelo)
+                self.setCursor(Qt.SizeHorCursor if self.mode == "plan" else Qt.SizeVerCursor)
+            elif part:
                 self.setCursor(Qt.SizeAllCursor)
             else:
                 self.setCursor(Qt.CrossCursor)
@@ -1466,6 +1680,8 @@ class Editor2D(QWidget):
         if e.modifiers() & Qt.ShiftModifier and hit[0] == "side":
             pts = self.design.top if hit[1] == "top" else self.design.bottom
             a = float(pts[hit[2]][0])
+        elif e.modifiers() & Qt.ShiftModifier and hit[0] == "line" and self.mode == "side":
+            a = start[0]
         self._apply_drag(hit, a, b, key, start)
 
     def mouseReleaseEvent(self, e):
@@ -1485,7 +1701,14 @@ class Editor2D(QWidget):
     def mouseDoubleClickEvent(self, e):
         if self.design is None or e.button() != Qt.LeftButton:
             return
-        if self._hit(e.position()):
+        hit = self._hit(e.position())
+        if hit:
+            if hit[0] == "line" and hit[2] is None:
+                self.add_line_point(hit[1], hit[3])
+            elif hit[0] == "outline":
+                k, x = self._outline_at(hit[1], hit[2])
+                if k is None:
+                    self.add_side_point(hit[1], x)
             return
         a, b = self.W(e.position())
         self.add_point_at(a, b)
@@ -1500,23 +1723,7 @@ class Editor2D(QWidget):
             if not d.xf + 0.5 < a < d.xr - 0.5:
                 self.message.emit("Bod musí ležet mezi přední a zadní hranou karoserie.")
                 return
-            curve = "top" if abs(b - float(d.ztop(a))) <= abs(b - float(d.zbot(a))) else "bottom"
-            pts = (d.top if curve == "top" else d.bottom)[:, 0]
-            k = int(np.searchsorted(pts, a))
-            if k <= 0 or k >= len(pts):
-                self.message.emit("Bod musí ležet mezi krajními body %s křivky."
-                                  % ("horní" if curve == "top" else "spodní"))
-                return
-            if a - pts[k - 1] < 1 or pts[k] - a < 1:
-                self.message.emit("Příliš blízko existujícímu bodu.")
-                return
-            bd = side_bounds(self.ctrl.platform)
-
-            def fn(data):
-                data[curve].insert(k, [round(a, 1), round(b, 1)])
-                move_side_point(data, curve, k, a, b, **bd)          # meze (podvozek, přilepený spodek)
-            self.ctrl.edit("side", fn)
-            self.vs.set(side_sel=(curve, k))
+            self.add_side_point("top" if abs(b - float(d.ztop(a))) <= abs(b - float(d.zbot(a))) else "bottom", a, b)
         elif self.mode == "plan":
             u = float(d.u_of(a))
             us = d.plan[:, 0]
@@ -1604,7 +1811,16 @@ class Editor2D(QWidget):
             m.addAction("Přizpůsobit pohled", self.fit)
             m.exec(e.globalPosition().toPoint())
             return
-        if hit and hit[0] in ("side", "plan", "sec"):
+        if hit and hit[0] == "line":
+            self.vs.set(line=hit[1], line_pt=hit[2])
+            if hit[2] is None:
+                m.addAction("Přidat bod čáry sem", lambda: self.add_line_point(hit[1], hit[3]))
+            elif 0 < hit[2] < len(self.design.lines[hit[1]]["knots"]) - 1:
+                m.addAction("Smazat bod čáry", self.delete_line)
+            elif len(self.design.lines[hit[1]]["knots"][hit[2]]) > 1:
+                m.addAction("Uvolnit bod čáry", self.delete_line)
+            m.addAction("Smazat podélnou čáru", lambda: self.delete_line(whole=True))
+        elif hit and hit[0] in ("side", "plan", "sec"):
             if hit[0] == "side":
                 self.vs.set(side_sel=(hit[1], hit[2]))
             elif hit[0] == "plan":
@@ -1621,6 +1837,10 @@ class Editor2D(QWidget):
                 self._check(m, "Ostré spojení v tomto úseku", section_flags(self.design.stations[i])[1][k],
                             lambda on: self.ctrl.edit("sections", lambda data: set_link(data, i, k, on)))
             m.addAction("Přidat bod sem", lambda: self.add_point_at(a, b))
+            if i is not None and self.vs.stage == "sections" and self._near_section(a, b):
+                half, u = self.design.station_half(i)[N_LOW - 1:], float(self.design.st_u[i])
+                at = N_LOW - 1 + int(np.argmin(np.hypot(half[:, 0] - abs(a), half[:, 1] - b)))
+                m.addAction("Podélná čára tudy", lambda: self.add_line_at(at, u))
         m.addSeparator()
         m.addAction("Přizpůsobit pohled", self.fit)
         m.exec(e.globalPosition().toPoint())
@@ -1663,7 +1883,10 @@ class Editor2D(QWidget):
         if kind is None and self._chan():
             self._delete_channel_item()
             return
-        kind = kind or self.mode
+        if kind is None and self.vs.stage == "sections" and self.vs.line is not None:
+            self.delete_line()
+            return
+        kind = kind or ("side" if self.vs.stage in ("side", "sections") and self.vs.side_sel else self.mode)
         d = self.design
         if d is None:
             return
@@ -1740,9 +1963,9 @@ class Editor2D(QWidget):
             self.ctrl.edit("channels", lambda data: set_channel_sec_pt(data, ci, ku, j, u, v), key=key)
             return
         if hit[0] == "side":
-            _, curve, i = hit
-            bd = side_bounds(self.ctrl.platform)
-            self.ctrl.edit("side", lambda data: move_side_point(data, curve, i, a, b, **bd), key=key)
+            put_side_point(self.ctrl, hit[1], hit[2], a, b, key)
+        elif hit[0] == "outline":
+            self._drag_outline(hit[1], hit[2], b, key, start)
         elif hit[0] == "plan":
             _, i, _sgn = hit
             u, half = float(d.u_of(a)), plan_limit(self.ctrl.platform)
@@ -1751,6 +1974,8 @@ class Editor2D(QWidget):
             _, i, j, _sgn = hit
             eta, zeta = d.from_world(d.station_x(i), a, b)
             self.ctrl.edit("sections", lambda data: set_section_point(data, i, j, eta, zeta), key=key)
+        elif hit[0] == "line":
+            self._drag_line(hit, a, b, key, start)
         elif hit[0] == "part":
             _, cat, off0 = hit
             da, db = a - start[0], b - start[1]
@@ -1764,10 +1989,28 @@ class Editor2D(QWidget):
             else:
                 off[1] += da
                 off[2] += db
+            if cat in CENTERED and self.mode != "side" and abs(db if self.mode == "plan" else da) > 8.0:
+                self.message.emit("Interiér drží ve středu auta, do strany ho posunout nejde.")
             self.ctrl.move_part(cat, off, key=key, drag=True)     # zastaví se o jiný díl, po ploše klouže
 
 
-# ---------------------------------------------------------------- funkce úprav dat (sdílené s panely)
+# ---------------------------------------------------------------- funkce úprav dat (sdílené s panely a 3D pohledem)
+def put_side_point(ctrl, curve, k, x, z, key=None):
+    """Posune bod k horní ("top") nebo spodní křivky bočního obrysu na (x, z), nejdál na jeho meze."""
+    bd = side_bounds(ctrl.platform)
+    ctrl.edit("side", lambda data: move_side_point(data, curve, k, x, z, **bd), key=key)
+
+
+def put_line_point(ctrl, i, j, P, key=None, along=False):
+    """Posune bod j podélné čáry i do místa P = (x, y, z) na pravém boku. along = jen po délce auta: volný bod přitom
+    klouže po karoserii a zůstane volný."""
+    d = ctrl.design()
+    spot = d.line_fit(i, j, P)
+    if along and len(d.lines[i]["knots"][j]) == 1:
+        spot = spot[:1]
+    ctrl.edit("sections", lambda data: move_line_point(data, i, j, spot), key=key)
+
+
 def side_bounds(plat):
     """Meze bočního obrysu z platformy: {"lim": (x přední, x zadní meze délky), "plate": (x přední hrany,
     x zadní hrany, z spodní plochy, z horní plochy podvozku)} – nebo prázdné bez platformy."""
@@ -1830,6 +2073,12 @@ def move_side_point(d, curve, i, x, z, lim=None, plate=None):
 def on_plate(plate, x):
     """Leží x nad deskou podvozku (ne v přesahu před / za ní)?"""
     return plate[0] - 1e-6 <= float(x) <= plate[1] + 1e-6
+
+
+def glued_at(design, plat, curve, x):
+    """Leží místo x křivky na přilepeném spodku nad deskou podvozku? Bod tam jde posouvat jen podélně."""
+    plate = side_bounds(plat).get("plate")
+    return bool(curve == "bottom" and plate and design.data["side"].get("glue_bottom") and on_plate(plate, x))
 
 
 def glue_bottom(d, on, lim=None, plate=None):
@@ -1906,7 +2155,7 @@ def link_range(design, i, j):
     určuje hrana podvozku."""
     st = design.stations[i]
     n = len(st["pts"])
-    return 0 < j < n and not (design.plate_corner and j <= st["iw"]), 0 <= j < n - 1
+    return 0 < j < n and not (design.low_locked(i) and j <= st["iw"]), 0 <= j < n - 1
 
 
 def set_sharp(d, i, j, on):

@@ -1,9 +1,10 @@
-"""Síť CFD auta u vířičů a vzduchových clon: velikost buněk na lamelách a místa, kde má být síť jemnější.
+"""Síť CFD auta u vířičů, vzduchových clon a ústí kanálů: velikost buněk na lamelách a místa, kde má být síť jemnější.
 
 Vír za lamelou má průměr jen pár milimetrů a proud z clony 3,5 mm, běžná síť auta (na zádi buňky 1,9 mm) by je hned
-rozmazala. Za řadou vířičů proto vede podél povrchu pás jemnějších buněk až k zádi a proud z clony má svůj kolem štěrbiny
-a podél vnějšího boku kola. Buňky jsou vždy zlomkem buněk v okolí auta (polovina na stupeň, jinak to hexcore neumí),
-takže se se sítí zmenšují a jejich poměr zůstává.
+rozmazala. Za řadou vířičů proto vede podél povrchu pás jemnějších buněk až k zádi a proud z clony má svůj kolem
+štěrbiny a podél vnějšího boku kola. Každé ústí kanálu má buňky podle své šířky, sací hrdlo na karoserii navíc kolem
+obruby a za sebou; výfuk těsně před kolem se bere jako clona. Buňky jsou vždy zlomkem buněk v okolí auta (polovina na
+stupeň, jinak to hexcore neumí), takže se se sítí zmenšují a jejich poměr zůstává.
 
 Pás za vířiči se skládá z kvádrů, protože jiný tvar zjemnění ve Fluentu vyzkoušený není. Rozdělí se tak, aby co nejlíp
 sledovaly klesající záď a zaoblení boků a přidaly co nejmíň buněk (_cover).
@@ -24,6 +25,11 @@ BOX_CELLS = 2.0e4                            # kolik buněk musí další kvádr
 NEAR = 3.8                                   # buňka v okolí auta [mm], se kterou se rozdělení na kvádry počítá
 GRID = 2.0                                   # rastr, ve kterém se počítá objem vzduchu a plocha v kvádru [mm]
 JET = (8.0, 22.0)                            # clona: jemné místo sahá tolik mm před štěrbinu a za ni
+AHEAD = 35.0                                 # výfuk nejvýš tolik mm před podběhem fouká na kolo = clona
+MOUTH_CELLS, LIP_CELLS = 6.0, 3.0            # buněk přes užší rozměr ústí kanálu a přes tloušťku obruby hrdla
+OUT_W = (1.5, 4.5)                           # výfuk: proud se sleduje tolik šířek ven a tolik po proudu
+NECK_CELLS, NECK_WAKE = 8.0, 8.0             # hrdlo na karoserii: buněk na výšku a délka úplavu v jeho výškách
+RECIPE = (AHEAD, MOUTH_CELLS, LIP_CELLS, OUT_W, NECK_CELLS, NECK_WAKE)       # do otisku sítí (car_batch.recipe)
 
 
 def vane_cell(rows):
@@ -32,17 +38,18 @@ def vane_cell(rows):
     return VANE_MIN, round(float(np.clip(h / VANE_CELLS, *VANE_MAX)), 3)
 
 
-def zones(design):
-    """Místa s jemnější sítí: [{"kind": "vg" (za vířiči) / "jet" (clona), "box": [x0, y0, z0, x1, y1, z1] [mm], "level":
-    stupeň zjemnění, "free": objem vzduchu [mm³], "area": povrch auta v něm [mm²]}]."""
+def zones(design, solid=None):
+    """Místa s jemnější sítí: [{"kind": "vg" (za vířiči) / "jet" (clona) / "mouth" (ústí kanálu), "box": [x0, y0, z0,
+    x1, y1, z1] [mm], "level": stupeň zjemnění, "free": objem vzduchu [mm³], "area": povrch auta v něm [mm²]}]. solid =
+    znaménková vzdálenost od karoserie bez kanálů (venku kladná); bez ní se ústí kanálů vynechají."""
     out = []
     for row in ex.rows_of(design):
         if row.vanes:
             out += _wake(design, row)
     c = ex.curtain_of(design)
     if c.channel is not None:
-        out += _jet(design, c)
-    return out
+        out += _slot(design, c)
+    return out + (_mouth_zones(design, solid) if solid is not None else [])
 
 
 def merged(lists):
@@ -191,27 +198,201 @@ def _cover(pts, mid, room, level):
 
 
 # ---------------------------------------------------------------- proud z clony
-def _jet(design, c):
-    """Štěrbina clony s kouskem proudu za ní a dál proud podél vnějšího boku kola (obě strany auta)."""
+def _tube(g):
+    """Body průřezů trubky (délka, obvod, 3)."""
+    return g["C"][:, None] + g["U"][:, None] * g["R"][:, :, 0:1] + g["V"][:, None] * g["R"][:, :, 1:2]
+
+
+def _slot(design, c):
+    """Štěrbina automatické clony (obě strany auta)."""
     g = c.channel.geoms()[0]
-    rings = g["C"][:, None] + g["U"][:, None] * g["R"][:, :, 0:1] + g["V"][:, None] * g["R"][:, :, 1:2]
     s = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(g["C"], axis=0), axis=1))])
     end = np.linalg.norm(c.channel.frame_at(c.span[1])[0] - g["C"], axis=1).argmin()       # kde štěrbina vychází ven
-    R = rings[(s >= s[end] - JET[0]) & (s <= s[end])]
+    R = _tube(g)[(s >= s[end] - JET[0]) & (s <= s[end])]
     R = (R * [1.0, np.sign(R[..., 1].mean()), 1.0]).reshape(-1, 3)                         # pravá strana
+    return [q for z in _jet(design, R, float(g["C"][end, 0]), min(design.arch_params())) for q in (z, _mirror(z))]
+
+
+def _jet(design, R, x, arch, lean=0.0):
+    """Proud ze štěrbiny před kolem na pravé straně auta: kousek kolem ústí a dál podél vnějšího boku kola. R = body
+    konce štěrbiny, x = kde vychází ven, lean = o kolik míří od auta (tečna úhlu; vzduch kolem auta ho zase ohne)."""
     lo, hi = R.min(axis=0), R.max(axis=0)
-    x = float(g["C"][end, 0])
-    cx, cz, rin, _rout, _yt = min(design.arch_params())
+    cx, cz, rin, _rout, _yt = arch
     wheel = next((w for w in (design.data.get("_platform") or {}).get("wheels") or [] if abs(w[0] - cx) < 5.0), None)
     r = float(wheel[2]) if wheel else rin - 5.0
-    out = max(hi[1], ex.WHEEL_Y)
+    out = max(hi[1], ex.WHEEL_Y) + 0.6 * JET[1] * min(max(lean, 0.0), 1.0)
     fresh = [x - JET[0], lo[1] - 3.0, lo[2] - 2.0, x + JET[1], out + 5.0, hi[2] + 3.0]
     trail = [x + JET[1], ex.WHEEL_Y - 7.0, lo[2] - 4.0, cx + r + 10.0, out + 10.0, hi[2] + 8.0]
     tall = hi[2] - lo[2]
     res = []
     for box, level, area in ((fresh, FRESH, 40.0 * tall), (trail, TRAIL, 65.0 * tall)):     # plocha: odhad
         d = np.subtract(box[3:], box[:3])
-        z = {"kind": "jet", "box": [round(float(v), 2) for v in box], "level": level, "free": 0.7 * float(d.prod()),
-             "area": area}
-        res += [z, _mirror(z)]
+        res.append({"kind": "jet", "box": [round(float(v), 2) for v in box], "level": level,
+                    "free": 0.7 * float(d.prod()), "area": area})
     return res
+
+
+# ---------------------------------------------------------------- ústí kanálů
+def _level(size):
+    """Stupeň zjemnění, na kterém má buňka v okolí auta nejvýš size [mm]."""
+    return int(np.clip(np.ceil(np.log2(NEAR / size) - 1e-6), 1, FRESH))
+
+
+def _patches(X, keep):
+    """Středy a plochy políček pláště trubky X (délka, obvod, 3), u kterých platí keep (pro body)."""
+    A, B = X[:-1], X[1:]
+    N = np.cross(np.roll(B, -1, axis=1) - A, B - np.roll(A, -1, axis=1))
+    m = keep[:-1] & keep[1:]
+    M = 0.25 * (A + B + np.roll(A, -1, axis=1) + np.roll(B, -1, axis=1))
+    return M[m], 0.5 * np.linalg.norm(N, axis=2)[m]
+
+
+def mouths(design, solid):
+    """Volné konce kanálů chlazení: [{"name", "out": výfuk, "edge": body okraje otvoru v karoserii, "width": jeho užší
+    rozměr [mm], "dir": směr ven z kanálu, "neck": body vnější stěny hrdla nad karoserií nebo None, "rim": vnější okraj
+    jeho ústí, "wall": tloušťka stěny, "smooth": hrdlo vyhlazené do zádě (bez úplavu), "ramp": rohy rampy NACA nebo
+    None, "skin": (středy, plochy) stěn kanálu a hrdla}]."""
+    from . import cut
+    from .cooling_cfd import _end_role
+    out = []
+    round_ = {m["key"]: (q, m) for q in design.cowls for m in q.members}                   # hrdla vyhlazená do zádě
+    for ci, c in ((i, c) for i, c in enumerate(design.channels) if c is not None):
+        for gi, g in enumerate(c.geoms()):
+            for w in ("a", "b"):
+                if c.end_kind(w) != "free" or w in getattr(c, "forks", ()):
+                    continue
+                k = slice(None) if w == "b" else slice(None, None, -1)                    # od středu kanálu k ústí
+                X, r = _tube(g)[k][len(g["C"]) // 2:], g["R"][k][-1]
+                t = np.radians(np.arange(0.0, 180.0, 5.0))
+                area = 0.5 * abs(float(np.sum(r[:, 0] * np.roll(r[:, 1], -1) - r[:, 1] * np.roll(r[:, 0], -1))))
+                around = float(np.linalg.norm(r - np.roll(r, -1, axis=0), axis=1).sum())
+                f = solid(X.reshape(-1, 3)).reshape(X.shape[:2])
+                m = {"name": c.name, "out": _end_role(c, w) != "inlet", "neck": None, "ramp": None,
+                     "dir": g["T"][-1] if w == "b" else -g["T"][0],
+                     "width": max(min(float(np.ptp(r @ np.stack([np.cos(t), np.sin(t)]), axis=0).min()),
+                                      4.0 * area / max(around, 1e-6)), 1.0)}
+                if w == "a" and (ci, gi) in round_:                                     # oblá obruba, dál hladký hřbet
+                    q, lip = round_[ci, gi][0], round_[ci, gi][1]["lip"]
+                    Y = q.rings[q.rings[:, :, 0].min(axis=1) < q.rings[0, :, 0].max() + 4.0 * q.lip]
+                    top = solid(Y.reshape(-1, 3)).reshape(Y.shape[:2]) > 0.0
+                    if top.sum() < 8:
+                        continue
+                    m.update(edge=X[-1], neck=Y[top], rim=np.vstack([lip.reshape(-1, 3), Y[top]]), wall=c.wall(w),
+                             smooth=True, skin=[np.concatenate(v) for v in zip(
+                                 _patches(X, np.ones_like(f, bool)), _patches(lip, np.ones(lip.shape[:2], bool)),
+                                 _patches(Y, top))])
+                elif c.end_mode(w) == "scoop":
+                    Y = _tube(cut._neck(cut.with_neck(design, g), w, c.wall(w)))
+                    top = solid(Y.reshape(-1, 3)).reshape(Y.shape[:2]) > 0.0
+                    if top.sum() < 8:
+                        continue
+                    m.update(edge=X[-1], neck=Y[top], rim=Y[0] if w == "a" else Y[-1], wall=c.wall(w), skin=[
+                        np.concatenate(v) for v in zip(_patches(X, np.ones_like(f, bool)), _patches(Y, top))])
+                else:
+                    i, j = np.nonzero((f[:-1] <= 0.0) != (f[1:] <= 0.0))                  # kde stěna prochází povrchem
+                    if len(i) < 8:
+                        continue
+                    a = (f[i, j] / (f[i, j] - f[i + 1, j]))[:, None]
+                    m.update(edge=X[i, j] * (1.0 - a) + X[i + 1, j] * a, skin=_patches(X, f <= 0.0))
+                    q = g.get("naca") if w == "a" else None
+                    if q:
+                        m["ramp"] = np.array([q["A"] + e * q["W"] * q["u"] - b * q["L"] * q["s"] - d * q["H"] * q["n"]
+                                              for e in (-0.5, 0.5) for b in (0.0, 1.0) for d in (0.0, 1.0)])
+                out.append(m)
+    return out
+
+
+def _around(points, before, after):
+    """Kvádr kolem bodů s okrajem před nimi a za nimi (číslo, nebo zvlášť pro x, y, z)."""
+    Q = np.vstack(points)
+    return np.concatenate([Q.min(axis=0) - before, Q.max(axis=0) + after])
+
+
+def _neck_wake(design, N, h):
+    """Úplav za hrdlem s body N a výškou h: kvádry po 30 mm podél povrchu. Nejdál tam, kde začíná jemnější záď auta."""
+    from .car_cfd import ZOOM
+    x0 = float(N[:, 0].max())
+    x1 = min(x0 + NECK_WAKE * h, design.xr - ZOOM["rear"] * (design.xr - design.xf))
+    if x1 - x0 < 5.0:
+        return []
+    sk, last = ex.skin(design), N[N[:, 0] > x0 - 5.0].mean(axis=0)
+    d = np.linalg.norm(sk.M - last, axis=1)
+    k = int(np.argmin(d))
+    n = max(int(np.ceil((x1 - x0) / 30.0)), 1)
+    P, nrm = _path(sk.part(x0 - 20.0, 1e9, compact=True), sk.M[k], sk.normal(sk.M[k], 6.0),
+                   np.linspace(max(x0, float(sk.M[k, 0])), x1, 4 * n + 1))
+    side = np.cross([1.0, 0.0, 0.0], ex._unit(nrm[0]))
+    half = 0.5 * float(np.ptp(N @ side)) + 3.0
+    out = []
+    for q in range(n):
+        A, B = P[4 * q:4 * q + 5], nrm[4 * q:4 * q + 5]
+        A = np.vstack([A - B, A + (h + 3.0 + 0.1 * (A[:, :1] - x0)) * B])
+        A = A[np.isfinite(A).all(axis=1)]
+        if len(A):
+            out.append(_around([A - half * side, A + half * side], 0.0, 0.0))
+    return out
+
+
+def _mouth_zones(design, solid):
+    """Jemnější místa u ústí kanálů (viz začátek souboru)."""
+    raw, jets, found = [], [], mouths(design, solid)
+    for m in found:
+        E, w, d = m["edge"], m["width"], m["dir"]
+        near, pad, mid = _level(w / MOUTH_CELLS), float(np.clip(0.5 * w, 2.0, 8.0)), m["edge"].mean(axis=0)
+        arch = next((a for a in design.arch_params() if a[0] - a[3] - AHEAD < mid[0] < a[0] and abs(mid[1]) > a[4]
+                     and mid[2] < a[1] + a[3]), None) if m["out"] else None
+        if arch is not None:                                       # výfuk těsně před kolem = clona
+            side = 1.0 if mid[1] > 0.0 else -1.0
+            lean = side * d[1] / max(d[0], 0.2)
+            jets += [z if side > 0 else _mirror(z)
+                     for z in _jet(design, E * [1.0, side, 1.0], float(mid[0]), arch, lean)]
+            continue
+        if m["neck"] is not None:                                  # obruba, ústí, celé hrdlo a úplav za ním
+            N, h = m["neck"], max(float((m["rim"] @ [0.0, 0.0, 1.0]).max() - m["rim"][:, 2].min()), 4.0)
+            raw += [(_level(m["wall"] / LIP_CELLS), _around([m["rim"]], 2.0, 2.0)),
+                    (max(near, 2), _around([m["rim"]], [8.0, 4.0, 3.0], [10.0, 4.0, 4.0])),
+                    (_level(h / NECK_CELLS), _around([N], [10.0, 3.0, 1.0], 3.0))]
+            raw += [(1, b) for b in ([] if m.get("smooth") else _neck_wake(design, N, h))]
+        else:
+            raw.append((near, _around([E, E + 0.5 * w * d], pad, pad)))
+        if m["ramp"] is not None:
+            raw.append((max(near, 2), _around([m["ramp"]], [3.0, 2.0, 2.0], [3.0, 2.0, 2.0])))
+        if m["out"]:
+            A = E + OUT_W[0] * w * d
+            raw.append((max(near - 1, 1), _around([E, A, A + [(OUT_W[1] - OUT_W[0]) * w, 0.0, 0.0]], pad, pad)))
+    out = [(level, b) for level in range(FRESH, 0, -1) for b in _join([b for lv, b in raw if lv == level])]
+    if not out:
+        return jets
+    M, S = [np.concatenate([m["skin"][i] for m in found]) for i in (0, 1)]
+    room = _Room(design, ex.skin(design), np.array([[[b[0], 0.0, b[2]], [b[3], max(-b[1], b[4]), b[5]]]
+                                                    for _l, b in out]))
+    res = []
+    for level, b in out:
+        free, area = 0.0, float(S[((M > b[:3]) & (M < b[3:])).all(axis=1)].sum())
+        for y0, y1 in ((max(b[1], 0.0), b[4]), (max(-b[4], 0.0), -b[1])):                  # pravá a levá strana auta
+            if y1 > y0:
+                v, a = room(np.array([b[0], y0, b[2]]), np.array([b[3], y1, b[5]]))
+                free, area = free + v, area + a
+        res.append({"kind": "mouth", "box": [round(float(v), 2) for v in b], "level": level, "free": free,
+                    "area": area})
+    return jets + res
+
+
+def _join(boxes):
+    """Spojí kvádry, které se překrývají nebo na sebe navazují, když tím objem skoro nevzroste."""
+    boxes = [np.asarray(b, float) for b in boxes]
+    size = lambda b: float(np.prod(b[3:] - b[:3]))                                         # noqa: E731
+    i = 0
+    while i < len(boxes):
+        for j in range(i + 1, len(boxes)):
+            a, b = boxes[i], boxes[j]
+            both = np.concatenate([np.minimum(a[:3], b[:3]), np.maximum(a[3:], b[3:])])
+            over = np.minimum(a[3:], b[3:]) - np.maximum(a[:3], b[:3])
+            used = size(a) + size(b) - float(np.prod(np.maximum(over, 0.0)))
+            if size(both) <= 1.15 * used:
+                boxes[i] = both
+                del boxes[j]
+                i = -1
+                break
+        i += 1
+    return boxes

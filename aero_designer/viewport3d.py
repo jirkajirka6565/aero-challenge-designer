@@ -14,12 +14,14 @@ import numpy as np
 import pyvista as pv
 from pyvistaqt import QtInteractor
 from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QCursor
-from PySide6.QtWidgets import (QCheckBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QSlider, QToolButton,
+from PySide6.QtGui import QCursor, QIcon
+from PySide6.QtWidgets import (QCheckBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton, QSlider, QToolButton,
                                QVBoxLayout, QWidget)
 
-from . import experiments
-from .theme import K
+from . import experiments, fairing, interior
+from .editor2d import INNER_U, glued_at, put_line_point, put_side_point, set_section_point, set_station_u
+from .geometry import fit_controls, insert_point, is_end, line_free
+from .theme import K, icon
 
 pv.global_theme.allow_empty_mesh = True
 
@@ -140,8 +142,45 @@ class ViewOptions(QFrame):
         sl.setToolTip("" if enabled else why)
 
 
+class FitChip(QFrame):
+    """Proužek dole ve 3D okně: o kolik interiér z karoserie vyčnívá, tlačítko s automatickou opravou a její výsledek."""
+    clicked = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("FitChip")
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        h = QHBoxLayout(self)
+        h.setContentsMargins(12, 4, 5, 4)
+        h.setSpacing(10)
+        self.lab = QLabel("")
+        self.lab.setTextFormat(Qt.RichText)
+        self.btn = QPushButton("")
+        self.btn.setCursor(Qt.PointingHandCursor)
+        self.btn.clicked.connect(self.clicked)
+        h.addWidget(self.lab)
+        h.addWidget(self.btn)
+        self.set_state("")
+
+    def set_state(self, text, button="", color="red", tip="", steps=()):
+        """steps = co se změnilo (řádky pod textem)"""
+        self.lab.setText(text + "".join("<br><span style='color:%s; font-size:11px'>%s</span>" % (K["muted"], s)
+                                        for s in steps))
+        self.btn.setText(button)
+        self.btn.setToolTip(tip)
+        self.btn.setVisible(bool(button))
+        self.setStyleSheet("#FitChip { background: %s; border: 1px solid %s; border-radius: 6px; } QLabel { color: %s; "
+                           "background: transparent; }" % (K["panel"], K[color], K["text"]))
+        self.adjustSize()
+
+
 class Viewport3D(QWidget):
     picked = Signal(object)        # výběr bodu kanálu: {"kind": "point"|"port", "p": (3,), "key": ...} nebo None
+    _pokeDone = Signal(object)     # přesah interiéru spočítaný ve vlákně
+    fitClicked = Signal()          # tlačítko v proužku o přesahu interiéru
+    lineClicked = Signal()         # tlačítko Podélná čára (při výběru místa Zrušit)
+    pointAdded = Signal(str, object, float)   # dvojklik na čáře ("line", čára, u) nebo obrysu ("side", křivka, x)
+    pointDelete = Signal()         # Delete s vybranou podélnou čárou nebo bodem bočního obrysu
     _cutDone = Signal(object)      # výsledek řezu kanálů z vlákna
     _vanesDone = Signal(object)    # vířiče spočítané ve vlákně
     expReady = Signal()            # vířiče a clona jsou spočítané (panel Experimenty ukáže rozměry)
@@ -188,6 +227,7 @@ class Viewport3D(QWidget):
         self.wire_actor = None
         self.grid_actors = []
         self.gizmo_actors = {}
+        self._gizmo_obs = None
         self.mark_actors = {}
         self._marks = []
         self._overlay = None
@@ -203,7 +243,9 @@ class Viewport3D(QWidget):
         self._drag = None
         self._drag_n = 0
         self._cand = None
-        self._sgn = 1.0
+        self._gizmo = None             # vybraný bod, u kterého jsou šipky (_handle)
+        self._sgn, self._sgn_of = 1.0, None    # na kterém boku šipky jsou a pro který bod to platí
+        self._axis_hover = None
         self.tunnel_mode = False       # krok CFD: tunel, podlaha a místa snímačů
         self.results_mode = False      # výsledky CFD: auto z projektu je schované, kreslí car_scene.CarScene
         self.results_bounds = None     # obálka auta ve výsledcích [x0, x1, y0, y1, z0, z1]
@@ -248,6 +290,28 @@ class Viewport3D(QWidget):
         self.opts.move(10, 10)
         self.opts.show()
         self.opts.raise_()
+        # interiér, který z neprůhledné karoserie vyčnívá: červeně a s proužkem dole
+        self.fit = None                # stav automatické opravy pro proužek (FitChip.set_state) místo přesahu
+        self.poke_actors = {}
+        self._poke = None              # (podpis návrhu, největší přesah [mm]) posledního dokončeného výpočtu
+        self._poke_busy = False
+        self._poke_sigs = (None, "")   # návrh a jeho podpis
+        self._poke_timer = QTimer(self, singleShot=True, interval=60, timeout=self._start_poke)
+        self._pokeDone.connect(self._on_poke)
+        self.chip = FitChip(self)
+        self.chip.setAttribute(Qt.WA_NativeWindow, True)
+        self.chip.clicked.connect(self.fitClicked)
+        self.chip.hide()
+        # podélné čáry v kroku Průřezy: tlačítko vlevo dole; s nimi i body bočního obrysu
+        self.line_actors = {}
+        self.line_btn = QPushButton("Podélná čára", self)
+        self.line_btn.setAttribute(Qt.WA_NativeWindow, True)
+        self.line_btn.setCursor(Qt.PointingHandCursor)
+        self.line_btn.setIcon(icon("plus", K["guide"], 14))
+        self.line_btn.setToolTip("Přidá čáru podél celého auta, kudy povede, ukáže kurzor na karoserii.\nJejí body "
+                                 "tvarují oba boky stejně. Dvojklik na čáře přidá další bod.")
+        self.line_btn.clicked.connect(self.lineClicked)
+        self.line_btn.hide()
 
     def showEvent(self, e):
         super().showEvent(e)
@@ -266,6 +330,15 @@ class Viewport3D(QWidget):
             if w is not None:
                 w.move(10, 10)
                 w.raise_()
+        y = self.height() - 10
+        if not self.line_btn.isHidden():
+            self.line_btn.resize(self.line_btn.sizeHint())
+            y -= self.line_btn.height()
+            self.line_btn.move(10, y)
+            self.line_btn.raise_()
+            y -= 8
+        self.chip.move(10, y - self.chip.height())
+        self.chip.raise_()
 
     def set_opacity(self, key, val):
         """Viditelnost (neprůhlednost) karoserie, interiéru nebo stěn heatboxu; pamatuje se v tomto počítači."""
@@ -326,8 +399,10 @@ class Viewport3D(QWidget):
         for k in ("body", "side", "plan", "rings", "sel", "wire", "grid3d", "verts", "hover",
                   "chan", "chan_sel", "chan_axis", "chan_a", "chan_b", "chan_p", "chan_ring", "ports", "pick_hover",
                   "walls", "walls_sel", "vanes", "vanes_sel", "vane_line",
+                  "lines", "lines_sel", "line_pts", "line_free", "line_pt", "line_new", "side_pts", "side_pt",
                   "tun_floor", "tun_grid", "tun_edges", "tun_sensors", "tun_wind"):
             self.meshes[k] = pv.PolyData()
+        self._build_poke(plat)
         self._build_tunnel()
         self.chan_actors = {}
         self._mesh_design, self._cut_active, self._walls = None, False, {}
@@ -339,6 +414,84 @@ class Viewport3D(QWidget):
 
     def _reg(self, layer, actor):
         self.layers.setdefault(layer, []).append(actor)
+
+    # ------------------------------------------------------------ interiér, který z karoserie vyčnívá
+    def _build_poke(self, plat):
+        """Červený interiér: celý (poke_all) a jen část, která vyčnívá (poke, v souřadnicích platformy)."""
+        P, T = interior.skin(plat)[:2]
+        self.meshes["poke"] = pv.PolyData()
+        self.meshes["poke_all"] = pv.PolyData(P, np.column_stack([np.full(len(T), 3), T]).ravel()) if len(P) \
+            else pv.PolyData()
+        self._poke, self._poke_sigs = None, (None, "")
+        self.poke_actors = {k: self.plotter.add_mesh(self.meshes[k], color=K["red"], ambient=0.35, diffuse=0.75,
+                                                     specular=0.1, name=k, pickable=False)
+                            for k in ("poke", "poke_all") if len(P)}
+
+    def _poke_signature(self, design):
+        import json
+        if self._poke_sigs[0] is not design:
+            place = json.dumps((design.data.get("layout") or {}).get("interier"), default=str)
+            self._poke_sigs = (design, self._body_signature(design) + place)
+        return self._poke_sigs[1]
+
+    def _update_poke(self):
+        """Přesah interiéru z neprůhledné karoserie. Přesně se počítá ve vlákně až po úpravě; do té doby se kreslí celý
+        interiér – co je z něj uvnitř, zakryje karoserie sama."""
+        if not self.poke_actors:
+            self.chip.hide()
+            return
+        elsewhere = self.results_mode or self.tunnel_mode          # tam se návrh neupravuje
+        d = self._mesh_design
+        on = (self.opaque and d is not None and not self.render_mode and not self.results_mode
+              and self.visible.get("body", True))
+        done = on and self._poke is not None and self._poke[0] == self._poke_signature(d)
+        self.poke_actors["poke_all"].SetVisibility(on and not done)
+        self.poke_actors["poke"].SetVisibility(done and self._poke[1] > 0)
+        if on and not done and self._mesh_fine and not self._poke_busy:
+            self._poke_timer.start()
+        if self.fit is not None and not elsewhere:
+            self.chip.set_state(**self.fit)
+        elif done and self._poke[1] > 0:
+            self.chip.set_state("Interiér přesahuje až o %s mm" % ("%.1f" % self._poke[1]).replace(".", ","),
+                                "" if elsewhere else "Opravit", tip=fairing.TIP)
+        elif done or not on:
+            self.chip.hide()
+            return
+        else:
+            return                                                 # počítá se, proužek zatím zůstane
+        self.chip.show()
+        self._place_corner()
+
+    def set_fit(self, state):
+        """Stav automatické opravy v proužku (slovník pro FitChip.set_state), None = zpátky přesah interiéru."""
+        self.fit = state
+        self._update_poke()
+
+    def _start_poke(self):
+        d, plat = self._mesh_design, self.ctrl.platform if self.ctrl is not None else None
+        if self._poke_busy or d is None or plat is None or not self.opaque:
+            return
+        self._poke_busy = True
+        sig = self._poke_signature(d)
+
+        def work():
+            try:
+                res = interior.outside(d, plat)
+            except Exception:  # noqa: BLE001 – vyznačení nesmí shodit zobrazení
+                traceback.print_exc()
+                res = (None, 0.0)
+            self._pokeDone.emit((sig, plat, res))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_poke(self, payload):
+        sig, plat, (mesh, worst) = payload
+        self._poke_busy = False
+        if not self.poke_actors or self.ctrl.platform is not plat:
+            return
+        self.meshes["poke"].copy_from(mesh if mesh is not None else pv.PolyData(), deep=True)
+        self._poke = (sig, worst)
+        self._update_poke()                        # mezitím přišla další úprava – počítá se znovu
+        self.plotter.render()
 
     # ------------------------------------------------------------ tunel (krok CFD)
     def _build_tunnel(self):
@@ -463,6 +616,25 @@ class Viewport3D(QWidget):
                                      pickable=False)
         for k in ("vanes", "vanes_sel"):
             self._reg("body", va[k])
+        # podélné čáry: vybraná silnější, line_new = kudy nová čára povede; body čar (volné menší a tmavší) a obrysu jen
+        # v krocích, kde jdou tahat
+        la = self.line_actors
+        la["lines"] = p.add_mesh(self.meshes["lines"], color=K["guide"], line_width=2, name="lines", pickable=False)
+        la["lines_sel"] = p.add_mesh(self.meshes["lines_sel"], color=K["guide"], line_width=4, name="lines_sel",
+                                     pickable=False)
+        la["line_new"] = p.add_mesh(self.meshes["line_new"], color=K["guide"], line_width=4, name="line_new",
+                                    pickable=False)
+        dim = pv.Color(tuple(0.55 * a + 0.45 * b for a, b in zip(pv.Color(K["guide"]).float_rgb,
+                                                                pv.Color(K["vp"]).float_rgb)))
+        for k, col, size in (("line_pts", K["guide"], 13), ("line_free", dim, 10), ("line_pt", K["text"], 16),
+                             ("side_pts", K["acc"], 13), ("side_pt", K["text"], 16)):
+            la[k] = p.add_mesh(self.meshes[k], color=col, point_size=size, render_points_as_spheres=True, name=k,
+                               ambient=0.4, pickable=False)
+            mp = la[k].GetMapper()
+            mp.SetResolveCoincidentTopologyToPolygonOffset()
+            mp.SetRelativeCoincidentTopologyPointOffsetParameter(-60.0)      # body nezapadnou do povrchu
+        for k in ("lines", "lines_sel"):
+            self._reg("sections", la[k])
         # stejný hloubkový posun jako karoserie: plášť hrdla (součást karoserie) a stěny kanálu jsou
         # od sebe jen o tloušťku stěny – bez toho by stěny při šikmém pohledu překryly plášť
         for k in ("chan", "chan_sel", "walls", "walls_sel"):
@@ -487,16 +659,16 @@ class Viewport3D(QWidget):
             self._overlay = ov
         self._overlay.RemoveAllViewProps()
         for ax in range(3):
-            pd = pv.Arrow()
             mp = vtkPolyDataMapper()
-            mp.SetInputData(pd)
+            mp.SetInputData(pv.Arrow(direction=np.eye(3)[ax], tip_length=0.3, tip_radius=0.12, shaft_radius=0.04))
             act = vtkActor()
             act.SetMapper(mp)
-            act.GetProperty().SetColor(pv.Color(AXIS_COLORS[ax]).float_rgb)
             act.GetProperty().SetAmbient(0.4)
             act.SetVisibility(False)
             self._overlay.AddActor(act)
-            self.gizmo_actors[ax] = (act, pd)
+            self.gizmo_actors[ax] = act
+        if self._gizmo_obs is None:
+            self._gizmo_obs = p.renderer.AddObserver("StartEvent", self._place_gizmo)
         # kroužky pro otáčení heatboxu (osy X/Y/Z auta středem heatboxu)
         self.rot_actors = {}
         for ax in range(3):
@@ -621,10 +793,11 @@ class Viewport3D(QWidget):
             for r in range(4):
                 for c in range(4):
                     vm.SetElement(r, c, float(M[r, c]))
-            for a in self.part_actors.get(cat, []):
+            for a in self.part_actors.get(cat, []) + (list(self.poke_actors.values()) if cat == "interier" else []):
                 a.SetPosition(0.0, 0.0, 0.0)
                 a.SetUserMatrix(vm)
         self._ensure_design_actors()
+        self._update_lines(design)
         self._update_channels(design)
         self._update_edit_grid()
         self._update_gizmo()
@@ -634,11 +807,101 @@ class Viewport3D(QWidget):
             self._has_camera = True
         self.plotter.render()
 
+    # ------------------------------------------------------------ podélné čáry a boční obrys
+    def _line_stage(self):
+        return (self.vs is not None and self.vs.stage == "sections"
+                and not (self.render_mode or self.results_mode or self.tunnel_mode))
+
+    def _curve_kinds(self):
+        """Čí body jdou v tomhle kroku ve 3D tahat: bočního obrysu ("side"), v Průřezech i podélných čar ("line")."""
+        if self.vs is None or self.design is None or self.render_mode or self.results_mode or self.tunnel_mode:
+            return ()
+        kinds = {"side": ("side",), "sections": ("line", "side")}.get(self.vs.stage, ())
+        return tuple(k for k in kinds if self.visible.get("sections" if k == "line" else k, True))
+
+    def _update_lines(self, design):
+        """Podélné čáry na obou bocích, jejich body a body bočního obrysu."""
+        kinds = self._curve_kinds()
+        sel, pt = (self.vs.line, self.vs.line_pt) if "line" in kinds else (None, None)
+        curves = {"lines": [], "lines_sel": []}
+        pts = {k: [] for k in ("line_pts", "line_free", "line_pt", "side_pts", "side_pt")}
+        for i, (C, P) in enumerate(design.line_curves()):
+            for sg in (1.0, -1.0):
+                curves["lines_sel" if i == sel else "lines"].append(C * [1.0, sg, 1.0])
+                for j, q in enumerate(P):
+                    free = len(design.lines[i].get("knots", [()] * len(P))[j]) == 1
+                    pts["line_pt" if i == sel and j == pt else "line_free" if free else "line_pts"].append(q * [1.0, sg, 1.0])
+        for which, Q in (("top", design.top), ("bottom", design.bottom)) if "side" in kinds else ():
+            for k, (x, z) in enumerate(Q):
+                pts["side_pt" if self.vs.side_sel == (which, k) else "side_pts"].append([x, 0.0, z])
+        for k, v in curves.items():
+            self.meshes[k].copy_from(_lines(v), deep=True)
+        for k, v in pts.items():
+            self.meshes[k].copy_from(pv.PolyData(np.array(v, float)) if v else pv.PolyData(), deep=True)
+
+    def _line_target(self):
+        """Kudy povede nová čára pod kurzorem: vzorek průřezu (geometry.line_free) nebo None."""
+        tgt = self._pick_target()
+        if tgt is None or self.design is None:
+            return None
+        return line_free(self.design.lines, self.design.surface_col(tgt["p"])[0])
+
+    def _show_new_line(self, col):
+        C = [] if col is None else self.design.half_grid(np.linspace(*self.design.ring_range, 90))[:, col]
+        self.meshes["line_new"].copy_from(_lines([C, C * [1.0, -1.0, 1.0]] if len(C) else []), deep=True)
+        self.line_actors["line_new"].SetVisibility(len(C) > 0)
+
+    def _seen(self, P):
+        """Jsou místa P vidět, nebo je zakrývá bližší část karoserie?"""
+        if not self.visible.get("body", True):
+            return np.ones(len(P), bool)
+        cam = self.plotter.renderer.GetActiveCamera()
+        eye, out = np.array(cam.GetPosition()), []
+        for p in np.atleast_2d(P):
+            a = p - 1e4 * np.array(cam.GetDirectionOfProjection()) if cam.GetParallelProjection() else eye
+            hit = self._first_hit(a, p)
+            out.append(hit is None or np.linalg.norm(hit - a) > np.linalg.norm(p - a) - 4.0)
+        return np.array(out, bool)
+
+    def _curves(self):
+        """Křivky, které jdou tahat za body: [(druh, čára nebo "top" / "bottom", bok ±1, křivka (n, 3), body (m, 3))]."""
+        d, out = self.design, []
+        for kind in self._curve_kinds():
+            if kind == "line":
+                out += [("line", i, sg, C * [1.0, sg, 1.0], P * [1.0, sg, 1.0])
+                        for i, (C, P) in enumerate(d.line_curves()) for sg in (1.0, -1.0)]
+            else:
+                xs, zt, zb = d.side_samples(200)
+                out += [("side", which, 1.0, np.column_stack([xs, 0.0 * xs, z]), np.insert(Q, 1, 0.0, axis=1))
+                        for which, z, Q in (("top", zt, d.top), ("bottom", zb, d.bottom))]
+        return out
+
+    def _pick_curve(self):
+        """Podélná čára nebo boční obrys pod kurzorem: (druh, která, bod nebo None, bok ±1, místo ve 3D) nebo None.
+        Přednost mají body. Co zakrývá karoserie, jde vybrat jen přesně za bod, a když je průhledná."""
+        m, found = np.array(self._event_pos(), float), []
+        for kind, which, sg, C, P in self._curves():
+            dist = np.hypot(*(self._to_display(P)[0] - m).T)
+            found += [(0, dist[j], (kind, which, int(j), sg, P[j])) for j in np.nonzero(dist < 11.0)[0]]
+            xy = self._to_display(C)[0]
+            V = np.diff(xy, axis=0)
+            t = np.clip(((m - xy[:-1]) * V).sum(1) / np.maximum((V * V).sum(1), 1e-9), 0.0, 1.0)
+            dist = np.hypot(*(xy[:-1] + t[:, None] * V - m).T)
+            k = int(np.argmin(dist))
+            if dist[k] < 7.0:
+                found.append((1, dist[k], (kind, which, None, sg, C[k] + t[k] * (C[k + 1] - C[k]))))
+        found = sorted(found, key=lambda f: f[:2])[:8]
+        seen = self._seen(np.array([f[2][-1] for f in found])) if found else ()
+        for ok in (True, False):
+            for (curve, dist, hit), visible in zip(found, seen):
+                if visible if ok else not (curve or self.opaque or dist > 6.0):
+                    return hit
+        return None
+
     def _update_wire(self, design):
-        G = design.body_grid(np.linspace(*design.ring_range, 60))
-        R = G.shape[1]
+        G, G2 = (design.body_grid(np.linspace(*design.ring_range, n)) for n in (60, 200))
+        R = G2.shape[1]                             # u podběhů má každá síť jiný počet bodů v prstenci
         cols = np.unique(np.r_[np.arange(0, R, 6), R // 2])
-        G2 = design.body_grid(np.linspace(*design.ring_range, 200))
         lines = [np.vstack([g, g[:1]]) for g in G] + [G2[:, c] for c in cols]
         self.meshes["wire"].copy_from(_lines(lines), deep=True)
 
@@ -652,11 +915,10 @@ class Viewport3D(QWidget):
 
     @staticmethod
     def _cut_signature(design):
-        """Na čem kromě karoserie závisí řez: kanály, poloha dílů a vzduchová clona."""
+        """Na čem kromě karoserie závisí řez: kanály, poloha dílů, vzduchová clona a vyhlazená hrdla."""
         import json
-        d = design.data
-        return json.dumps([d.get("channels"), d.get("layout"), experiments.data_of(d.get("experiments"))["curtain"]],
-                          sort_keys=True, default=str)
+        d, x = design.data, experiments.data_of(design.data.get("experiments"))
+        return json.dumps([d.get("channels"), d.get("layout"), x["curtain"], x["cowl"]], sort_keys=True, default=str)
 
     def _start_cut(self):
         design = getattr(self, "_cut_design", None)
@@ -680,7 +942,7 @@ class Viewport3D(QWidget):
                 if exp:
                     rows = [(experiments.row_mesh(design, r), np.array([v.O for v in r.vanes]).reshape(-1, 3),
                              np.array([v.n for v in r.vanes]).reshape(-1, 3)) for r in design.vg_rows]
-                    tubes = design.tubes
+                    tubes, _cowls = design.tubes, design.cowls         # spočítat obojí, než se panel zeptá
                     if gen != self._cut_gen:
                         return
                     self._vanesDone.emit((gen, rows))
@@ -861,11 +1123,16 @@ class Viewport3D(QWidget):
         self._apply_visibility()
 
     def set_pick_mode(self, what):
-        """Klik ve 3D určí bod vstupu ("a") nebo výstupu ("b") kanálu, u "vg" místo řady vířičů; None = konec výběru."""
+        """Klik ve 3D určí bod vstupu ("a") nebo výstupu ("b") kanálu, u "vg" místo řady vířičů, u "line" kudy povede
+        podélná čára; None = konec výběru."""
         self.pick = what
         self.meshes.get("pick_hover", pv.PolyData()).copy_from(pv.PolyData(), deep=True)
         if self.vane_actors:
             self._row_line(None)
+        if self.line_actors:
+            self._show_new_line(None)
+        self.line_btn.setText("Zrušit" if what == "line" else "Podélná čára")
+        self.line_btn.setIcon(icon("plus", K["guide"], 14) if what != "line" else QIcon())
         self._install_style()
         self._apply_visibility()
         self.plotter.render()
@@ -878,14 +1145,8 @@ class Viewport3D(QWidget):
             k = int(np.argmin(dist))
             if dist[k] < 16:
                 return {"kind": "port", "key": self._port_keys[k], "p": self._port_pts[k].copy()}
-        if self._body_tri is not None and self._body_tri.n_points:
+        if self._make_tree():
             from vtkmodules.vtkCommonCore import vtkIdList, vtkPoints
-            from vtkmodules.vtkCommonDataModel import vtkCellLocator
-            if getattr(self, "_body_tree", None) is None:
-                loc = vtkCellLocator()
-                loc.SetDataSet(self._body_tri)
-                loc.BuildLocator()
-                self._body_tree = loc
             o, dvec = self._ray()
             hits, ids = vtkPoints(), vtkIdList()
             self._body_tree.IntersectWithLine(o, o + dvec, 0.0, hits, ids)
@@ -898,6 +1159,29 @@ class Viewport3D(QWidget):
                     return {"kind": "point", "p": snapped, "snap": True}
                 return {"kind": "point", "p": P}
         return None
+
+    def _make_tree(self):
+        """Vyhledávání průsečíků paprsku s karoserií; False = karoserie ještě není."""
+        if self._body_tri is None or not self._body_tri.n_points:
+            return False
+        if getattr(self, "_body_tree", None) is None:
+            from vtkmodules.vtkCommonDataModel import vtkCellLocator
+            loc = vtkCellLocator()
+            loc.SetDataSet(self._body_tri)
+            loc.BuildLocator()
+            self._body_tree = loc
+        return True
+
+    def _first_hit(self, a, b):
+        """Kde úsečka z a do b (a kousek za b) poprvé protne karoserii, nebo None."""
+        if not self._make_tree():
+            return None
+        from vtkmodules.vtkCommonCore import vtkIdList, vtkPoints
+        a, b = np.asarray(a, float), np.asarray(b, float)
+        hits = vtkPoints()
+        self._body_tree.IntersectWithLine(a, b + 5.0 * (b - a) / max(np.linalg.norm(b - a), 1e-9), 0.0, hits, vtkIdList())
+        pts = np.array([hits.GetPoint(i) for i in range(hits.GetNumberOfPoints())]).reshape(-1, 3)
+        return pts[int(np.argmin(np.linalg.norm(pts - a, axis=1)))] if len(pts) else None
 
     def _snap_center(self, P, cell):
         """Bod blízko osy auta (do 14 px na obrazovce) se přichytí na povrch v rovině y = 0."""
@@ -1093,6 +1377,15 @@ class Viewport3D(QWidget):
             self.chan_actors["pick_hover"].SetVisibility(self.pick in ("a", "b"))
         for a in self.grid_actors:
             a.SetVisibility(self.edit_mode and not self.render_mode)
+        lines, kinds = self._line_stage(), self._curve_kinds()
+        if self.line_actors:
+            for k in ("line_pts", "line_free", "line_pt", "side_pts", "side_pt"):
+                self.line_actors[k].SetVisibility(k[:4] in kinds)
+            self.line_actors["line_new"].SetVisibility(lines and self.pick == "line")
+        if self.line_btn.isHidden() == lines:
+            self.line_btn.setVisible(lines)
+            self._place_corner()
+        self._update_poke()
         self._update_gizmo()
         self._update_rot_gizmo()
         self._update_marks()
@@ -1131,9 +1424,12 @@ class Viewport3D(QWidget):
         self.plotter.render()
 
     def _install_style(self):
-        """Vlastní obsluha myši při úpravě sítě, výběru bodů kanálu a v kroku Experimenty, jinak původní styl."""
+        """Vlastní obsluha myši při úpravě sítě, výběru bodů kanálu, v kroku Experimenty a kde jdou tahat body obrysu
+        a podélných čar, jinak původní styl."""
         iren = self.plotter.iren.interactor
-        if self.edit_mode or self.pick is not None or self.rotate_mode or self._exp_stage():
+        if self.pick is not None or not (self.edit_mode or self._curve_kinds()):
+            self.plotter.interactor.setCursor(Qt.ArrowCursor)
+        if self.edit_mode or self.pick is not None or self.rotate_mode or self._exp_stage() or self._curve_kinds():
             from vtkmodules.vtkInteractionStyle import vtkInteractorStyleTrackballCamera
             if self._edit_style is None:
                 st = vtkInteractorStyleTrackballCamera()
@@ -1160,6 +1456,10 @@ class Viewport3D(QWidget):
         if self._exp_stage() and self.pick is None and obj.GetInteractor().GetKeySym() in ("Delete", "BackSpace"):
             self.rowDelete.emit()
             return
+        if (self._curve_kinds() and (self.vs.line is not None or self.vs.side_sel)
+                and obj.GetInteractor().GetKeySym() in ("Delete", "BackSpace")):
+            self.pointDelete.emit()
+            return
         obj.OnKeyPress()
 
     def _update_edit_grid(self):
@@ -1177,37 +1477,65 @@ class Viewport3D(QWidget):
         self._cand = cand
         self.meshes["verts"].copy_from(pv.PolyData(cand), deep=True)
 
-    def _sel_point(self):
-        """Světová poloha vybraného řídicího bodu průřezu (pro šipky) nebo None."""
-        d, vs = self.design, self.vs
-        if d is None or vs is None or vs.sec_pt is None or not len(d.st_u):
+    def _handle(self, d=None):
+        """Vybraný bod, kterým jde hýbat: (co, místo na karoserii, poloha v datech, osy) nebo None. Co = ("line", čára,
+        bod), ("side", křivka obrysu, bod), při úpravě sítě i ("sec", průřez, bod). Poloha v datech je na pravém boku:
+        u čáry bez podběhů, u průřezu bez čar."""
+        d, vs, kinds = d or self.design, self.vs, self._curve_kinds()
+        if d is None or vs is None or self.render_mode or self.pick is not None:
             return None
-        i = min(vs.station, len(d.st_u) - 1)
-        ctrl = d.station_controls(i)
-        j = vs.sec_pt
-        if j >= len(ctrl) or j in (0, len(ctrl) - 1):
-            return None
-        y, z = ctrl[j]
-        return np.array([float(d.ring_x(d.station_x(i), z)), self._sgn * y, z]), i, j
+        side = np.array([1.0, self._sgn, 1.0])
+        if "line" in kinds and vs.line is not None:
+            i, j = vs.line, vs.line_pt
+            if i >= len(d.lines) or j is None or j >= len(d.lines[i]["knots"]):
+                return None
+            inner = 0 < j < len(d.lines[i]["knots"]) - 1
+            return ("line", i, j), d.line_curves()[i][1][j] * side, d.line_place(i, j), (0, 1, 2) if inner else (1, 2)
+        if "side" in kinds and vs.side_sel:
+            curve, k = vs.side_sel
+            pts = d.top if curve == "top" else d.bottom
+            if k >= len(pts):
+                return None
+            P = np.array([pts[k][0], 0.0, pts[k][1]])
+            return ("side", curve, k), P, P, (0,) if glued_at(d, self.ctrl.platform, curve, P[0]) else (0, 2)
+        if self.edit_mode and vs.sec_pt is not None and len(d.st_u):
+            i, j = min(vs.station, len(d.st_u) - 1), vs.sec_pt
+            if 0 < j < len(d.stations[i]["pts"]) - 1:
+                x, (y, z), Q = d.station_x(i), d.station_controls(i, lines=True)[j], d.station_controls(i)[j]
+                return (("sec", i, j), np.array([float(d.ring_x(x, z)), y, z]) * side, np.array([x, *Q]),
+                        (1, 2) if is_end(d.stations[i]) else (0, 1, 2))
+        return None
 
     def _update_gizmo(self):
+        """Šipky X/Y/Z u vybraného bodu. Bod vybraný jinde než ve 3D je má na boku, který je blíž ke kameře."""
         if not self.gizmo_actors:
             return
-        sp = self._sel_point() if (self.edit_mode and not self.render_mode) else None
+        cam = self.plotter.renderer.GetActiveCamera()
+        g = self._handle()
+        if g is not None and g[0] != self._sgn_of and self._drag is None:
+            self._sgn, self._sgn_of = 1.0 if cam.GetPosition()[1] >= 0 else -1.0, g[0]
+            g = self._handle()
+        if self._gizmo is None or g is None or g[0] != self._gizmo[0]:
+            self._axis_hover = None
+        self._gizmo = g
         if getattr(self, "_overlay", None) is not None:
-            self._overlay.SetActiveCamera(self.plotter.renderer.GetActiveCamera())
-        for ax, (a, pd) in self.gizmo_actors.items():
-            show = sp is not None
-            if show:
-                P = sp[0]
-                d = np.zeros(3)
-                d[ax] = 1.0
-                if ax == 1:
-                    d[1] = self._sgn
-                pd.copy_from(pv.Arrow(start=P, direction=d, scale=self._gizmo_len(P), tip_length=0.3,
-                                      tip_radius=0.12, shaft_radius=0.04), deep=True)
-                pd.Modified()
-            a.SetVisibility(show)
+            self._overlay.SetActiveCamera(cam)
+        for ax, a in self.gizmo_actors.items():
+            a.SetVisibility(g is not None and ax in g[3])
+            a.GetProperty().SetColor(pv.Color(K["amber"] if ax == self._axis_hover else AXIS_COLORS[ax]).float_rgb)
+        self._place_gizmo()
+        if self.edit_mode and g is not None and self._drag is not None and self._drag[0] == "point":
+            self.meshes["hover"].copy_from(pv.PolyData(np.array([g[1]])), deep=True)
+
+    def _place_gizmo(self, *_):
+        """Šipky k bodu a na velikost, která je na obrazovce pořád stejná (volá se před každým vykreslením)."""
+        if self._gizmo is None:
+            return
+        P = self._gizmo[1]
+        for ax, a in self.gizmo_actors.items():
+            a.SetPosition(*P)
+            a.SetScale(self._gizmo_len(P))
+            a.SetOrientation(0.0, 0.0, 180.0 if ax == 1 and self._sgn < 0 else 0.0)
 
     def _gizmo_len(self, P):
         cam = self.plotter.renderer.GetActiveCamera()
@@ -1243,24 +1571,22 @@ class Viewport3D(QWidget):
         k = near[np.argmin(depth[near] + dist[near] * 1e-4)]
         return self._cand[k]
 
-    def _pick_axis(self):
-        """Šipka pod kurzorem (vzdálenost kurzoru od úsečky šipky na obrazovce)."""
-        sp = self._sel_point()
-        if sp is None:
+    def _pick_axis(self, point=False):
+        """Šipka pod kurzorem (vzdálenost kurzoru od úsečky šipky na obrazovce). point: pod kurzorem je i bod křivky –
+        šipka má před ním přednost jen za hrot."""
+        if self._gizmo is None:
             return None
-        P = sp[0]
-        ex, ey = self._event_pos()
+        P, L, m = self._gizmo[1], self._gizmo_len(self._gizmo[1]), np.array(self._event_pos(), float)
         best, bd = None, 9.0
-        for ax in range(3):
-            d = np.zeros(3)
-            d[ax] = self._sgn if ax == 1 else 1.0
-            gl = self._gizmo_len(P)
-            a2, _ = self._to_display(np.array([P + d * gl * 0.15, P + d * gl]))
-            p0, p1 = a2
+        for ax in self._gizmo[3]:
+            e = np.eye(3)[ax] * (self._sgn if ax == 1 else 1.0)
+            p0, p1 = self._to_display(np.array([P + 0.15 * L * e, P + L * e]))[0]
             v = p1 - p0
-            t = np.clip(np.dot(np.array([ex, ey]) - p0, v) / max(np.dot(v, v), 1e-9), 0, 1)
-            dist = np.linalg.norm(p0 + t * v - np.array([ex, ey]))
-            if dist < bd:
+            if np.hypot(*v) < 12.0:                      # šipka míří do kamery, táhnout po ní nejde
+                continue
+            t = np.clip(np.dot(m - p0, v) / np.dot(v, v), 0, 1)
+            dist = np.linalg.norm(p0 + t * v - m)
+            if dist < bd and not (point and t < 0.6):
                 best, bd = ax, dist
         return best
 
@@ -1282,6 +1608,7 @@ class Viewport3D(QWidget):
                 obj.OnLeftButtonDown()
                 return
             self.picked.emit(tgt)
+            self._turn(1.0 if tgt["p"][1] >= 0 else -1.0)
             return
         if self.rotate_mode and self.ctrl is not None:
             ring = self._pick_ring()
@@ -1297,24 +1624,38 @@ class Viewport3D(QWidget):
                 self._drag = ("row", i, None, self._event_pos())
                 self.rowPicked.emit(i)
                 return
-        if not self.edit_mode or self.ctrl is None:
+        if self.ctrl is None:
             obj.OnLeftButtonDown()
             return
-        ax = self._pick_axis()
+        twice = bool(obj.GetInteractor().GetRepeatCount())
+        kind, which, j, sg, P = self._pick_curve() or (None,) * 5
+        if twice and kind is not None and j is None:               # dvojklik mezi body: nový bod
+            at = P[0] if kind == "side" else self.design.u_of(self.design.ring_of(P[0], P[2]))
+            self.pointAdded.emit(kind, which, float(at))
+            self._turn(sg)
+            return
+        ax = self._pick_axis(point=j is not None)
         if ax is not None:
-            self._start_axis_drag(ax)
+            self._grab(ax)
             return
-        v = self._pick_vertex()
-        if v is None:
-            obj.OnLeftButtonDown()
+        if kind is not None and (kind == "line" or j is not None):
+            self.vs.set(**({"line": which, "line_pt": j} if kind == "line" else {"side_sel": (which, j)}))
+            self._turn(sg)
+            if j is not None:
+                self._grab()
             return
-        self._start_drag(v)
+        v = self._pick_vertex() if self.edit_mode else None
+        if v is not None:
+            self._start_drag(v)
+            return
+        if twice and self._curve_kinds() and self._pick_target() is not None:
+            self.ctrl.notice.emit("Dvojklik přidá bod na bočním obrysu%s." % (
+                "" if self.vs.stage == "side" else " nebo na podélné čáře. Novou čáru přidá tlačítko vlevo dole"))
+        obj.OnLeftButtonDown()
 
     def _on_move(self, obj, ev):
         if self._drag is not None:
-            if self._drag[0] == "axis":
-                self._axis_drag_to()
-            elif self._drag[0] == "rot":
+            if self._drag[0] == "rot":
                 self._rot_drag_to(bool(obj.GetInteractor().GetShiftKey()))
             elif self._drag[0] == "row":               # řada se přesune až po puštění, při tažení se kreslí jen čára
                 rows = experiments.data_of(self.design.data.get("experiments"))["vg"]
@@ -1325,7 +1666,7 @@ class Viewport3D(QWidget):
                 self._drag = ("row", i, r, p0)
                 self._row_line(r)
             else:
-                self._drag_to()
+                self._drag_point()
             return
         obj.OnMouseMove()
         if self.rotate_mode:
@@ -1337,6 +1678,10 @@ class Viewport3D(QWidget):
         if self.pick == "vg":
             self._row_line(self._row_target())
             return
+        if self.pick == "line":
+            self._show_new_line(self._line_target())
+            self.plotter.render()
+            return
         if self.pick is not None:
             tgt = self._pick_target()
             self.meshes["pick_hover"].copy_from(pv.PolyData(np.array([tgt["p"]])) if tgt else pv.PolyData(), deep=True)
@@ -1344,8 +1689,18 @@ class Viewport3D(QWidget):
                 pv.Color(K["acc"] if (tgt and tgt.get("snap")) else K["amber"]).float_rgb)
             self.plotter.render()
             return
+        if obj.GetState() or not (self._curve_kinds() or self.edit_mode):        # kamera se právě otáčí nebo posouvá
+            return
+        hit = self._pick_curve()
+        ax = self._pick_axis(point=hit is not None and hit[2] is not None)
+        if ax != self._axis_hover:
+            self._axis_hover = ax
+            self._update_gizmo()
+            self.plotter.render()
+        hot = hit is not None or ax is not None
+        self.plotter.interactor.setCursor(Qt.PointingHandCursor if hot else Qt.ArrowCursor)
         if self.edit_mode:
-            v = self._pick_vertex()
+            v = None if hot else self._pick_vertex()
             self.meshes["hover"].copy_from(pv.PolyData(np.array([v])) if v is not None else pv.PolyData(), deep=True)
             self.plotter.render()
 
@@ -1365,18 +1720,16 @@ class Viewport3D(QWidget):
         obj.OnLeftButtonUp()
 
     def _start_drag(self, v):
-        from .editor2d import INNER_U
-        from .geometry import fit_controls, insert_point
+        """Tažení vrcholu sítě v: bod nejbližšího průřezu, a když tam žádný není, vznikne nový bod i průřez."""
         ctrl = self.ctrl
         d = ctrl.design()
         x, y, z = map(float, v)
         s = d.ring_of(x, z)                              # u šikmého konce jsou průřezy natočené
-        self._drag_n += 1
-        key = "mesh%d" % self._drag_n
+        key = "point%d" % (self._drag_n + 1)             # stejný krok zpět jako tažení, které začne na konci
         n = len(d.st_u)
         i = int(np.argmin([abs(d.station_x(k) - s) for k in range(n)])) if n else -1
         if i < 0 or abs(d.station_x(i) - s) > 1.5:
-            obj = fit_controls(d.profiles([s])[0], d.creases)
+            obj = fit_controls(d.profiles([s], lines=False)[0], d.creases)
             obj["u"] = round(float(np.clip(d.u_of(s), INNER_U, 1.0 - INNER_U)), 4)
             box = {}
 
@@ -1388,7 +1741,7 @@ class Viewport3D(QWidget):
             ctrl.edit("sections", add, key=key)
             i = box["i"]
             d = ctrl.design()
-        q = np.array(d.from_world(d.station_x(i), y, z))
+        q = np.array(d.to_section(i, y, z))
         pts = np.asarray(d.stations[i]["pts"], float)
         cand = list(range(1, len(pts) - 1))
         dist = [np.linalg.norm(pts[j] - q) for j in cand]
@@ -1408,61 +1761,86 @@ class Viewport3D(QWidget):
                 data["stations"].sort(key=lambda s: s["u"])
                 insert_point(data["stations"][i], j, q)
             ctrl.edit("sections", ins, key=key)
-        self._sgn = 1.0 if y >= 0 else -1.0
-        self._drag = ("free", i, j, key, np.array([x, y, z]))
-        if self.vs is not None:
-            self.vs.set(station=i, sec_pt=j)
+        self.vs.set(station=i, sec_pt=j)
+        self._turn(1.0 if y >= 0 else -1.0)
+        self._grab()
 
-    def _drag_to(self):
-        from .editor2d import set_section_point
-        _, i, j, key, v0 = self._drag
-        o, dvec = self._ray()
-        d = self.ctrl.design()
-        xs = d.station_x(i)
-        xt, zt, xb, zb = (float(v) for v in d.ring_frame(xs))
-        plane = np.array([max(zt - zb, 0.2), 0.0, xb - xt])           # normála roviny průřezu (svislý: osa x)
-        plane /= np.linalg.norm(plane)
-        if abs(np.dot(dvec, plane)) > 0.2 * np.linalg.norm(dvec):
-            P = o + np.dot(np.array([xb, 0.0, zb]) - o, plane) / np.dot(dvec, plane) * dvec
-        else:
-            nrm = dvec / np.linalg.norm(dvec)
-            P = o + np.dot(v0 - o, nrm) / max(np.dot(dvec, nrm), 1e-9) * dvec
-        eta, zeta = d.from_world(xs, P[1], P[2])
-        self.ctrl.edit("sections", lambda data: set_section_point(data, i, j, eta, zeta), key=key)
-        y, z = d.to_world(xs, np.array([[eta, zeta]]))[0]
-        self.meshes["hover"].copy_from(pv.PolyData(np.array([[float(d.ring_x(xs, z)), self._sgn * y, z]])), deep=True)
+    def _turn(self, sgn):
+        """Vybraný bod má šipky na boku sgn – na tom, kam se ve 3D kliklo."""
+        g = self._handle(self.ctrl.design())
+        if g is not None:
+            self._sgn, self._sgn_of = sgn, g[0]
+            self._update_gizmo()
 
-    def _start_axis_drag(self, ax):
-        P, i, j = self._sel_point()
+    def _grab(self, ax=None):
+        """Začátek tažení vybraného bodu: po šipce ax, nebo volně v rovině, na kterou se kamera dívá nejvíc zpříma."""
+        what, P, base, _axes = self._handle(self.ctrl.design())
         self._drag_n += 1
-        d = np.zeros(3)
-        d[ax] = 1.0
-        a2, _ = self._to_display(np.array([P, P + d * 10.0]))
-        sdir = (a2[1] - a2[0]) / 10.0           # pixely na 1 mm podél osy
-        self._drag = ("axis", ax, i, j, P.copy(), np.array(self._event_pos(), float), sdir, "axis%d" % self._drag_n)
+        g = {"what": what, "base": np.array(base, float), "ax": ax, "key": "point%d" % self._drag_n, "on": False,
+             "m0": np.array(self._event_pos(), float)}
+        if ax is None:
+            g["P"], g["n"] = P, self._free_normal(what)
+            g["Q"] = self._on_plane(P, g["n"])
+        else:
+            p0, p1 = self._to_display(np.array([P, P + 10.0 * np.eye(3)[ax]]))[0]
+            g["dir"] = (p1 - p0) / 10.0                  # pixely na 1 mm podél osy
+        self._drag = ("point", g)
 
-    def _axis_drag_to(self):
-        from .editor2d import set_section_point, set_station_u
-        _, ax, i, j, P0, m0, sdir, key = self._drag
-        m = np.array(self._event_pos(), float)
-        nn = float(np.dot(sdir, sdir))
-        if nn < 1e-6:
+    def _free_normal(self, what):
+        """Normála roviny, ve které se bod táhne bez šipky. Bod průřezu zůstává v rovině průřezu a boční obrys v rovině
+        souměrnosti, dokud na ni je aspoň trochu vidět."""
+        v = self._ray()[1]
+        v = v / np.linalg.norm(v)
+        own = None
+        if what[0] == "side":
+            own = np.array([0.0, 1.0, 0.0])
+        elif what[0] == "sec":
+            d = self.ctrl.design()
+            xt, zt, xb, zb = (float(q) for q in d.ring_frame(d.station_x(what[1])))
+            own = np.array([max(zt - zb, 0.2), 0.0, xb - xt])          # svislý průřez: osa x
+            own /= np.linalg.norm(own)
+        if own is not None and abs(np.dot(v, own)) > 0.2:
+            return own
+        return v if what[0] == "sec" else np.eye(3)[int(np.argmax(np.abs(v) * [0.7, 1.0, 1.0]))]
+
+    def _on_plane(self, P, n):
+        """Kde paprsek kurzoru protne rovinu, která prochází bodem P a má normálu n."""
+        o, v = self._ray()
+        v = v / np.linalg.norm(v)
+        c = float(np.dot(v, n))
+        return o + np.dot(P - o, n) / (c if abs(c) > 0.05 else np.copysign(0.05, c)) * v
+
+    def _drag_point(self):
+        """Bod se posune o tolik, o kolik kurzor od začátku tažení (_grab) – v rovině, nebo podél šipky."""
+        g, m = self._drag[1], np.array(self._event_pos(), float)
+        if not g["on"] and np.hypot(*(m - g["m0"])) < 4:               # jen klik, ne tažení
             return
-        delta = float(np.dot(m - m0, sdir) / nn)
-        P = P0.copy()
-        P[ax] += delta
-        d = self.ctrl.design()
-        if ax == 0:
-            u = float(np.clip(d.u_of(P[0]), 0.0, 1.0))
-            box = {}
-            self.ctrl.edit("sections", lambda data: box.__setitem__("i", set_station_u(data, i, u)), key=key)
-            ni = box.get("i", i)
-            if ni != i:
-                self._drag = ("axis", ax, ni, j, P0, m0, sdir, key)
-                self.vs.set(station=ni)
-            return
-        eta, zeta = d.from_world(d.station_x(i), P[1], P[2])
-        self.ctrl.edit("sections", lambda data: set_section_point(data, i, j, eta, zeta), key=key)
+        g["on"] = True
+        if g["ax"] is None:
+            D = self._on_plane(g["P"], g["n"]) - g["Q"]
+        else:
+            D = np.zeros(3)
+            D[g["ax"]] = np.dot(m - g["m0"], g["dir"]) / max(np.dot(g["dir"], g["dir"]), 1e-9)
+        D[1] *= self._sgn
+        self._put(g, g["base"] + D)
+
+    def _put(self, g, P):
+        """Taženému bodu dá polohu P (na pravém boku auta)."""
+        (kind, i, j), key = g["what"], g["key"]
+        if kind == "line":
+            put_line_point(self.ctrl, i, j, P, key, along=g["ax"] == 0)
+        elif kind == "side":
+            put_side_point(self.ctrl, i, j, float(P[0]), float(P[2]), key)
+        elif g["ax"] == 0:                                             # celý průřez po délce, může předběhnout jiný
+            box, u = {}, float(np.clip(self.ctrl.design().u_of(P[0]), 0.0, 1.0))
+            self.ctrl.edit("sections", lambda data: box.update(i=set_station_u(data, i, u)), key=key)
+            if box["i"] != i:
+                g["what"] = self._sgn_of = (kind, box["i"], j)
+                self.vs.set(station=box["i"])
+        else:
+            d = self.ctrl.design()
+            eta, zeta = d.from_world(d.station_x(i), max(P[1], 0.0), P[2])
+            self.ctrl.edit("sections", lambda data: set_section_point(data, i, j, eta, zeta), key=key)
 
     # ------------------------------------------------------------ otáčení heatboxu
     def set_rotate_mode(self, on):

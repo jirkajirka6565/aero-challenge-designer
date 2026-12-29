@@ -81,7 +81,7 @@ MESSAGES = (("objemova sit selhala", "objemová síť selhala"), ("viz vypis vys
             ("bez prvni rychlosti nejde pokracovat", "bez první rychlosti nejde pokračovat"),
             ("tato rychlost nema platny vysledek", "tato rychlost nemá platný výsledek"),
             ("numerika pro spatne bunky se nezapnula", "numerika pro špatné buňky se nezapnula"),
-            ("prvni potiz", "první potíž"),
+            ("prvni potiz", "první potíž"), ("bez vysledku zustaly rychlosti", "bez výsledku zůstaly rychlosti"),
             ("casovy limit", "časový limit"), ("zastaveno uzivatelem", "zastaveno uživatelem"),
             ("geometrie nejde rozbalit (plny disk?)", "geometrie nejde rozbalit (plný disk?)"),
             ("preruseno", "přerušeno"), (">> CHYBA: ", ""), (">> POZOR: ", ""))
@@ -98,19 +98,20 @@ def message_text(msg, speeds=0):
         return "" if int(m.group(1)) >= speeds else "ustálené rychlosti: %s z %d" % (m.group(1), speeds)
     for a, b in MESSAGES:
         msg = (msg or "").replace(a, b)
-    return msg
+    return re.sub(r"\bv\d+(?:p\d+)?(?: v\d+(?:p\d+)?)*\b(?=:|$)", lambda m: "%s m/s" % cb.and_list(
+        [v[1:].replace("p", ",") for v in m.group(0).split()]), msg)
 
 
 def phase_text(phase):
-    """Fáze výpočtu z logu ("Pripad v35 (v = 35 m/s, …)") česky: "35 m/s"."""
-    m = re.search(r"v = ([\d.]+) m/s", phase or "")
-    return "%s m/s" % m.group(1).replace(".", ",") if m else ""
+    """Fáze výpočtu z logu ("Pripad v35 (v = 35 m/s, …)") česky: "35 m/s", dvě rychlosti zároveň "45 + 25 m/s"."""
+    v = re.findall(r"v = ([\d.]+) m/s", phase or "")
+    return "%s m/s" % " + ".join(v).replace(".", ",") if v else ""
 
 
 def item_state(batch, slug_):
     """Stav auta z posledního známého stavu dávky: {stage, node, nodes (všechny uzly výpočtu), on (jméno uzlu, u víc
-    uzlů jejich počet), iter, phase, message, wait (na co výpočet čeká), start, end, bad, dead}. dead = uzel, který auto
-    počítal, už neběží."""
+    uzlů jejich počet), iter, phase, parts (další rychlosti běží zároveň, iter má ta pomalejší), message, wait (na co
+    výpočet čeká), start, end, bad, dead}. dead = uzel, který auto počítal, už neběží."""
     ls = batch.get("last_status") or {}
     s = (ls.get("items") or {}).get(slug_) or {}
     st = s.get("state") if isinstance(s.get("state"), dict) else {}
@@ -123,6 +124,7 @@ def item_state(batch, slug_):
     many = "%d %s" % (len(nodes), "uzly" if len(nodes) < 5 else "uzlů")
     return {"stage": st.get("stage"), "node": node, "nodes": nodes, "on": many if len(nodes) > 1 else node,
             "iter": s.get("iter") or "", "phase": phase_text(s.get("phase")), "message": msg, "wait": wait,
+            "parts": (s.get("phase") or "").startswith("cast"),
             "start": st.get("start"), "end": st.get("end"), "bad": cb.diverged_item(s),
             "claimed": bool(s.get("claimed")),
             "dead": bool(node) and (ls.get("alive") or {}).get(node) is False}
@@ -159,13 +161,14 @@ def progress(batch, slug_):
     speeds = cc.speed_order(spec.get("speeds") or cc.merged_setup(batch.get("setup"))["speeds"])
     iters, st, now = spec.get("iter") or cbt.ITER, item_state(batch, slug_), time.time()
     nodes = st["nodes"]
-    if st["stage"] == "meshing" and not batch.get("test"):   # síť dělá jeden uzel, výpočet dostane celou jeho skupinu
+    if not nodes or st["stage"] == "meshing":                # síť dělá jeden uzel, výpočet dostane celou jeho skupinu
         big = next((i.get("n_nodes") or 1 for i in batch["items"] if i["slug"] == slug_), 1) > 1
         if big or batch.get("every"):
-            nodes = next((g for g in batch.get("groups") or [] if g[0] == st["node"]), nodes)
+            groups = batch.get("groups") or []
+            nodes = next((g for g in groups if g[0] == st["node"]), nodes or max(groups, key=len, default=[]))
     cells = next((i.get("cells") for i in batch["items"] if i["slug"] == slug_), None)
     e = cbt.estimate(dict(batch.get("setup") or {}, speeds=speeds), cbt.item_mesh(batch, slug_), iters,
-                     max(len(nodes), 1), cells)
+                     max(len(nodes), 1), cells, cbt.split_from(batch))
     out = {"part": None, "left": None, "hours": e["hours"]}
     if st["stage"] not in ("meshing", "solving") or not st["start"]:
         return out
@@ -174,12 +177,18 @@ def progress(batch, slug_):
     if st["stage"] == "meshing":
         left = max(e["mesh_h"] - spent, 0.1 * e["mesh_h"]) + e["solve_h"]
     else:
-        first, nxt = iters["first"]["max"], iters["next"]["max"]
-        k = next((i for i, v in enumerate(speeds) if phase_text("v = %g m/s" % v) == st["phase"]), 0)
+        first, nxt, later = iters["first"]["max"], iters["next"]["max"], len(speeds) - 1
+        k = 1 if st["parts"] else next(
+            (i for i, v in enumerate(speeds) if phase_text("v = %g m/s" % v) == st["phase"]), 0)
         it = int(st["iter"] or 0)
         if it > (nxt if k else first):                      # poslední vypsaná iterace je ještě z předchozí rychlosti
             it = 0
-        out["part"] = min(((first + nxt * (k - 1) if k else 0) + it) / float(first + nxt * (len(speeds) - 1)), 1.0)
+        if k:                                               # zároveň: každá polovina uzlů má jen část rychlostí
+            it = e["first_h"] + (e["solve_h"] - e["first_h"]) * min(
+                (nxt * (k - 1) + it) / float(nxt * (max(later - 1, 1) if st["parts"] else later)), 1.0)
+        else:
+            it = e["first_h"] * it / first
+        out["part"] = it / e["solve_h"]
         done = (e["mesh_h"] + out["part"] * e["solve_h"]) / e["hours"]
         left = spent * (1.0 - done) / done
     out["left"] = max(left - max(now - seen, 0.0) / 3600.0, 0.0)
@@ -260,8 +269,6 @@ def run_text(run, dec=1):
     if stage == "solving":
         it = ("iterace %s" if len(st["nodes"]) < 2 else "it. %s") % st["iter"] if st["iter"] else ""
         return " · ".join(t for t in (st["phase"], it, st["on"]) if t), "run"
-    if stage == "nodes":
-        return "zkouší víc uzlů", "run"
     if stage == "packing":
         return "balí výsledky", "run"
     if stage == "done":
@@ -365,14 +372,22 @@ def unsettled_text(row):
 FINE = {cc.VG_ZONE: "vířiče", cc.CURTAIN_ZONE: "vzduchové clony"}
 
 
-def fine_text(summ):
-    """Vířiče a clony, které se při síťování ztratily nebo zmenšily: věty pro uživatele."""
+def fine_name(zone, info):
+    """Jméno drobné části auta do věty: vířiče, vzduchové clony, stěny kanálu K1."""
+    names = {"wall_" + cb.slug(c["name"]): c["name"] for c in (info or {}).get("channels") or []}
+    return FINE.get(zone) or "stěny kanálu %s" % names.get(zone, zone[5:])
+
+
+def fine_text(summ, info=None):
+    """Vířiče, clony a úzké kanály, které se při síťování ztratily nebo zmenšily: věty pro uživatele."""
     out = []
     for zone, share in (summ.get("fine_parts") or {}).items():
+        name = fine_name(zone, info)
         if share < 0.5:
-            out.append("%s se v síti ztratily, výsledek platí pro auto bez nich" % FINE[zone])
+            out.append("%s se v síti %s ztratily, výsledek platí pro auto bez nich"
+                       % (name, "z větší části" if share > 0.1 else "úplně"))
         elif share < 0.85:
-            out.append("%s mají v síti jen %.0f %% své plochy" % (FINE[zone], 100 * share))
+            out.append("%s mají v síti jen %.0f %% své plochy" % (name, 100 * share))
     return out
 
 
@@ -410,7 +425,7 @@ def car_metrics(item):
         warn.append("objem vzduchu v síti nesedí s geometrií (%+.0f %% objemu auta)" % (100 * ex))
     if summ.get("deleted_cell_zones"):
         warn.append("síť má smazané špatné buňky")
-    warn += fine_text(summ)
+    warn += fine_text(summ, info)
     for r in good:
         yp = ((r["case"].get("yplus") or {}).get("hotend") or {}).get("avg")
         if yp is not None and yp > 2.0 and r["heat"]:
@@ -447,13 +462,13 @@ def mixed(ents):
         why.append("na různých sítích (%s)" % ", ".join(sorted(mesh, key=order.index)).lower())
     elif len({cbt.recipe_of(e["batch"]) for e in ents}) > 1:
         why.append("na různě velkých sítích (některé před jejich změnou)")
-    if len({setup(e, "turb", "tu") for e in ents}) > 1:
+    if len({setup(e, "turb", "tu") + (bool((e["item"]["info"] or {}).get("curvature")),) for e in ents}) > 1:
         why.append("s jiným modelem turbulence")
     zoom = {}                                    # stejná karoserie: jemnější místa sítě u vířičů a clon
     for i in (e["item"]["info"] or {} for e in ents):
         zoom.setdefault(i.get("body"), set()).add(json.dumps(i.get("zoom")))
     if any(len(z) > 1 for body, z in zoom.items() if body):
-        why.append("s jinak jemnou sítí u vířičů nebo clony (stejnou mají, když se odešlou v jedné dávce)")
+        why.append("s jinak jemnou sítí u vířičů, clony nebo ústí kanálů (stejnou mají, když se odešlou v jedné dávce)")
     if len({setup(e, "gap", "x_car", "air_T", "p_atm", "hot_T", "bolt") for e in ents}) > 1:
         why.append("s jinou polohou auta, vzduchem nebo teplotou bloku")
     return "Auta se počítala %s, rozdíly mezi nimi nejsou jen v návrhu." % " a ".join(why) if why else ""
@@ -622,9 +637,20 @@ def reference_pressure(row):
     return float(b.get("ps") or 0.0)
 
 
+def wall_shear(item, case):
+    """Smykové napětí na povrchu se směrem: (body [mm], vektory [Pa], kladně po proudu), nebo None, když ho výpočet
+    neuložil (do 28. 12. 2026)."""
+    c = [surface_field(item, case, k + "-wall-shear") for k in "xyz"]
+    if any(v is None for v in c):
+        return None
+    v = np.column_stack([d for _p, d in c])
+    return c[0][0], -v if v[:, 0].sum() < 0 else v          # tření táhne auto vždycky po proudu
+
+
 def body_surface_force(item, case, zone="car_body", far=3.0):
     """Síla od proudu na díl (fx, fz, my) z exportovaného tlaku a smykového napětí na povrchu – kontrola reportů
-    Fluentu (znaménko a střed momentu). Export má jen velikost smykového napětí, směr se bere podélně po povrchu.
+    Fluentu (znaménko a střed momentu). Výsledky do 28. 12. 2026 mají jen velikost smykového napětí, směr se u nich
+    bere podélně po povrchu.
     Schované trojúhelníky vzduch neobtéká: nejbližší uzel sítě je dál než far mm, nebo leží na jiném dílu (spodek
     karoserie může být zapuštěný v desce podvozku, její obtékaná spodní plocha je pak jen kousek pod ním)."""
     import pyvista as pv
@@ -643,8 +669,10 @@ def body_surface_force(item, case, zone="car_body", far=3.0):
     cell = pv.PolyData(P, np.column_stack([np.full(len(F), 3), F]).ravel()).find_closest_cell(fld[0][used])
     ok = (d <= far) & (Z[cell] == i)[back]
     f = -(fld[1][k[ok], None] * N[ok])
-    tau = surface_field(item, case, "wall-shear")
-    if tau is not None:
+    tau, vec = surface_field(item, case, "wall-shear"), wall_shear(item, case)
+    if vec is not None:
+        f += vec[1][k[ok]] * np.linalg.norm(N[ok], axis=1)[:, None]
+    elif tau is not None:
         area = np.linalg.norm(N[ok], axis=1)
         n = N[ok] / np.maximum(area, 1e-30)[:, None]
         t = np.array([1.0, 0.0, 0.0]) - n[:, :1] * n                         # směr proudu promítnutý do povrchu

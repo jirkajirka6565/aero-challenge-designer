@@ -40,7 +40,8 @@ LABEL_ACC = {"heatbox": "heatbox", "interier": "interiér", "podvozek": "desku p
              "kola": "kolo s nápravou", "ostatni": "díl podvozku"}          # „zastavil se o …“
 LABEL_GEN = {"heatbox": "heatboxu", "interier": "interiéru", "podvozek": "desky podvozku",
              "drzaky": "držáku nápravy", "kola": "kola s nápravou", "ostatni": "dílu podvozku"}   # „zasahuje do …“
-MOVABLE = {"heatbox": (0, 1, 2), "interier": (0, 1)}     # osy pro odsunutí z kolize (interiér zůstane ve své výšce)
+MOVABLE = {"heatbox": (0, 1, 2), "interier": (0,)}       # osy pro odsunutí z kolize (interiér zůstane ve středu auta
+#                                                           a ve své výšce)
 
 
 # ------------------------------------------------------------------ pomocné mřížky

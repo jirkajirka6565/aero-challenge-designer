@@ -21,7 +21,7 @@ import numpy as np
 
 from . import car_eval as ce
 
-GRIDS = ("slit", "jet", "vg", "duct", "near", "far")   # od nejjemnější; hodnota se bere z první, která v bodě platí
+GRIDS = ("slit", "jet", "vg", "mouth", "duct", "near", "far")   # od nejjemnější; bere se první, která v bodě platí
 MIN_SUPPORT = 0.5                        # nejmenší podíl platných sousedních políček, aby hodnota platila
 KEEP = 4                                 # kolik načtených souborů si pamatovat
 _MEM, _CUTS, _LOCK = {}, {}, threading.Lock()

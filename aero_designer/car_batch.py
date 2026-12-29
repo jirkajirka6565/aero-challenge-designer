@@ -5,9 +5,10 @@ nebo čtyřech sítích). Vyhodnocují je car_test a car_study; nahrání, spuš
 
 Síť auta vzniká vždy na jednom uzlu a výpočet na něm běží, dokud se do jeho paměti vejde. Větší výpočet dostane skupinu
 uzlů a běží přes všechny najednou; kolik jich potřebuje, říká estimate, a jak se zaškrtnuté uzly rozdělí, plan. Když je
-uzlů víc než aut, počítají společně i auta, která by se vešla na jeden. Dokud dávka běží, drží worker.sh i uzly, které
-zrovna čekají (HOLD). Místo uzlu, který už není volný, se vezme jiný (cb.replace_busy), a když síť vyjde větší než
-odhad, vezme si výpočet další volný uzel sám (spare.txt).
+uzlů víc než aut, počítají společně i auta, která by se vešla na jeden. Od SPLIT_FROM uzlů počítá celá skupina jen první
+rychlost a další dvě potom běží zároveň, každá na polovině uzlů. Dokud dávka běží, drží worker.sh i uzly, které zrovna
+čekají (HOLD). Místo uzlu, který už není volný, se vezme jiný (cb.replace_busy), a když síť vyjde větší než odhad, vezme
+si výpočet další volný uzel sám (spare.txt).
 
 Na Chronosu (sdílený /home):
   ~/SKODA/_auta/<návrh>/<dávka>/     jeden návrh: geometry/system.stl.gz, case.json, mesh.py, solve.py, run_item.sh,
@@ -34,6 +35,7 @@ from . import car_cfd as cc
 from . import cfd_batch as cb
 from . import cfd_test as ct
 from . import cooling_cfd as cool
+from . import exp_cfd as xc
 from . import experiments as ex
 from .cluster import ClusterError
 from .cut import Cancelled
@@ -47,7 +49,7 @@ REMOTE_TEST = cb.REMOTE_ROOT + "/_test_auta"
 # Síť: pět sítí stejného tvaru, sousední se liší měřítkem MESH_RATIO (buňky na povrchu i v objemu, úhly zakřivení, růst
 # a první vrstva). Rozměry [mm]: povrch = nejmenší a největší buňka a úhel zakřivení; objem near / wake / far = okolí
 # auta, úplav a širší okolí, zbytek tunelu max (vždy poloviny, protože hexcore zjemňuje po polovinách). Kola a jejich
-# úplav, záď a příď mají buňky poloviční (cc.ZOOM), úzké kanály menší podle šířky (duct_size). U vířičů a clon jsou buňky
+# úplav, záď a příď mají buňky poloviční (cc.ZOOM), úzké kanály menší podle šířky (duct_size). U vířičů a clon jsou
 # osminové a čtvrtinové (exp_cfd); do otisku recipe nepatří, protože aut bez nich se netýkají.
 # Convergence study z 25. 12. 2026 (C1): chlazení se od jemné sítě nemění a extra jemné buňky v kanálech shodily
 # výpočet, proto jsou kanály, hotend a první vrstva (SAME) na sítích jemnějších než jemná stejné jako na ní.
@@ -99,26 +101,32 @@ OLD_MESHES = {"studie_hruba": {"label": "Hrubá", "use": "", "cells": 2.7, "body
 EDGE = {"body": 8900.0, "duct": 2.8}
 COUNT = {"wheel": 4750.0, "inside": 34700.0, "tunnel": 49900.0, "core": 1.0e6}
 POWER = {"body": 1.41, "wheel": 1.72, "ducts": 1.78, "inside": 0.74, "tunnel": 1.92, "core": 2.92}
-ZOOMED = (3.9e6, 1.226e5)               # objem [mm³] a povrch auta [mm²] v boxech ZOOM (u všech aut stejné na 10 %)
+ZOOMED = (4.9e6, 1.226e5)               # objem [mm³] a povrch auta [mm²] v boxech ZOOM (u všech aut stejné na 10 %)
 TIGHTENED = (1.3e5, 2.1e4)              # totéž v boxu jednoho těsného kola (cc.tight_wheels)
 
-# Čas a paměť ze stejných výpočtů (12 jader na uzel). Iterace trvá na jednom uzlu SEC_PER_MCELL s na milion buněk,
-# i s vyhodnocením sil. Obsazená paměť uzlu = SYSTEM_GB (uzel sám, i když se na něm nic nepočítá) + FLUENT_GB (spuštěný
-# Fluent bez sítě) + síť: GB_PER_MCELL na milion buněk a GB_PER_MFACE na milion jejich ploch. Přes víc uzlů má první
-# z nich až o GROUP_GB víc než ostatní.
-FACES_PER_CELL, SEC_PER_MCELL = 4.0, 6.0
+# Čas a paměť ze stejných výpočtů (12 jader na uzel). Iterace trvá na jednom uzlu SEC_PER_MCELL s na milion buněk
+# a k tomu průměrně EVAL_S[0] + EVAL_S[1] · počet uzlů sekund vyhodnocení sil: každý dotaz na sílu totiž trvá tím déle,
+# čím víc uzlů počítá (0,19 s na jednom, 0,8 s na deseti). Do 28. 12. 2026 se síly vyhodnocovaly pokaždé po dílech
+# a trvalo to OLD_EVAL_S, na deseti uzlech víc než samotná iterace.
+# Obsazená paměť uzlu = SYSTEM_GB (uzel sám, i když se na něm nic nepočítá) + FLUENT_GB (spuštěný Fluent bez sítě)
+# + síť: GB_PER_MCELL na milion buněk a GB_PER_MFACE na milion jejich ploch.
+# Přes víc uzlů má první z nich až o GROUP_GB víc než ostatní.
+FACES_PER_CELL, SEC_PER_MCELL, EVAL_S, OLD_EVAL_S = 4.0, 5.8, (0.35, 0.15), (0.69, 0.38)
 SYSTEM_GB, FLUENT_GB, GB_PER_MCELL, GB_PER_MFACE, GROUP_GB = 5.0, 5.5, 1.5, 0.76, 4.0
-# Síťovač běží na jednom uzlu, jeho paměť roste s počtem buněk lineárně, ale ne od nuly: MESHER_GB na každý další
-# milion buněk (studie: 12 GB při 5,4 mil., 20 GB při 9,9 mil. a 28 GB při 18 mil.).
-MESHER_GB = 1.3
+# Síťovač běží na jednom uzlu, i když výpočet potom počítá víc uzlů. Obsazená paměť toho uzlu = MESHER[0] + MESHER[1]
+# na milion buněk (studie: 12 GB při 5,4 mil., 20 GB při 9,9 mil. a 28 GB při 18 mil.); největší síť má asi 31 mil.
+MESHER = (6.4, 1.23)
 TRANSITION = {"time": 1.25, "ram": 1.2}                  # Transition SST řeší o dvě rovnice víc
 NODE_GB, SAFE_GB = 47.0, 44.0                            # paměť uzlu a kolik z ní smí být obsazeno
 SMALL_NODES = {"n04": 39.0}                              # uzly s menší pamětí; před spuštěním se ještě ověří
-# Výpočet přes N uzlů: paměť se mezi ně rozdělí rovným dílem, ale zrychlení je menší než N× (speedup) a nad MAX_GROUP
-# uzlů už malé. NODE_LOSS je ztráta na každý další uzel na síti s LOSS_CELLS mil. buněk, průměr z testů a studie (dva
-# uzly 1,53–1,63×, čtyři 3,2×); je v ní i vyhodnocení sil, které se s počtem uzlů nezrychlí.
-NODE_LOSS, LOSS_CELLS, MAX_GROUP = 0.17, 10.1, 4
-WORTH = 0.95                                             # další uzel dostane výpočet, jen když ho zkrátí aspoň o 5 %
+# Výpočet přes N uzlů: paměť i počítání se mezi ně rozdělí rovným dílem a čas navíc zabere jejich spojení – LINK[0]
+# a za každý uzel nad dva LINK[1]. Změřeno: dva až pět uzlů 19–25 %, deset uzlů 37 % (3,9 mil. buněk). Jedno auto
+# dostane nejvýš MAX_GROUP uzlů a další uzel, jen když výpočet zkrátí aspoň o 2 % (MORE_NODES).
+LINK, MAX_GROUP, MORE_NODES = (0.22, 0.02), 12, 0.98
+# Od SPLIT_FROM uzlů se na všech počítá jen první rychlost a další dvě potom zároveň, každá na polovině uzlů: dvě menší
+# skupiny ztratí na spojení míň než jedna velká. Test simulací to zkouší už od dvou uzlů.
+SPLIT_FROM, TEST_SPLIT = 4, 2
+WORTH = 0.95                                             # malá auta počítá skupina, jen když to celek zkrátí o 5 %
 LIC_WAIT = 2 * 3600                                      # [s] jak dlouho výpočet počká na volné licence ANSYS
 
 # Průběh výpočtu: první rychlost od začátku, další z jejího řešení. check = po kolika iteracích se postupně vyhodnotí
@@ -138,9 +146,11 @@ TEST_ITER = {"check": CHECK, "tol": 0.01, "tol_l": 0.015, "tol_q": 0.02,
 # studie: rozdíly mezi sítěmi jsou jen pár procent, proto průměruje déle než dávka aut
 STUDY_ITER = {"check": CHECK, "tol": 0.006, "tol_l": 0.01, "tol_q": 0.01,
               "first": {"max": 1000, "min": 600, "skip": 250, "avg": 350}, "next": ITER["next"]}
-# pair = po výpočtu ještě krátce vyzkoušet dva uzly (když je test dostane), careful = i opatrné opakování po divergenci
-TEST = {"probe": True, "pair": True, "careful": True}
+TEST = {"probe": True, "careful": True}      # zapsat nastavení Fluentu, zkusit i opatrné opakování po divergenci
 VISC_RATIO = 5.0                 # poměr turbulentní a molekulární viskozity na vstupu
+# Oprava SST na zakřivení proudnic (Spalart, Shur; Fluent curvature correction): bez ní model tlumí podélné víry – za
+# vířiči, ze zádě a z kol – rychleji než měření. Mají ji všechna auta, jinak by nešla porovnat.
+CURVATURE = True
 CUT_STEP = 20.0                  # rozestup rovin [mm], ve kterých výpočet uloží síť pro 3D zobrazení
 # limity uzlu: síť [s] na jeden pokus, výpočet [s] a rezerva na export; po stall s bez výpisu při nečinném uzlu se
 # síť ukončí a zkusí opatrněji (síťovač se u prizmat občas zasekne). Pokusy jsou čtyři, každý o stupeň opatrnější.
@@ -158,7 +168,7 @@ def mesh_preset(name):
 
 def recipe():
     """Otisk velikostí sítí. Každá dávka si ho ukládá, aby bylo poznat, že se sítě od té doby změnily."""
-    what = [MESH_PRESETS, NARROW, cc.SLIT, cc.TIGHT, cc.ZOOM, cc.WAKE]
+    what = [MESH_PRESETS, NARROW, cc.SLIT, cc.TIGHT, cc.ZOOM, cc.WAKE, xc.RECIPE]
     return hashlib.md5(json.dumps(what, sort_keys=True).encode()).hexdigest()[:8]
 
 
@@ -187,10 +197,28 @@ def iterations(iters, n_speeds, key="max"):
     return iters["first"][key] + iters["next"][key] * max(0, n_speeds - 1)
 
 
-def speedup(nodes, cells, loss=NODE_LOSS, at=LOSS_CELLS):
-    """Kolikrát je výpočet sítě s cells mil. buněk na víc uzlech rychlejší než na jednom. loss = ztráta na každý další
-    uzel na síti s at mil. buněk; na menší síti je větší: počítá se v objemu, mezi uzly se posílají hranice oddílů."""
-    return nodes / (1.0 + loss * (at / cells) ** (1.0 / 3.0) * (nodes - 1))
+def _solver_s(cells, nodes):
+    link = LINK[0] + LINK[1] * (nodes - 2) if nodes > 1 else 0.0
+    return SEC_PER_MCELL * cells / nodes * (1.0 + link)
+
+
+def iteration_s(cells, nodes=1, pace=1.0):
+    """Odhad doby jedné iterace [s] na síti s cells mil. buněk (12 jader na uzel) i s podílem vyhodnocení sil. pace =
+    kolikrát déle než obvykle trvá samotné počítání."""
+    return pace * _solver_s(cells, nodes) + EVAL_S[0] + EVAL_S[1] * nodes
+
+
+def _slower(s):
+    """Kolikrát déle než u _solver_s se počítá s nastavením s (počet jader, model turbulence)."""
+    return 12.0 / max(1, s["np"]) * (TRANSITION["time"] if s["turb"] == "sst-transition" else 1.0)
+
+
+def pace_of(setup, seconds, cells, nodes=1, eval_s=None):
+    """Kolikrát se změřené iterace (seconds na síti s cells mil. buněk) počítaly déle než podle odhadu – pace pro
+    estimate. eval_s = kolik z toho zabralo vyhodnocení sil; výpočty do 28. 12. 2026 to nezapisovaly."""
+    if eval_s is None:
+        eval_s = OLD_EVAL_S[0] + OLD_EVAL_S[1] * nodes
+    return max(float(seconds) - eval_s, 0.1) / (_solver_s(cells, nodes) * _slower(cc.merged_setup(setup)))
 
 
 def duct_size(m, width):
@@ -204,6 +232,11 @@ def _polygons(area, edge, size):
     podél hran délky edge [mm] a na obě strany od nich rostou."""
     lo, hi = size[:2]
     return (area / hi ** 2 + 2.0 * edge * (1.0 / lo - 1.0 / hi - (hi - lo) / hi ** 2) / (FINE["growth"] - 1.0)) / 0.866
+
+
+def _inside(a, b):
+    """Leží kvádr a celý v kvádru b?"""
+    return all(b[i] <= a[i] and a[i + 3] <= b[i + 3] for i in range(3))
 
 
 def mesh_cells(geo, mesh):
@@ -229,11 +262,14 @@ def mesh_cells(geo, mesh):
     # vířiče a clona: buňky na lamelách a jemnější místa kolem nich, každé proti tomu, co by v něm bylo jinak
     if geo.get("vane_cell"):
         out += stack * _polygons(area[cc.VG_ZONE], 0.75 * area[cc.VG_ZONE], geo["vane_cell"])
-    usual = cc.refinement(dict(geo, zoom=()), m) if geo.get("zoom") else ()
-    for z in geo.get("zoom") or ():
+    fine = [{"box": z["box"], "size": near / 2.0 ** z["level"]} for z in geo.get("zoom") or ()]
+    usual = cc.refinement(dict(geo, zoom=()), m) + fine if fine else ()
+    for z, own in zip(geo.get("zoom") or (), fine):
         c = [0.5 * (z["box"][i] + z["box"][i + 3]) for i in range(3)]
-        than = min([r["size"] for r in usual if all(r["box"][i] <= c[i] <= r["box"][i + 3] for i in range(3))] + [near])
-        out += max(finer((z["free"], z["area"]), near / 2.0 ** z["level"], than), 0.0)
+        than = min([r["size"] for r in usual if all(r["box"][i] <= c[i] <= r["box"][i + 3] for i in range(3))
+                    and r["size"] > own["size"] + 1e-6] + [near])
+        out += 0.0 if any(r["size"] < own["size"] + 1e-6 and r is not own and _inside(own["box"], r["box"])
+                          for r in usual) else finer((z["free"], z["area"]), own["size"], than)
     return out / 1e6
 
 
@@ -247,39 +283,58 @@ def nodes_for(grow, own=SYSTEM_GB + FLUENT_GB):
     return next((k for k in range(1, 9) if node_ram(grow, k, own) <= SAFE_GB), 9)
 
 
-def estimate(setup, mesh=None, iters=None, nodes=1, cells=None):
+def estimate(setup, mesh=None, iters=None, nodes=1, cells=None, split=SPLIT_FROM, pace=1.0):
     """Odhad jednoho auta: {"cells" [mil.], "nodes" (na kolika uzlech výpočet běží – aspoň tolik, aby se vešel do
-    paměti), "mesh_h", "solve_h", "hours", "hours_min", "ram_gb" (obsazená paměť každého uzlu)}. hours a solve_h platí
-    pro nejvyšší počet iterací, hours_min pro nejnižší (výpočet skončí, jakmile se ustálí). cells = počet buněk [mil.]
-    konkrétního auta (mesh_cells), None = běžné auto."""
+    paměti), "half" (na kolika uzlech se počítá každá z dalších rychlostí, když běží zároveň; 0 = po sobě), "mesh_h",
+    "first_h" (první rychlost), "solve_h", "hours", "hours_min", "ram_gb" (obsazená paměť každého uzlu), "mesh_gb"
+    (paměť uzlu, na kterém vzniká síť)}. first_h, solve_h a hours platí pro nejvyšší počet iterací, hours_min pro
+    nejnižší (výpočet skončí, jakmile se ustálí).
+    cells = počet buněk [mil.] konkrétního auta (mesh_cells), None = běžné auto; split = od kolika uzlů se další
+    rychlosti počítají zároveň; pace = kolikrát déle než obvykle se iterace počítají (pace_of)."""
     s = cc.merged_setup(setup)
     iters = iters or ITER
     n, k = float(cells or mesh_preset(mesh or s["mesh"])["cells"]), len(s["speeds"])
-    more = TRANSITION if s["turb"] == "sst-transition" else {"time": 1.0, "ram": 1.0}
-    grow = (GB_PER_MCELL + GB_PER_MFACE * FACES_PER_CELL) * more["ram"] * n
+    more = TRANSITION["ram"] if s["turb"] == "sst-transition" else 1.0
+    grow = (GB_PER_MCELL + GB_PER_MFACE * FACES_PER_CELL) * more * n
     nodes = max(int(nodes), nodes_for(grow))
-    per_it = SEC_PER_MCELL * n * 12.0 / max(1, s["np"]) * more["time"] / speedup(nodes, n)
+    pace *= _slower(s)
+    half = nodes // 2 if k > 2 and nodes >= split and node_ram(grow, nodes // 2) <= SAFE_GB else 0
     mesh_h = (200.0 + 185.0 * n) / 3600.0
-    # k iteracím načtení a nastavení sítě a po každé rychlosti export (výpis celého objemu)
-    solve, low = [(per_it * iterations(iters, k, key) + 60.0 + (70.0 + 36.0 * k) * n) / 3600.0
-                  for key in ("max", "min")]
-    return {"cells": n, "nodes": nodes, "s_per_iter": per_it, "iterations": iterations(iters, k), "mesh_h": mesh_h,
-            "solve_h": solve, "hours": mesh_h + solve, "hours_min": mesh_h + low, "ram_gb": node_ram(grow, nodes)}
+
+    def run(on, its, speeds):          # načtení a nastavení sítě, iterace a po každé rychlosti výpis celého objemu
+        return (60.0 + (70.0 + 36.0 * speeds) * n + iteration_s(n, on, pace) * its) / 3600.0
+
+    def solve(key):                                                             # (první rychlost, další rychlosti)
+        first, rest = iters["first"][key], iters["next"][key]
+        one = run(nodes, first, 1)
+        return one, (run(half, rest * (k - 2), k - 2) if half else run(nodes, first + rest * (k - 1), k) - one)
+    first, rest = solve("max")
+    return {"cells": n, "nodes": nodes, "half": half, "s_per_iter": iteration_s(n, nodes, pace),
+            "iterations": iterations(iters, k), "mesh_h": mesh_h, "first_h": first, "solve_h": first + rest,
+            "hours": mesh_h + first + rest, "hours_min": mesh_h + sum(solve("min")), "ram_gb": node_ram(grow, nodes),
+            "mesh_gb": MESHER[0] + MESHER[1] * n}
 
 
-def node_gb(est):
-    """Jakou paměť [GB] musí mít uzel, aby na něj výpočet mohl (MEM_GB v item.env)."""
-    return math.ceil(est["ram_gb"]) + 2
+def node_gb(est, first=True):
+    """Jakou paměť [GB] musí mít uzel, aby na něj výpočet mohl; first = uzel, na kterém vzniká i síť (MEM_GB
+    v item.env)."""
+    return math.ceil(max(est["ram_gb"], est["mesh_gb"] if first else 0.0)) + 2
 
 
 # ------------------------------------------------------------------ rozdělení uzlů
-def job(slug_, setup, mesh=None, iters=None, nodes=1, cells=None):
-    """Výpočet pro plan: {"slug", "cells" [mil.], "nodes" (kolik uzlů nejméně potřebuje), "gb" (jakou paměť musí každý
-    mít), "hours" {počet uzlů: (nejméně, nejvýš)}}."""
+def job(slug_, setup, mesh=None, iters=None, nodes=1, cells=None, split=SPLIT_FROM):
+    """Výpočet pro plan: {"slug", "cells" [mil.], "nodes" (kolik uzlů nejméně potřebuje), "gb" (jakou paměť musí mít
+    první z nich), "ram" {počet uzlů: jakou musí mít ostatní}, "hours" {počet uzlů: (nejméně, nejvýš)}}."""
     least = estimate(setup, mesh, iters, nodes, cells)["nodes"]
-    est = {k: estimate(setup, mesh, iters, k, cells) for k in range(least, max(least, MAX_GROUP) + 1)}
+    est = {k: estimate(setup, mesh, iters, k, cells, split) for k in range(least, max(least, MAX_GROUP) + 1)}
     return {"slug": slug_, "cells": est[least]["cells"], "nodes": least, "gb": node_gb(est[least]),
+            "ram": {k: node_gb(e, False) for k, e in est.items()},
             "hours": {k: (e["hours_min"], e["hours"]) for k, e in est.items()}}
+
+
+def too_big(j):
+    """Síť výpočtu by se už při vzniku nevešla do paměti žádného uzlu."""
+    return j["gb"] > NODE_GB
 
 
 def timeline(jobs, groups, every=False, i=1, memory=None):
@@ -316,14 +371,17 @@ def memory_of(node, memory=None):
 
 
 def weak_nodes(jobs, nodes, memory=None):
-    """Uzly, které mají na výpočty přes víc uzlů málo paměti (memory viz memory_of)."""
+    """Uzly, které mají na výpočty přes víc uzlů málo paměti (memory viz memory_of). Přidat se můžou jen k větší
+    skupině, kde na každý uzel připadne menší díl (own_groups)."""
     need = max((j["gb"] for j in jobs if j["nodes"] > 1), default=0)
     return [n for n in nodes if memory_of(n, memory) < need]
 
 
 def fits(j, nodes, memory=None):
     """Má na výpočet j dost paměti tolik z uzlů nodes, kolik jich potřebuje?"""
-    return sum(memory_of(n, memory) >= j["gb"] for n in nodes) >= j["nodes"]
+    have = sorted((memory_of(n, memory) for n in nodes), reverse=True)
+    return bool(have) and have[0] >= j["gb"] and any(
+        k <= len(have) and have[k - 1] >= gb for k, gb in j["ram"].items())
 
 
 def pick_nodes(needs, nodes, memory=None):
@@ -338,22 +396,33 @@ def pick_nodes(needs, nodes, memory=None):
 
 def own_groups(jobs, nodes, memory=None, pair=True):
     """Každý výpočet má svou skupinu uzlů: nejdřív tolik, kolik nutně potřebuje, a zbylé uzly dostává po jednom vždycky
-    ten, který by skončil poslední. Uzel s malou pamětí nedostane výpočet, který se na něj nevejde. pair=False:
-    výpočty, které se vejdou na jeden uzel, na něm zůstanou. None = tolik uzlů není."""
+    ten, který by skončil poslední (dokud ho další uzel zkrátí aspoň o 2 %). Čím větší skupina, tím menší díl sítě na
+    uzel připadne, takže se k ní může přidat i uzel s menší pamětí; první uzel síť i vytváří, ten ji mít musí.
+    pair=False: výpočty, které se vejdou na jeden uzel, na něm zůstanou. None = tolik uzlů není."""
     size = [j["nodes"] for j in jobs]
 
     def share():
-        # uzly navíc můžou být slabší jen u výpočtů, které se vejdou i na jeden uzel
-        who = [(k, 0 if i >= j["nodes"] == 1 else j["gb"]) for k, j in enumerate(jobs) for i in range(size[k])]
-        got = pick_nodes([gb for _k, gb in who], nodes, memory)
-        return None if None in got else [[n for n, (q, _gb) in zip(got, who) if q == k] for k in range(len(jobs))]
+        who = [(k, j["gb"] if i == 0 else j["ram"][size[k]]) for k, j in enumerate(jobs) for i in range(size[k])]
+        got, same, groups = pick_nodes([gb for _k, gb in who], nodes, memory), {}, []
+        if None in got:
+            return None
+        for i, n in enumerate(got):
+            same.setdefault(memory_of(n, memory), []).append(i)
+        for at in same.values():       # uzly se stejnou pamětí se rozdají, jak jdou v nodes (rychlé karty k sobě)
+            for i, n in zip(at, sorted((got[i] for i in at), key=list(nodes).index)):
+                got[i] = n
+        for k, j in enumerate(jobs):
+            mine = sorted((n for n, (q, _gb) in zip(got, who) if q == k), key=list(nodes).index)
+            first = next(n for n in mine if memory_of(n, memory) >= j["gb"])
+            groups.append([first] + [n for n in mine if n != first])
+        return groups
     out = share()
     grow = [k for k, j in enumerate(jobs) if pair or j["nodes"] > 1] if out else []
     while grow:
         k = max(grow, key=lambda k: (jobs[k]["hours"][size[k]][1], -k))
         now, more = jobs[k]["hours"][size[k]][1], jobs[k]["hours"].get(size[k] + 1)
         size[k] += 1
-        bigger = share() if more is not None and more[1] <= WORTH * now else None
+        bigger = share() if more is not None and more[1] <= MORE_NODES * now else None
         if bigger is None:
             size[k] -= 1
             grow.remove(k)
@@ -573,12 +642,12 @@ def flow_grids(geo, box_flow, m):
             h = max(1.25 * h, 1.0, (_cubes_volume(T) / GRID_CELLS) ** (1.0 / 3.0))
             out.append(grid(name, (T[:, :3] - T[:, 3:]).min(axis=0), (T[:, :3] + T[:, 3:]).max(axis=0), h,
                             cubes=[[round(v * 1e-3, 5) for v in t] for t in T.tolist()]))
-    # víry za vířiči a proud z clony jsou menší než políčka kolem auta
-    for name in ("vg", "jet"):
+    # víry za vířiči, proud z clony a ústí kanálů jsou menší než políčka kolem auta
+    for name, part in (("vg", 4.0), ("jet", 4.0), ("mouth", 2.0)):
         B = np.asarray([z["box"] for z in geo.get("zoom") or () if z["kind"] == name], float)
         if len(B):
             lo, hi = B[:, :3].min(axis=0), B[:, 3:].max(axis=0)
-            h = max(m["near"] / 4.0, 1.0, (np.prod(B[:, 3:] - B[:, :3], axis=1).sum() / GRID_CELLS) ** (1.0 / 3.0),
+            h = max(m["near"] / part, 1.0, (np.prod(B[:, 3:] - B[:, :3], axis=1).sum() / GRID_CELLS) ** (1.0 / 3.0),
                     ((hi - lo).prod() / GRID_ALL) ** (1.0 / 3.0))
             out.append(grid(name, lo, hi, h, boxes=[[round(v * 1e-3, 5) for v in b] for b in B.tolist()]))
     return out
@@ -631,7 +700,7 @@ def solve_params(cand, geo, stl_parts, hot, setup, air, iters, budget_s):
     fins = [f["zone"] for f in geo.get("bolt_fins") or []]
     return {"CASE": cand["slug"], "MESH_FILE": "mesh.msh.h5",
             "AIR": {"density": air["density"], "viscosity": air["viscosity"], "cp": air["cp"], "k": air["k"]},
-            "TURB": {"model": s["turb"], "intensity": s["tu"] / 100.0, "ratio": VISC_RATIO},
+            "TURB": {"model": s["turb"], "intensity": s["tu"] / 100.0, "ratio": VISC_RATIO, "curvature": CURVATURE},
             "THERMAL": {"t_inf": air["t_inf"] + 273.15, "t_hot": air["t_hot"] + 273.15, "hot": list(hot),
                         "obstacles": [z for z in car if z == "hb_wires" or (z in fins and z not in hot)]},
             "ITER": iters,
@@ -642,7 +711,8 @@ def solve_params(cand, geo, stl_parts, hot, setup, air, iters, budget_s):
             "YPLUS_GROUPS": {k: v for k, v in groups.items() if v},
             "INLET_AREAS_MM2": {"tun_inlet": round(area["tun_inlet"], 3)},
             "FRONTAL_M2": round(geo["frontal_mm2"] * 1e-6, 8),
-            "FINE_MM2": {z: round(area[z], 2) for z in (cc.VG_ZONE, cc.CURTAIN_ZONE) if z in area},
+            "FINE_MM2": {z: round(area[z], 2) for z in [cc.VG_ZONE] + sorted(geo["ducts"])
+                         if z in area and geo["ducts"].get(z, {}).get("width", 0.0) < NARROW},
             "EXPECT": {"fluid_m3": round(vols["fluid"] * 1e-9, 9), "solid_m3": round(vols["solid"] * 1e-9, 9)},
             "BUDGET_S": int(budget_s), "PLANES": planes,
             "PROBES": [{k: p[k] for k in ("name", "kind", "point", "normal", "poly")} for p in geo["probes"]],
@@ -708,6 +778,9 @@ def prepare_item(design, platform, setup, cand, folder, geo=None, iters=None, li
     hot = ([cb.HOT_ZONE] + [f["zone"] for f in fins]) if geo["cooling"] and cb.HOT_ZONE in names else []
     preset, cells = s["mesh"], {k: round(mesh_cells(geo, k), 2) for k in MESH_PRESETS}
     est = estimate(s, preset, iters, cells=cells[preset])
+    if node_gb(est) > NODE_GB:
+        raise CarError("%s síť by u tohoto auta měla asi %.0f mil. buněk a při vzniku by se nevešla do paměti uzlu. "
+                       "Vyber hrubší." % (mesh_preset(preset)["label"], est["cells"]))
     with open(os.path.join(folder, "mesh.py"), "w", encoding="utf-8", newline="\n") as fh:
         fh.write(cb._template("car_mesh.py", mesh_params(cand, geo, stl_parts, hot, preset)))
     sp = solve_params(cand, geo, stl_parts, hot, s, air, iters, limits["solve"] - limits["reserve"])
@@ -721,7 +794,8 @@ def prepare_item(design, platform, setup, cand, folder, geo=None, iters=None, li
               MESH_STALL=max(limits["stall"], int(STALL[0] + STALL[1] * est["cells"])), MESH_TRIES=limits["tries"],
               MEM_FLUENT=FLUENT_GB, MEM_PER_MCELL=round(GB_PER_MCELL * more, 2),
               MEM_PER_MFACE=round(GB_PER_MFACE * more, 2), MEM_GROUP=GROUP_GB, SOLVE_STALL=limits["silent"],
-              NODES_TEST=int(bool(test and test.get("pair"))), **node_env(est))
+              SPEEDS=",".join(c["name"] for c in sp["CASES"]), SPLIT_FROM=TEST_SPLIT if test else SPLIT_FROM,
+              **node_env(est))
     with open(os.path.join(folder, "design.json"), "w", encoding="utf-8") as fh:
         json.dump({k: v for k, v in design.data.items() if not str(k).startswith("_")}, fh, ensure_ascii=False,
                   default=lambda o: np.asarray(o).tolist())
@@ -742,7 +816,7 @@ def prepare_item(design, platform, setup, cand, folder, geo=None, iters=None, li
                         "k": air["k"], "hot_area_mm2": area.get(cb.HOT_ZONE, 0.0), "bolt": s["bolt"],
                         "bolt_k": bolt_k, "fins": fins},
             "channels": geo["channels"], "warnings": geo["warnings"], "n_vanes": geo["n_vanes"],
-            "body": hashlib.md5(design.body_key().encode()).hexdigest()[:12],
+            "body": hashlib.md5(design.body_key().encode()).hexdigest()[:12], "curvature": sp["TURB"]["curvature"],
             "zoom": [[z["level"]] + z["box"] for z in geo["zoom"]]}
     if "rules" not in geo:
         try:
@@ -930,30 +1004,56 @@ def todo(batch, status=None):
         if it["slug"] in retry or not now.get("claimed"):
             state = now.get("state") if isinstance(now.get("state"), dict) else {}
             out.append(job(it["slug"], s, item_mesh(batch, it["slug"]), spec.get("iter"),
-                           max(it.get("n_nodes") or 1, state.get("need_nodes") or 1), it.get("cells")))
+                           max(it.get("n_nodes") or 1, state.get("need_nodes") or 1), it.get("cells"),
+                           split_from(batch)))
     return out
 
 
+def split_from(batch):
+    """Od kolika uzlů se v dávce počítají další rychlosti zároveň."""
+    return TEST_SPLIT if batch.get("test") else SPLIT_FROM
+
+
 def share(batch, jobs, nodes, memory=None, pair=True):
-    """Rozdělení uzlů pro dávku (plan). Test běží na jednom uzlu, druhý dostane na zkoušku výpočtu přes víc uzlů."""
+    """Rozdělení uzlů pro dávku (plan). Test počítají všechny zaškrtnuté uzly společně, ať vyzkouší i spojení, které
+    pak bude mít dávka."""
     if batch.get("test"):
-        n = 2 if ((batch["test"].get("test") or {}).get("pair")) else 1
-        on = {j["slug"]: 1 for j in jobs if nodes}
-        return {"groups": [list(nodes[:n])] if on else [], "every": False, "on": on, "wait": [],
-                "hours": finish(jobs, [nodes[:1]] if on else [])}
+        use = list(nodes[:MAX_GROUP]) if jobs else []
+        return {"groups": [use] if use else [], "every": len(use) > 1, "on": {j["slug"]: len(use) for j in jobs if use},
+                "wait": [], "hours": finish(jobs, [use], True) if use else (0.0, 0.0)}
     return plan(jobs, nodes, memory, pair)
+
+
+FAST_CARD = 10000                    # [Mb/s] rychlá síťová karta uzlu; obyčejná má 1000
+
+
+def _look(cl, nodes):
+    """Paměť [GB] a rychlost nejrychlejší síťové karty [Mb/s] uzlů: ({uzel: …}, {uzel: …}); co nejde zjistit, chybí."""
+    memory, card = {}, {}
+    for n in nodes:
+        out = cl.node_run(n, "grep MemTotal: /proc/meminfo; cat /sys/class/net/*/speed 2>/dev/null", timeout=20)[1]
+        got = re.search(r"MemTotal:\s*(\d+)", out)
+        memory[n] = int(int(got.group(1)) / 1048576.0 + 0.5) if got else SMALL_NODES.get(n, NODE_GB)
+        speeds = [int(v) for v in re.findall(r"^\s*(\d+)\s*$", out, re.M)]
+        if speeds:
+            card[n] = max(speeds)
+    return memory, card
 
 
 def _place(cl, batch, jobs, nodes, progress, pair):
     """Rozdělí volné uzly mezi výpočty (share). ClusterError, když se žádný nedá spustit."""
-    big, memory = [j for j in jobs if j["nodes"] > 1], {}
-    for n in nodes if big else ():
-        got = re.search(r"(\d+)", cl.node_run(n, "grep MemTotal: /proc/meminfo", timeout=20)[1])
-        memory[n] = int(int(got.group(1)) / 1048576.0 + 0.5) if got else SMALL_NODES.get(n, NODE_GB)
+    big = [j for j in jobs if j["nodes"] > 1]
+    memory, card = _look(cl, nodes) if big or len(nodes) > max(1, len(jobs)) else ({}, {})
+    nodes = sorted(nodes, key=lambda n: card.get(n, FAST_CARD) < FAST_CARD)       # uzly s rychlou kartou k sobě
     p, weak = share(batch, jobs, nodes, memory, pair), weak_nodes(jobs, nodes, memory)
     names = {i["slug"]: i["label"] for i in batch["items"]}
-    if weak and progress:
-        progress("Uzly s malou pamětí nepočítají společně s jinými: %s" % ", ".join(weak))
+    apart = [n for n in weak if not any(n in g for g in p["groups"] if len(g) > 1)]
+    if apart and progress:
+        progress("Uzly s malou pamětí nepočítají společně s jinými: %s" % ", ".join(apart))
+    slow = [n for g in p["groups"] if len(g) > 1 for n in g if card.get(n, FAST_CARD) < FAST_CARD]
+    if slow and progress:
+        progress("Pomalou síťovou kartu (%g Gb/s) %s: %s. Společný výpočet na nich potrvá o něco déle." % (
+            min(card[n] for n in slow) / 1000.0, "má uzel" if len(slow) == 1 else "mají uzly", ", ".join(slow)))
     if not p["groups"]:
         if not big:
             raise ClusterError("Na tuhle síť má uzel %s málo paměti." % " i ".join(nodes))
@@ -1044,7 +1144,7 @@ def refresh(cl, batch, root=None):
 
 
 def _see_held(cl, batch, st, root):
-    """Test na dvou uzlech: zapíše, jestli Chronos hlásí uzel, který zatím jen čeká, jako obsazený (worker.sh ho drží
+    """Test na víc uzlech: zapíše, jestli Chronos hlásí uzel, který zatím jen čeká, jako obsazený (worker.sh ho drží
     přihlášením). Ptá se nejdřív 4 minuty po startu a dokud ho hlásí jako volný."""
     held, spec = next((n for n, w in (st.get("workers") or {}).items() if isinstance(w, dict) and w.get("helps")
                        and time.time() - (w.get("start") or 0) > 240), None), batch["test"]
@@ -1083,15 +1183,17 @@ def resume(cl, batch, nodes, np_per_node, progress=None, root=None, pair=True):
 
 
 def _renew(cl, batch, jobs, status, root):
-    """Před spuštěním starší dávky: výpočet, který potřebuje víc uzlů než minule, dostane nový item.env. Když už na
-    clusteru žádný její worker neběží, nahraje se i současný worker.sh (běžící skript čte bash průběžně, ten se
-    přepsat nesmí)."""
+    """Před spuštěním starší dávky: item.env podle současné aplikace – kolik uzlů výpočet potřebuje a od kolika běží
+    další rychlosti zároveň. Když už na clusteru žádný její worker neběží, nahraje se i současný worker.sh (běžící
+    skript čte bash průběžně, ten se přepsat nesmí)."""
     for j in jobs:
         it = next(i for i in batch["items"] if i["slug"] == j["slug"])
+        cases = (load_case(batch, it["slug"], root) or {}).get("cases") or []
+        env = {"SPEEDS": ",".join(c["name"] for c in cases), "SPLIT_FROM": split_from(batch)}
         if j["nodes"] != (it.get("n_nodes") or 1):
             it["n_nodes"] = j["nodes"]
-            path = write_env(item_dir(batch, it["slug"], root), NODES=j["nodes"], MEM_GB=j["gb"], LIC_WAIT=LIC_WAIT)
-            cl.upload({"item.env": Path(path)}, it["remote_dir"])
+            env.update(NODES=j["nodes"], MEM_GB=j["gb"], LIC_WAIT=LIC_WAIT)
+        cl.upload({"item.env": Path(write_env(item_dir(batch, it["slug"], root), **env))}, it["remote_dir"])
     if status.get("items") and all(a is False for a in status["alive"].values()):
         cl.upload({"worker.sh": Path(cb.REMOTE_DIR, "worker.sh")}, batch["remote_dir"])
         claims = cb._q(cl.abspath(batch["remote_dir"]) + "/claims")

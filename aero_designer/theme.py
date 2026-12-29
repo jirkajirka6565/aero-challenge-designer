@@ -8,7 +8,7 @@ K = dict(
     text="#E3E9E3", muted="#A2AEA2", dim="#8A968A", acc="#5CD88E", teal="#2FB3A0", lime="#A8C66C",
     amber="#E2B14A", red="#E2574C", wood="#5E5844", inter="#8FA08F", heat="#D68A4A",
     grid="#121812", grid2="#1A221B", wire="#3F5546", secc="#C8D8CC", wheel="#6A766A", holder="#4A554B",
-    disabled="#56625A", menubar="#070907", chan="#5AB4E6",
+    disabled="#56625A", menubar="#070907", chan="#5AB4E6", guide="#C58BEA",
 )
 
 FONT = "Inter, Segoe UI"

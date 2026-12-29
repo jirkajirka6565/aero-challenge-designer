@@ -37,7 +37,7 @@ TIGHT = 4.8                                      # užší mezera kolem kola dos
 # kol, který vychází z podběhu ven a drží se nízko nad podlahou.
 ZOOM = {"wheel_in": 8.0, "wheel_out": 22.0,      # box kola: o kolik přesahuje stěnu podběhu a vnější bok kola
         "trail": 100.0, "trail_out": 25.0, "trail_top": 14.0, "trail_floor": 6.0,     # úplav kola: délka za kolem …
-        "rear": 0.30, "behind": 0.10, "steps": 3,                    # záď: část L před koncem auta a za ním, stupňů
+        "rear": 0.30, "behind": 0.20, "steps": 3,                    # záď: část L před koncem auta a za ním, stupňů
         "nose": 0.14, "skin": 8.0, "under": 6.0}                     # příď: část L; přesah boxů přes obrys a pod desku
 WAKE = 0.6                                       # délka jemného úplavu za autem (podíl L)
 
@@ -700,7 +700,8 @@ def build_geometry(design, platform, setup, progress=None, cancel=None, same=())
             near = min((c for c in design.tubes if c is not None), default=None,
                        key=lambda c: float(np.linalg.norm(np.asarray(c.C) - big.mean(axis=0), axis=1).min()))
             errors.append("Karoserie nejde uzavřít – díra %.0f mm u kanálu %s (x %.0f, y %.0f, z %.0f). Nejspíš kanál "
-                          "prochází sám sebou nebo má konec moc blízko heatboxu; prodluž ho nebo narovnej." % (
+                          "prochází sám sebou, dotýká se jiného nebo má konec moc blízko heatboxu; posuň ho, prodluž "
+                          "nebo narovnej." % (
                               (float(np.ptp(big, axis=0).max()), near.name if near is not None else "?")
                               + tuple(big.mean(axis=0))))
         else:
@@ -846,9 +847,9 @@ def build_geometry(design, platform, setup, progress=None, cancel=None, same=())
     cav = 0.0
     if use_hb:
         cav = float(np.prod(np.asarray(inner[1], float) - np.asarray(inner[0], float))) * 0.88     # hotend a dráty
-    front = frontal_area([_raw_body(design, coarse=True)]
+    front = frontal_area([_raw_body(design, coarse=True)] + [c.mesh for c in design.cowls]
                          + [p for z, _t, p in parts if z.startswith("car_") and z != "car_body"])
-    zoom = exp_cfd.merged([exp_cfd.zones(d) for d in (design, *same)])
+    zoom = exp_cfd.merged([exp_cfd.zones(d, solid) for d in (design, *same)])
     check()
     return {"parts": parts, "box": box, "bounds": [clo.tolist(), chi.tolist()], "sensors": list(sensor_x(platform)),
             "point": [box["x0"] - 0.5 * UPSTREAM, 0.6 * box["y"], 0.5 * (box["z0"] + box["z1"])],
@@ -951,7 +952,7 @@ def refinement(geo, mesh):
     """Boxy, ve kterých jsou buňky na povrchu i v objemu nejvýš size: širší okolí, úplav a těsné okolí auta (i podlaha
     pod ním) a poloviční buňkou místa ZOOM – kola s podběhem, úplav za každým kolem, záď po stupních podle obrysu auta
     a příď. Kola s úzkou mezerou (tight_wheels) mají těsně kolem sebe ještě čtvrtinovou, vířiče a clona osminovou
-    a čtvrtinovou (exp_cfd.zones). mesh: {"near", "wake", "far"} velikosti buněk [mm].
+    a čtvrtinovou, ústí kanálů podle své šířky (exp_cfd.zones). mesh: {"near", "wake", "far"} velikosti buněk [mm].
     [{"name", "box": [x0, y0, z0, x1, y1, z1], "size"}]."""
     lo, hi = [np.asarray(v, float) for v in geo["bounds"]]
     z0 = geo["box"]["z0"] - 1.0
@@ -991,8 +992,13 @@ def refinement(geo, mesh):
             r = s["rim"] + 4.0
             side_box("ref_tight%d" % (i + 1), s, round(fine / 2.0, 3), (s["x"] - r, s["x"] + r), 4.0, 6.0, z0,
                      s["z"] + r)
-    for i, q in enumerate(geo.get("zoom") or ()):
-        out.append({"name": "ref_exp%d" % (i + 1), "size": round(mesh["near"] / 2.0 ** q["level"], 3), "box": q["box"]})
+    more = [{"name": "", "size": round(mesh["near"] / 2.0 ** q["level"], 3), "box": q["box"]}
+            for q in geo.get("zoom") or ()]
+    for i, r in enumerate(more):                 # box, který celý leží v jiném stejně jemném, by nic nezměnil
+        a = r["box"]
+        if not any(b["size"] <= r["size"] + 1e-6 and all(b["box"][k] <= a[k] and a[k + 3] <= b["box"][k + 3]
+                                                         for k in range(3)) for b in out + more[i + 1:]):
+            out.append(dict(r, name="ref_exp%d" % (i + 1)))
     for r in out:
         r["box"] = [round(float(v), 3) for v in r["box"]]
     return out

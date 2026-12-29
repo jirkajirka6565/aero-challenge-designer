@@ -22,6 +22,7 @@ from . import car_batch as cbt
 from . import car_cfd as cc
 from . import car_eval as ce
 from . import car_flow as cf
+from . import car_sep as cs
 from . import car_test as ctst
 from . import cfd_batch as cb
 from . import cfd_results as cr
@@ -39,8 +40,12 @@ PAGES = [("3d", "3D", "Výsledky na autě: tlak, řezy a proudnice"),
          ("slice", "Řezy", "Řezy na buňkách sítě výpočtu"),
          ("ducts", "Kanály", "Průtok a tlaky v kanálech a heatboxu"),
          ("batch", "Dávka", "Stav dávky na clusteru, vyhodnocení testů a záznam práce")]
-SURFACES = [("cp", "Tlak Cp"), ("wall-shear", "Smykové napětí"), ("y-plus", "y+ první buňky"),
-            ("", "Bez barev")]
+SURFACES = [("cp", "Tlak Cp"), ("sep", "Odtržení proudu"), ("wall-shear", "Smykové napětí"),
+            ("y-plus", "y+ první buňky"), ("", "Bez barev")]
+SEP_TEXT = ('<span style="color:%s">Zelená</span>: vzduch u povrchu teče dozadu, proud drží. '
+            '<span style="color:%s">Žlutá</span>: skoro stojí, brzy se odtrhne. '
+            '<span style="color:%s">Červená</span>: teče zpátky k předku, proud je odtržený. '
+            'Bílá čára je místo, kde se odtrhává, šipky ukazují směr u povrchu.' % cs.COLORS[::-1])
 CUTS = [("y", "Podélný", "Svislý řez podél auta. 0 = střed auta."),
         ("z", "Vodorovný", "Řez rovnoběžný s podlahou. 0 = spodek podvozku."),
         ("x", "Příčný", "Svislý řez napříč autem. 0 = střed podvozku, záporně směrem k předku.")]
@@ -49,7 +54,7 @@ LINE_COLORS = [("speed", "Rychlost"), ("cp", "Tlak Cp"), ("temperature", "Teplot
 SHORT = {"cp": "Tlak Cp", "cp0": "Celkový tlak Cp0"}          # veličiny řezu v úzkém panelu
 # co se kreslí ve 3D: povrch a jeho neprůhlednost [%], řezy (osy, veličina nebo "" = jen síť, síť výpočtu, polohy [mm];
 # osa, která v pos není, je ve výchozí poloze) a proudnice (kde, barva, počet, kam až podél auta se nakreslí [%])
-VIEW = {"surf": "cp", "alpha": 100.0, "cuts": (), "field": "velocity-magnitude", "mesh": True, "pos": {},
+VIEW = {"surf": "cp", "back": False, "alpha": 100.0, "cuts": (), "field": "velocity-magnitude", "mesh": True, "pos": {},
         "lines": "", "color": "speed", "n": 80.0, "reach": 100.0}
 THROUGH = 25.0                              # neprůhlednost [%], při které jsou vidět kanály
 
@@ -1171,6 +1176,23 @@ class ResultPanel(PanelPage):
         b.addWidget(sub_header("Povrch auta"))
         self.surf = _combo(SURFACES)
         b.addWidget(_Row("Barva", self.surf))
+        self.sep_box = QWidget()                         # odtržení proudu: vysvětlení barev a kde se trhá
+        c = QVBoxLayout(self.sep_box)
+        c.setContentsMargins(14, 2, 14, 6)
+        c.setSpacing(6)
+        t = QLabel(SEP_TEXT)
+        t.setWordWrap(True)
+        t.setStyleSheet("color: %s; font-size: 11px;" % K["muted"])
+        c.addWidget(t)
+        self.sep_table = QLabel()
+        self.sep_table.setTextFormat(Qt.RichText)
+        self.sep_table.setToolTip("Začátek největší odtržené plochy (nejmíň 1 cm²) při každé rychlosti. Pro stabilitu "
+                                  "je nejlepší, když se s rychlostí neposouvá.")
+        c.addWidget(self.sep_table)
+        self.back = QCheckBox("Zpětný proud v prostoru")
+        self.back.setToolTip("Vzduch kolem auta, který teče zpátky k předku: za odtržením, za koly a v úplavu.")
+        c.addWidget(self.back)
+        b.addWidget(self.sep_box)
         self.alpha = Field("Neprůhlednost", "%", 5, 100, 5, 0, slider=True)
         b.addWidget(self.alpha)
         b.addWidget(sub_header("Řezy"))
@@ -1228,6 +1250,7 @@ class ResultPanel(PanelPage):
             w.edited.connect(lambda val, k=key: self._set(k, float(val)))
         self.home.clicked.connect(lambda: self._pos({}))
         self.mesh.toggled.connect(lambda on: self._set("mesh", bool(on)))
+        self.back.toggled.connect(lambda on: self._set("back", bool(on)))
         res.shownChanged.connect(self.refresh)
         res.listChanged.connect(self.refresh)
         res.viewChanged.connect(self._show_view)
@@ -1321,6 +1344,8 @@ class ResultPanel(PanelPage):
         self.reach.set_value(w["reach"])
         self.mesh.setChecked(w["mesh"] or not w["field"])
         self.mesh.setEnabled(bool(w["field"]))
+        self.back.setChecked(w["back"])
+        self.sep_box.setVisible(w["surf"] == "sep")
         self.cut_box.setVisible(bool(w["cuts"]))
         self.line_box.setVisible(bool(w["lines"]))
         moved = False
@@ -1333,6 +1358,29 @@ class ResultPanel(PanelPage):
                 moved = moved or abs(pos - home) > 0.05
         self.home.setEnabled(moved)
         self._load = False
+
+    def set_separation(self, where):
+        """Kde se proud odtrhává při jednotlivých rychlostech ({m/s: car_sep "where"}, None = zatím se neví)."""
+        self.sep_table.setVisible(bool(where))
+        if not where:
+            return
+        cases, now = sorted(where), (self.res.row() or {}).get("v")
+
+        def cell(text, color, right=True):
+            return '<td style="color:%s; padding: 1px 0 1px %dpx" align="%s">%s</td>' % (
+                color, 14 if right else 0, "right" if right else "left", text)
+        rows = [cell("Trhá se před koncem auta", K["dim"], False) + "".join(
+            cell("%g" % c, K["text"] if c == now else K["dim"]) for c in cases)
+            + cell("m/s", K["dim"])]
+        for key, label in cs.PLACES:
+            got = [where[c][key] for c in cases]
+            if key == "hood" and not any(got):               # na kapotě se proud trhá zřídka
+                continue
+            rows.append(cell(label, K["muted"], False) + "".join(
+                cell("drží", cs.COLORS[2]) if g is None else cell("%.0f" % g[0], cs.COLORS[0]) for g in got)
+                + cell("mm" if any(got) else "", K["dim"]))
+        self.sep_table.setText('<table style="font-size:11px" cellspacing="0">%s</table>' % "".join(
+            "<tr>%s</tr>" % r for r in rows))
 
     def set_scene_note(self, text):
         self.scene_note.setText(text)

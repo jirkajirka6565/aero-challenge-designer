@@ -1,9 +1,10 @@
-"""Panel kroku Experimenty: řady vířičů a vzduchové clony (jejich tvar a velikost počítá experiments.py)."""
+"""Panel kroku Experimenty: řady vířičů, vzduchové clony a vyhlazení sání (tvary počítá experiments.py a cowl.py)."""
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import QCheckBox, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
 from . import experiments as ex
 from .car_panel import plural
+from .cowl import MIN_UP
 from .editor2d import fmt
 from .theme import K
 from .widgets import Field, PanelPage, _hint, hline, icon_button, sub_header, text_button
@@ -110,9 +111,19 @@ class ExperimentsPanel(PanelPage):
         v.addWidget(self.cur_warn)
         v.addSpacing(8)
         v.addWidget(hline())
+        v.addWidget(sub_header("Sání"))
+        self.cowl = QCheckBox("Vyhladit sání do konce")
+        self.cowl.setStyleSheet("padding: 6px 14px;")
+        self.cowl.toggled.connect(self._set_cowl)
+        v.addWidget(self.cowl)
+        self.cowl_info, self.cowl_warn = _note(K["muted"]), _note(K["amber"])
+        v.addWidget(self.cowl_info)
+        v.addWidget(self.cowl_warn)
+        v.addSpacing(8)
+        v.addWidget(hline())
         v.addSpacing(4)
-        v.addWidget(_hint("Obojí je pevná součást karoserie, takže se objeví v pravidlech, v exportu STL i v CFD. Jestli "
-                          "to pomůže, ukáže CFD: model duplikujte, v kopii vířiče a clony odeberte a obě auta odešlete "
+        v.addWidget(_hint("Všechno je pevná součást karoserie, takže se to objeví v pravidlech, v exportu STL i v CFD. "
+                          "Jestli to pomůže, ukáže CFD: model duplikujte, v kopii to vypněte a obě auta odešlete "
                           "v jedné dávce."))
         v.addStretch(1)
         for w in self.findChildren(QWidget):          # jednolité pozadí panelu i pod poli a tlačítky
@@ -168,6 +179,10 @@ class ExperimentsPanel(PanelPage):
         self.cur.setChecked(data["curtain"]["on"])
         self.cur.blockSignals(False)
         self._curtain_text(data["curtain"]["on"], res[1] if res else None)
+        self.cowl.blockSignals(True)
+        self.cowl.setChecked(data["cowl"]["on"])
+        self.cowl.blockSignals(False)
+        self._cowl_text(data["cowl"]["on"], res[2] if res else None)
 
     def _row_text(self, r):
         if r is None:                              # počítá se: předchozí text zůstane, jen zešedne
@@ -181,7 +196,7 @@ class ExperimentsPanel(PanelPage):
                           "Mezní vrstva tu má %s, lamely jsou proto %s vysoké, %s dlouhé a %s silné." % tuple(
                               _mm(fmt(v) + " mm") for v in (r.delta, sz["h"], sz["len"], sz["t"])))
         if not r.problem and r.dropped:
-            warn = "%s: v místě je podběh, otvor kanálu, ostrá hrana nebo jiná řada." % plural(
+            warn = "%s: v místě je podběh, otvor kanálu, vyhlazené sání, ostrá hrana nebo jiná řada." % plural(
                 r.dropped, "lamela se nevejde", "lamely se nevejdou", "lamel se nevejde")
         elif not r.problem and sz["h"] > 0.6 * r.delta:
             warn = "Mezní vrstva je tu tenčí než nejmenší lamela, jakou jde vytisknout. Dál od přídě vyjde líp."
@@ -211,6 +226,33 @@ class ExperimentsPanel(PanelPage):
         self.cur_warn.setText(warn)
         self.cur_warn.setVisible(bool(warn))
 
+    def _cowl_text(self, on, cowls):
+        self.cowl_info.setEnabled(not on or cowls is not None)
+        if not on:
+            self.cowl_info.setText("Vstup, který vyčnívá ze střechy nebo z boku, dostane oblé hrany a za ním povede "
+                                   "hladký hřbet až na konec zádě. Proud se pak za vstupem hned neodtrhne.")
+            self.cowl_info.show()
+            self.cowl_warn.hide()
+            return
+        if cowls is None:                          # počítá se
+            return
+        text = []
+        for c in cowls:
+            if c.problem is None:
+                end = "splyne s karoserií" if not c.whole else "končí %s %s" % (
+                    _mm("%.0f mm" % c.step), "nad zádí" if c.roof else "vedle hrany zádě")
+                text.append("%s: hrana vstupu je zaoblená o %s, hřbet %s nejvýš o %.0f° a %s." % (
+                    c.name, _mm(fmt(c.lip) + " mm"), "klesá" if c.roof else "se sbíhá k ose auta", c.slope, end))
+                if c.steep:
+                    text.append("%s a proud by se na něm mohl odtrhnout. Čím méně vstup vyčnívá, tím %s konec bude." % (
+                        ("Níž by musel klesat strměji", "níž") if c.roof else ("Blíž by se musel sbíhat víc", "blíž")))
+        warn = [c.problem for c in cowls if c.problem]
+        if not cowls:
+            warn = ["Žádné sací hrdlo nevyčnívá z karoserie aspoň o %s." % _mm(fmt(MIN_UP) + " mm")]
+        for lab, lines in ((self.cowl_info, text), (self.cowl_warn, warn)):
+            lab.setText(" ".join(dict.fromkeys(lines)))
+            lab.setVisible(bool(lines))
+
     # ------------------------------------------------------------ úpravy
     def _edit(self, fn, key=None):
         def run(data):
@@ -226,6 +268,9 @@ class ExperimentsPanel(PanelPage):
 
     def _set_curtain(self, on):
         self._edit(lambda data: data["curtain"].__setitem__("on", bool(on)))
+
+    def _set_cowl(self, on):
+        self._edit(lambda data: data["cowl"].__setitem__("on", bool(on)))
 
     def _append(self, row):
         self.vs.vg = len(self._rows())

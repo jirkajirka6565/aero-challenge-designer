@@ -12,8 +12,9 @@ import uuid
 
 from PySide6.QtCore import QObject, Signal
 
-from .geometry import Design, default_design, end_sections, fresh_defaults, migrate_sections
+from .geometry import Design, default_design, end_sections, firm_lines, fresh_defaults, migrate_sections
 
+DRAG_KEYS = ("drag", "point", "rot")      # klíče tažení myší v editor2d a viewport3d, každé tažení má vlastní číslo
 STAGES = [
     ("side", "Boční obrys"),
     ("plan", "Půdorys"),
@@ -29,6 +30,7 @@ STAGE_LABEL["arches"] = "Podběhy"
 EDITABLE = ("side", "plan", "sections", "channels", "experiments")
 DATA_KEYS = ("side", "plan", "sections", "layout", "arches", "channels", "experiments")
 FILE_VERSION = 2
+CENTERED = ("interier",)      # díly, které drží ve středu auta (y = 0) a posouvají se jen podélně a na výšku
 
 
 def new_model(name):
@@ -49,9 +51,10 @@ def migrate_model(m):
         if n["type"] in EDITABLE:
             n["data"] = {n["type"]: n["data"]}
             n["type"] = "step"
-        if "sections" in n["data"]:
-            n["data"]["sections"] = migrate_sections(n["data"]["sections"])
     m.setdefault("draft", None)
+    for data in [n["data"] for n in m["nodes"].values()] + [(m["draft"] or {}).get("data") or {}]:
+        if "sections" in data:
+            data["sections"] = firm_lines(migrate_sections(data["sections"]))
     return m
 
 
@@ -186,8 +189,9 @@ class Controller(QObject):
         return json.dumps({"models": self.models, "active": self.active})
 
     def checkpoint(self, key=None):
+        """Uloží krok zpět. Úpravy se stejným klíčem krátce po sobě a celé jedno tažení myší jsou jeden krok."""
         now = time.time()
-        if key is not None and key == self._last_key and now - self._last_t < 1.2:
+        if key is not None and key == self._last_key and (now - self._last_t < 1.2 or key.startswith(DRAG_KEYS)):
             self._last_t = now
             return
         self._last_key, self._last_t = key, now
@@ -239,12 +243,7 @@ class Controller(QObject):
         """Úprava dat etapy v rozpracovaném stavu nad vybraným krokem (historie se nemění)."""
         if stage not in DATA_KEYS:
             return
-        self.checkpoint(key)
-        m = self.model
-        new_draft = self.draft is None
-        if m.get("draft") is None or m["draft"]["base"] != m["current"]:
-            m["draft"] = {"base": m["current"], "data": {}}
-        dd = m["draft"]["data"]
+        dd, new_draft = self._open_draft(key)
         if stage not in dd:
             dd[stage] = self.design_data(with_draft=False)[stage]
         obj = dd[stage]
@@ -257,6 +256,26 @@ class Controller(QObject):
                 if s != old:
                     s.pop("auto", None)
             obj["stations"] = [s for s in obj["stations"] if not s.get("auto")]
+        self._draft_edited(new_draft)
+
+    def set_stages(self, new):
+        """Nahradí data několika etap {jméno: data} najednou: jeden krok zpět a jedno překreslení (automatické úpravy)."""
+        new = {k: copy.deepcopy(v) for k, v in new.items() if k in DATA_KEYS}
+        if new:
+            dd, new_draft = self._open_draft(None)
+            dd.update(new)
+            self._draft_edited(new_draft)
+
+    def _open_draft(self, key):
+        """Data rozpracovaného stavu (založí ho, když není) a jestli je nový. Před úpravou uloží krok zpět."""
+        self.checkpoint(key)
+        m = self.model
+        new_draft = self.draft is None
+        if m.get("draft") is None or m["draft"]["base"] != m["current"]:
+            m["draft"] = {"base": m["current"], "data": {}}
+        return m["draft"]["data"], new_draft
+
+    def _draft_edited(self, new_draft):
         if new_draft:
             self.historyChanged.emit()
         self._draft_only = True
@@ -312,7 +331,7 @@ class Controller(QObject):
                 and not (m.get("draft") or {}).get("data"))
 
     def _seed_fresh(self):
-        """Nové modely dostanou výchozí etapy nového modelu (přilepený spodek, lem blatníku) – jen s platformou."""
+        """Nové modely dostanou výchozí etapy nového modelu (přilepený spodek, podběhy) – jen s platformou."""
         if self.platform is None:
             return
         for m in self.models:
@@ -390,10 +409,12 @@ class Controller(QObject):
         """Posun dílu (Rozmístění). Je-li zapnutý zámek, jdou s heatboxem i kanály (volné konce a body trasy).
         Díl nesmí protnout jiný díl (collision.move_limit): zastaví se v dotyku, při tažení (drag) po ploše
         klouže; zadaná hodnota skočí na nejbližší volnou polohu směrem k ní. guard=False: bez hlídání
-        (odsunutí z kolize, kde je volná poloha už spočítaná)."""
+        (odsunutí z kolize, kde je volná poloha už spočítaná). Interiér z osy auta vyosit nejde (CENTERED)."""
         import numpy as np
         from .channels import shift_free
         off = [round(float(v), 1) for v in off]
+        if cat in CENTERED:
+            off[1] = 0.0
         d = self.design()
         old = np.asarray(d.layout.get(cat, np.zeros(3)), float)
         col = self.collider() if guard and self.platform is not None and self.platform.parts_of(cat) else None
@@ -411,6 +432,15 @@ class Controller(QObject):
         delta = np.asarray(off, float) - old
         if lock and np.abs(delta).max() > 1e-9:
             self.edit("channels", lambda data: shift_free(data.get("items", []), delta), key=key)
+
+    def off_center(self, cat="interier", d=None):
+        """O kolik mm leží díl mimo střed auta (nenulové jen v projektech z doby, kdy šel posunout i do strany)."""
+        return float((d or self.design()).layout.get(cat, (0.0, 0.0, 0.0))[1]) if cat in CENTERED else 0.0
+
+    def center_part(self, cat="interier"):
+        """Vrátí díl ze staršího projektu do středu auta."""
+        off = self.design().layout[cat]
+        self.move_part(cat, [off[0], 0.0, off[2]])
 
     def rotate_start(self, cat="heatbox"):
         """Stav před tažením otočného kroužku (otočení a kanály) – rotate_part pak počítá od něj, takže se

@@ -350,12 +350,22 @@ class TestBox(QWidget):
         c, s = self.step.car(), self.step.setup()
         name = " (%s)" % c["model"] if c else ""
         if kind == "test":
+            n = len(self.step.checked_nodes())
             return ["Krátký výpočet vybraného auta%s na hrubé síti." % name,
                     "Ověří, že je ve Fluentu nastavené to, co je zadané tady.",
-                    "Asi %s na jednom uzlu. Se dvěma uzly vyzkouší i společný výpočet." % ce.hours_text(
-                        self.step.test_hours())]
-        two, four, eight = [ce.hours_text(cbt.plan(cbt.study_jobs(s, n), n)["hours"]) for n in ("ab", "abcd",
-                                                                                                "abcdefgh")]
-        return ["Vybrané auto%s na třech sítích při %g m/s, od čtyř uzlů i na extra jemné." % (name, cc.FIRST_SPEED),
-                "Ukáže, jak moc výsledky závisí na síti a která síť stačí.",
-                "Na dvou uzlech asi %s, na čtyřech %s, na osmi %s." % (two, four, eight)]
+                    "Asi %s na jednom uzlu%s." % (ce.hours_text(self.step.test_hours(1)), ", %s na %d zaškrtnutých" % (
+                        ce.hours_text(self.step.test_hours()), n) if n > 1 else ""),
+                    "Na víc uzlech ověří i jejich společný výpočet."]
+        cells, took, top, more = self.step.cells(c, alone=True), [], None, ""
+        for n, word in ((2, "dvou"), (3, ""), (4, "čtyřech"), (6, ""), (8, "osmi"), (12, "dvanácti")):
+            nodes = "abcdefghijkl"[:n]
+            jobs = cbt.study_jobs(s, nodes, cells=cells)
+            finest = cbt.MESH_PRESETS[jobs[0]["slug"]]["label"] if jobs else top
+            if top and finest != top:                       # na víc uzlech se do studie vejde jemnější síť
+                more = ", od %s uzlů i na %sé" % ({3: "tří", 4: "čtyř"}.get(n, n), finest.lower()[:-1])
+            top = finest
+            if word and len(jobs) > 2:
+                took.append(word + " " + "uzlech asi " * (not took) + ce.hours_text(cbt.plan(jobs, nodes)["hours"]))
+        return ["Vybrané auto%s na třech sítích při %g m/s%s." % (name, cc.FIRST_SPEED, more),
+                "Ukáže, jak moc výsledky závisí na síti a která síť stačí."] + [
+                    "Na %s." % ", na ".join(took)] * bool(took)

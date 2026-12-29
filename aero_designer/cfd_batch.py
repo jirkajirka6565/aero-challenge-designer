@@ -705,8 +705,18 @@ while read -r item dir; do
   st=$(cat "$dir/state.json" 2>/dev/null | tr -d '\n')
   node=$(cat "claims/$item/node" 2>/dev/null)
   [ -z "$st" ] && st='null'
-  it=$(grep -oE '^>>   iterace [0-9]+' "$dir/log.solve" 2>/dev/null | tail -1 | grep -oE '[0-9]+$')
-  ph=$(grep -E '^>> FAZE' "$dir/log.mesh" "$dir/log.solve" 2>/dev/null | tail -1 | sed 's/.*FAZE: //' | tr -cd '[:alnum:] ._:/()+=,-' | head -c 120)
+  # dalsi rychlosti auta bezi zaroven ve slozkach cast_*: faze obou, iterace ta mensi (run_item.sh)
+  it=''; ph=''
+  for d in $(ls -d "$dir"/cast_[0-9] 2>/dev/null || echo "$dir"); do
+    if [ "$d" != "$dir" ]; then
+      ph=${ph:-cast}
+      grep -q '^>> HOTOVO' "$d/log.solve" 2>/dev/null && continue
+    fi
+    i=$(grep -oE '^>>   iterace [0-9]+' "$d/log.solve" 2>/dev/null | tail -1 | grep -oE '[0-9]+$')
+    p=$(grep -E '^>> FAZE' "$dir/log.mesh" "$d/log.solve" 2>/dev/null | tail -1 | sed 's/.*FAZE: //')
+    ph="$ph$(echo "${ph:+ }$p" | tr -cd '[:alnum:] ._:/()+=,-' | head -c 120)"
+    if [ -z "$it" ] || [ "${i:-0}" -lt "$it" ]; then it=$i; fi
+  done
   bad=$(grep -cE '"diverged": true|"mdot_avg": (NaN|-?Infinity|-?[0-9.]+e\+[0-9]{2,})|"q_hot": (NaN|-?Infinity)' "$dir/results/summary.json" 2>/dev/null)
   [ $first = 1 ] || echo ','
   first=0

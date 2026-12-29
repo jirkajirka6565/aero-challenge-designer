@@ -12,6 +12,7 @@ from PySide6.QtWidgets import QApplication, QFrame
 from . import car_batch as cbt
 from . import car_eval as ce
 from . import car_flow as cf
+from . import car_sep as cs
 from . import cfd_results as cr
 from .car_charts import field_values, heat_map, load_npz, plane_proj, slice_file
 from .car_results import cut_place
@@ -25,6 +26,8 @@ NO_FLOW = ("Tyto výsledky nemají uložený proud v okolí auta: proudnice nejd
 NO_MESH = "Síť výpočtu v řezech ve výsledcích není."
 ONE_MESH = "Síť je uložená jen ve výchozí poloze řezu. Bez sítě jde řez posunout kamkoli."
 LIGHT_NET = ("cp0", "temperature")       # veličiny, u kterých má volný proud tmavou barvu: síť se kreslí světle
+NO_SEP = "Odtržení z těchto výsledků poznat nejde, nemají uložený proud v okolí auta."
+NEAR_SEP = "Směr proudu je 2 mm od povrchu; bubliny tenčí než 2 mm tu nejsou vidět."
 NO_DUCTS = "Auto nemá kanály s heatboxem, proto tu není proud v nich ani teplota."
 _NEAR, _SHELL = {}, {}
 
@@ -38,7 +41,8 @@ def nice(x):
 def scale(field, row, t_inf):
     """(název, jednotka, od, do, barevná mapa) veličiny; pevné podle rychlosti v∞ a dynamického tlaku q."""
     v, q = row["v"], row["q"]
-    return {"cp": ("Součinitel tlaku Cp", "", -1.0, 1.0, "coolwarm"),
+    return {"sep": ("Proud u povrchu", "", -cs.HOLD, 2.0 * cs.HOLD, cs.color_map()),
+            "cp": ("Součinitel tlaku Cp", "", -1.0, 1.0, "coolwarm"),
             "cp0": ("Součinitel celkového tlaku", "", 0.0, 1.0, "viridis_r"),
             "velocity-magnitude": ("Rychlost", "m/s", 0.0, nice(1.4 * v), "viridis"),
             "temperature": ("Teplota", "°C", t_inf, t_inf + 6.0, heat_map()),
@@ -98,12 +102,16 @@ def surface_values(item, row, field, P):
 
 
 def load_surface(item, row, field):
-    """{"skin", "inside", "mesh": PolyData, "loc", "val": hodnoty v bodech | None} nebo None (geometrie chybí)."""
+    """{"skin", "inside", "mesh": PolyData, "loc", "val": hodnoty v bodech | None, "sep": odtržení (car_sep.state),
+    "arrows", "border": čáry k němu} nebo None (geometrie chybí)."""
     sh = shell(item)
     if sh is None:
         return None
-    val = surface_values(item, row, field, sh["points"]) if field and row else None
-    out = {"mesh": sh["mesh"], "loc": sh["loc"], "val": val}
+    sep = cs.state(item, row) if field == "sep" and row else None
+    val = surface_values(item, row, field, sh["points"]) if field and row and field != "sep" else sep and sep["val"]
+    out = {"mesh": sh["mesh"], "loc": sh["loc"], "val": val, "sep": sep}
+    if sep:
+        out.update(arrows=cs.arrows(sep), border=cs.border(sep))
     for k in ("skin", "inside"):
         m = sh[k].copy(deep=False) if sh[k] is not None else None
         if m is not None and val is not None:
@@ -194,11 +202,25 @@ class Legend(QFrame):
             p.setPen(QColor(K["muted"]))
             p.drawText(QRectF(x0, y, x1 - x0, 15), Qt.AlignVCenter, name)
             val = self.probe[1] if self.probe is not None and self.probe[0] == i else None
-            p.setFont(mono_font(8))
+            named = cmap == cs.color_map()                  # tři barvy se jmény místo čísel
+            p.setFont(ui_font(8.2) if named else mono_font(8))
             p.setPen(QColor(K["text"] if val is not None else K["dim"]))
             dec = 2 if hi - lo <= 5 else 1 if hi - lo <= 50 else 0
             p.drawText(QRectF(x0, y, x1 - x0, 15), Qt.AlignVCenter | Qt.AlignRight,
-                       ("%s %s" % (ce.num(val, dec), unit)).strip() if val is not None else unit)
+                       unit if val is None else cs.category(val) if named else
+                       ("%s %s" % (ce.num(val, dec), unit)).strip())
+            if named:
+                w = (x1 - x0) / 3.0
+                for k, (name, color) in enumerate(zip(cs.NAMES, cs.COLORS)):
+                    on = val is not None and cs.category(val) == name
+                    p.setPen(Qt.NoPen)
+                    p.setBrush(QColor(color))
+                    p.drawRoundedRect(QRectF(x0 + k * w + 1, y + 18, w - 2, 7), 2, 2)
+                    p.setFont(ui_font(7.6))
+                    p.setPen(QColor(K["text"] if on else K["muted"]))
+                    p.drawText(QRectF(x0 + k * w, y + 27, w, 13), Qt.AlignCenter, name)
+                y += self.ROW
+                continue
             g = QLinearGradient(x0, 0, x1, 0)
             cm = colormaps[cmap]
             for k in range(17):
@@ -283,7 +305,9 @@ class CarScene(QObject):
         self.surface = Layer(self, "Načítám povrch auta…", self._draw_surface)
         self.cuts = {a: Layer(self, "Počítám řez…", lambda data, x=a: self._draw_cut(x, data)) for a in "yzx"}
         self.lines = Layer(self, "Počítám proudnice…", self._draw_lines)
-        self.layers = (self.surface, *self.cuts.values(), self.lines)
+        self.back = Layer(self, "Hledám zpětný proud…", self._draw_back)
+        self.where = Layer(self, "Hledám místa odtržení…", panel.set_separation)
+        self.layers = (self.surface, *self.cuts.values(), self.lines, self.back, self.where)
         self._timer = QTimer(self, singleShot=True, interval=25, timeout=self.update)
         self._probe_timer = QTimer(self, singleShot=True, interval=40, timeout=self._probe)
         res.shownChanged.connect(self._soon)
@@ -350,6 +374,11 @@ class CarScene(QObject):
         surf = w["surf"] if row else ""
         self.surface.ask(base + (surf,), lambda: load_surface(item, row, surf),
                          surf and scale(surf, row, t_inf) or None)
+        sep = surf == "sep"
+        self.back.ask(base + ("back",) if sep and w["back"] else None, lambda: cs.back_flow(item, row))
+        good = e["m"]["good"]                               # místa odtržení při všech rychlostech
+        self.where.ask(base + ("where",) if sep else None, lambda: {
+            r["v"]: st["where"] for r in good for st in [cs.state(item, r)] if st})
         for a, lay in self.cuts.items():
             if row is None or a not in w["cuts"]:
                 lay.ask(None)
@@ -401,7 +430,11 @@ class CarScene(QObject):
             notes.append(ONE_MESH)
         if self.surface.data is not None and w["surf"]:
             if self.surface.data["val"] is None:
-                notes.append("Pole na povrchu ve výsledcích chybí.")
+                notes.append(NO_SEP if w["surf"] == "sep" else "Pole na povrchu ve výsledcích chybí.")
+            elif self.surface.data["sep"]:
+                notes.append("Šedé plochy se nehodnotí: za zadní stěnou je proud odtržený vždycky.")
+                if not self.surface.data["sep"]["exact"]:
+                    notes.append(NEAR_SEP)
             elif not np.isfinite(self.surface.data["val"]).all():
                 notes.append("Šedé plochy vzduch neobtéká.")
         return " ".join(notes)
@@ -424,6 +457,8 @@ class CarScene(QObject):
         return dict(scalars="v", cmap=sc[4], clim=sc[2:4])
 
     def _draw_surface(self, data):
+        for name, color, width in (("arrows", "#101510", 1.5), ("border", "#FFFFFF", 3.0)):
+            self._put(name, data and data.get(name), color=color, line_width=width, lighting=False)
         if data is None:
             self._drop("skin")
             return self._drop("inside")
@@ -434,6 +469,9 @@ class CarScene(QObject):
         for name in ("skin", "inside"):
             self._put(name, data[name], smooth_shading=False, **kw)
         self._style()
+
+    def _draw_back(self, data):
+        self._put("back", data, color=cs.COLORS[0], opacity=0.28, ambient=0.35, diffuse=0.65, specular=0.0)
 
     def _draw_cut(self, axis, data):
         lay = self.cuts[axis]

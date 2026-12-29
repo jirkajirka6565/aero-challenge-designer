@@ -39,7 +39,7 @@ UPSTREAM_H = 8.0         # doporučená řada je o tolik výšek před začátke
 FACE_X = 0.75            # plocha obrácená víc proti proudu nebo po proudu (|n_x|) vířič neunese
 WIDTH_LIM = (5.0, 200.0)
 
-EMPTY = {"vg": [], "curtain": {"on": False}}
+EMPTY = {"vg": [], "curtain": {"on": False}, "cowl": {"on": False}}
 VANE = -2                # číslo vířičů v owner uzavřené sítě (karoserie −1, kanály 0, 1, …)
 
 
@@ -48,13 +48,13 @@ def data_of(d):
     d = d or {}
     rows = [{"x": float(r.get("x", 0.0)), "s": abs(float(r.get("s", 0.0))), "w": float(r.get("w", 60.0))}
             for r in d.get("vg") or []]
-    return {"vg": rows, "curtain": {"on": bool((d.get("curtain") or {}).get("on"))}}
+    return {"vg": rows, **{k: {"on": bool((d.get(k) or {}).get("on"))} for k in ("curtain", "cowl")}}
 
 
 def active(d):
     """Má návrh nějaký experimentální prvek?"""
     d = data_of(d)
-    return bool(d["vg"]) or d["curtain"]["on"]
+    return bool(d["vg"]) or d["curtain"]["on"] or d["cowl"]["on"]
 
 
 def _unit(v):
@@ -223,7 +223,7 @@ class Skin:
 
 
 _LOCK = threading.RLock()       # stejný tvar počítá jen jedno vlákno, ostatní počkají na výsledek
-_SKIN, _ROWS, _CURTAIN = {}, {}, {}
+_SKIN, _ROWS, _CURTAIN, _COWLS = {}, {}, {}, {}
 
 
 def _remember(cache, key, make, size):
@@ -415,6 +415,8 @@ def _fits(design, sk, vanes):
     bad = np.zeros(len(Q), bool)
     for cx, cz, rin, rout, yt in design.arch_params():
         bad |= (np.hypot(Q[:, 0] - cx, Q[:, 2] - cz) < rout + 0.5) & (np.abs(Q[:, 1]) > yt - 1.0)
+    for c in design.cowls:                                         # pod hřbetem za sáním a těsně u něj
+        bad |= c.field(Q) < 0.8
     for ch in design.tubes:
         for g in ch.geoms() if ch is not None else ():
             for k in (0.0, 0.2, 0.4, 0.6) if g.get("scoop") else (0.0,):     # hrdlo vyčnívá a může lamelu převisnout
@@ -938,13 +940,14 @@ def _curtain(design, sk, arch, facing):
 
 # ---------------------------------------------------------------- vyhodnocení pro návrh
 def _key(design):
-    """Podpis všeho, na čem vířiče a clona závisí (tvar karoserie, kanály, poloha dílů, clona)."""
+    """Podpis všeho, na čem vířiče, clona a hřbety hrdel závisí (tvar karoserie, kanály, poloha dílů, clona, hřbety)."""
     k = design.__dict__.get("_exp_key")
     if k is None:
         import json
-        d = design.data
+        d, x = design.data, data_of(design.data.get("experiments"))
         k = design._exp_key = design.body_key() + json.dumps(
-            [d.get("channels"), d.get("layout"), data_of(d.get("experiments"))["curtain"]], sort_keys=True, default=str)
+            [d.get("channels"), d.get("layout"), x["curtain"]] + ([x["cowl"]] if x["cowl"]["on"] else []),
+            sort_keys=True, default=str)
     return k
 
 
@@ -1009,13 +1012,31 @@ def curtain_of(design):
     return _remember(_CURTAIN, _key(design), make, 8)
 
 
+def cowls_of(design):
+    """Vyhlazená sací hrdla návrhu [cowl.Cowl]; vypnuté = prázdný seznam."""
+    if not data_of(design.data.get("experiments"))["cowl"]["on"]:
+        return []
+
+    def make():
+        from . import cowl
+        try:
+            return cowl.build(design)
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
+            c = cowl.Cowl("")
+            c.problem = "Sání se na tomhle tvaru nepodařilo vyhladit."
+            return [c]
+    return _remember(_COWLS, _key(design), make, 8)
+
+
 def ready(design):
-    """(řady, clona), když už jsou spočítané, jinak None – pro okno, které nesmí čekat."""
+    """(řady, clona, vyhlazená hrdla), když už jsou spočítané, jinak None – pro okno, které nesmí čekat."""
     d = data_of(design.data.get("experiments"))
     vg = d["vg"]
     rows = _ROWS.get(_all_key(design, vg)) if len(vg) > 1 else [_ROWS.get(_row_key(design, r)) for r in vg]
     c = _CURTAIN.get(_key(design)) if d["curtain"]["on"] else Curtain()
-    return None if c is None or rows is None or None in rows else (rows, c)
+    h = _COWLS.get(_key(design)) if d["cowl"]["on"] else []
+    return None if c is None or h is None or rows is None or None in rows else (rows, c, h)
 
 
 def row_mesh(design, row):

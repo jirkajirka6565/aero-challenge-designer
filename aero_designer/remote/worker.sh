@@ -10,8 +10,8 @@
 #  Navrh s MEM_GB v item.env (cele auto) vezme jen uzel s dost pameti; vynechane se pocitaji do "small" ve workers/.
 #
 #  Skupina uzlu, ktere pocitaji jeden navrh spolecne:  worker.sh <id> <jader> n03,n04 <znacka>  spusteny se stejnymi
-#  argumenty na kazdem z nich. Prvni skupinu vede: bere navrhy, ktere se do pameti jednoho uzlu nevejdou (NODES nebo
-#  NODES_TEST v item.env), s GROUP_ALL=1 vsechny, a run_item.sh k vypoctu pouzije i ostatni uzly; ty do te doby jen
+#  argumenty na kazdem z nich. Prvni skupinu vede: bere navrhy, ktere se do pameti jednoho uzlu nevejdou (NODES
+#  v item.env), s GROUP_ALL=1 vsechny, a run_item.sh k vypoctu pouzije i ostatni uzly; ty do te doby jen
 #  cekaji. Potom skupinu rozpusti (soubor claims/.<prvni>.<znacka>) a zbyle navrhy si uz bere kazdy uzel sam. Navrhy,
 #  ktere na konci zbyly, protoze potrebuji vetsi skupinu, se pocitaji do "few".
 #  HOLD=1 (davky aut): uzel zustane pro ostatni obsazeny po celou dobu, co worker bezi (hold).
@@ -57,8 +57,7 @@ take() {   # spocita navrhy, ktere jeste nikdo nema; $1 = kolik uzlu dostanou (1
         nodes=$(val "$dir" NODES); nodes=${nodes:-1}
         need=$(val "$dir" MEM_GB)
         [ "$nodes" -gt "$size" ] && continue
-        [ "$size" -gt 1 ] && [ "$nodes" = 1 ] && [ "${GROUP_ALL:-0}" != 1 ] && \
-            [ "$(val "$dir" NODES_TEST)" != 1 ] && continue
+        [ "$size" -gt 1 ] && [ "$nodes" = 1 ] && [ "${GROUP_ALL:-0}" != 1 ] && continue
         if [ -n "$need" ] && [ -n "$MEM" ] && [ "$MEM" -lt "$need" ]; then
             say "ma $MEM GB pameti, $item potrebuje $need GB - vynechava"
             SMALL=$((SMALL + 1)); continue

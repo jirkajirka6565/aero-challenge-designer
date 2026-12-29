@@ -402,8 +402,8 @@ class CarStep(QObject):
 
     def cells(self, c, alone=False):
         """{síť: počet buněk [mil.]} auta c podle poslední kontroly geometrie; {} = zatím neznámý, odhady počítají
-        s běžným autem. K tomu jemnější místa u vířičů a clon, které má ono nebo jiné zaškrtnuté auto se stejnou karoserií
-        (cbt.same_body; alone = počítá se samo)."""
+        s běžným autem. K tomu jemnější místa u vířičů a clon, které má ono nebo jiné zaškrtnuté auto se stejnou
+        karoserií (cbt.same_body; alone = počítá se samo)."""
         if c is None:
             return {}
         s = self.setup()
@@ -452,9 +452,12 @@ class CarStep(QObject):
         if why:
             return why
         p, jobs = self.plan()
+        label, nodes = cbt.mesh_preset(self.setup()["mesh"])["label"], self.checked_nodes()
+        big = [c["model"] for c, j in zip(self.checked(), jobs) if cbt.too_big(j)]
+        if big:
+            return "%s síť by se při vzniku nevešla do paměti uzlu (%s). Vyber hrubší." % (label, cb.and_list(big))
         if p["groups"]:
             return ""
-        label, nodes = cbt.mesh_preset(self.setup()["mesh"])["label"], self.checked_nodes()
         j = min(jobs, key=lambda j: j["nodes"])
         if j["nodes"] == 1:
             return "Uzel %s má na %s síť málo paměti, zaškrtni jiný (vlevo dole)." % (
@@ -478,15 +481,19 @@ class CarStep(QObject):
         jobs = [cbt.job(c["key"], s, cells=self.cells(c).get(s["mesh"])) for c in self.checked()]
         return cbt.plan(jobs, self.checked_nodes(), pair=self.pair_works()), jobs
 
-    def pair_test(self):
-        """Co ví poslední Test simulací o výpočtu přes víc uzlů: (funguje, None = nezkoušel se; věta do dotazu)."""
+    def pair_test(self, size=2):
+        """Co ví poslední Test simulací o výpočtu jednoho auta na size uzlech: (funguje, None = nezkoušel se; věta do
+        dotazu)."""
         last = cbt.last_test("test")
         pair = (car_test.report(last) or {}).get("pair") if last else None
-        if pair is None:
-            return None, ("Výpočet přes víc uzlů zatím není vyzkoušený. Ověří ho Test simulací se dvěma zaškrtnutými "
-                          "uzly (asi %s)." % ce.hours_text(self.test_hours()))
-        return pair["ok"], "" if pair["ok"] else (
-            "Výpočet přes víc uzlů v posledním Testu simulací nefungoval: %s" % pair["text"])
+        if pair and not pair["ok"]:
+            return False, "Výpočet přes víc uzlů v posledním Testu simulací nefungoval: %s" % pair["text"]
+        known = pair.get("nodes") or 2 if pair else 0
+        if known >= size:
+            return True, ""
+        return True if pair else None, "%s ověří ho Test simulací na stejných uzlech (asi %s)." % (
+            "Společný výpočet je zatím vyzkoušený jen na %s, na víc" % plural(known, "uzlu", "uzlech", "uzlech")
+            if pair else "Výpočet přes víc uzlů zatím není vyzkoušený,", ce.hours_text(self.test_hours()))
 
     def pair_works(self):
         """Smí víc uzlů počítat i auto, které to nutně nepotřebuje? Ne, když to v posledním testu nefungovalo."""
@@ -502,8 +509,7 @@ class CarStep(QObject):
         return "%s %s %s, %s." % ("Uzly" if many else "Uzel", cb.and_list(idle), "zůstanou volné" if many else
                                   "zůstane volný", "na tuhle síť %s málo paměti" % ("mají" if many else "má")
                                   if set(idle) <= set(weak) else
-                                  "víc než %d uzly už výpočet jednoho auta skoro nezrychlí" % cbt.MAX_GROUP
-                                  if self.pair_works() else
+                                  "víc uzlů už výpočet jednoho auta skoro nezrychlí" if self.pair_works() else
                                   "výpočet přes víc uzlů v posledním Testu simulací nefungoval")
 
     def send(self, win):
@@ -513,10 +519,14 @@ class CarStep(QObject):
         p, jobs = self.plan()
         size, nodes = max(p["on"].values()), self.checked_nodes()
         how = "%s počítá jeden uzel." % ("Každé auto" if len(cars) > 1 else "Auto")
-        if max(j["nodes"] for j in jobs) > 1:
+        if size > 1 and len(cars) == 1:
+            how = "Auto počítají všechny uzly společně."
+        elif max(j["nodes"] for j in jobs) > 1:
             how = "Co se do paměti jednoho uzlu nevejde, počítají společně uzly spojené znaménkem plus."
         elif size > 1:
             how = "Uzlů je víc než aut, proto jedno auto počítají společně uzly spojené znaménkem plus."
+        if size >= cbt.SPLIT_FROM and len(s["speeds"]) > 2:
+            how += " Nejdřív všechny %g m/s, potom další dvě rychlosti zároveň." % cc.FIRST_SPEED
         took = [j["hours"][min(p["on"][j["slug"]], max(j["hours"]))] for j in jobs if j["slug"] in p["on"]]
         one = ce.hours_text((min(t[0] for t in took), max(t[1] for t in took)))
         text = ("Odeslat na Chronos %s?\n\n%s\n\nRychlosti %s m/s, síť %s, %s.\nUzly: %s.\n\n%s %s "
@@ -526,6 +536,8 @@ class CarStep(QObject):
                    cc.TURB_MODELS[s["turb"]], cbt.nodes_text(p["groups"]), how,
                    "Jedno auto potrvá asi %s, celá dávka asi %s." % (one, ce.hours_text(p["hours"])) if len(cars) > 1
                    else "Potrvá to asi %s." % one))
+        fewer = jobs[0]["hours"].get(4) if len(jobs) == 1 and size > 4 else None
+        text += "" if fewer is None else " Na 4 uzlech by to bylo asi %s." % ce.hours_text(fewer)
         if p["wait"]:
             text += "\n\nNa zaškrtnuté uzly se nevejde %s – zůstane ve frontě, dokud nezaškrtneš další." % cb.and_list(
                 [c["model"] for c in cars if c["key"] in p["wait"]])
@@ -533,7 +545,7 @@ class CarStep(QObject):
         text += "\n\n" * bool(idle) + idle
         if [v for v in cc.SPEEDS if v not in s["speeds"]]:
             text += "\n\nBez všech tří rychlostí (25, 35, 45 m/s) nepůjde spočítat součet odporu ani stabilita."
-        works, note = self.pair_test() if size > 1 else (True, "")
+        works, note = self.pair_test(size) if size > 1 else (True, "")
         why = self.test_note("dávka", size > 1)
         text += "\n\n" * bool(why) + why
         if works is False or not why:
@@ -562,11 +574,13 @@ class CarStep(QObject):
         self._prepare("send", "Odeslání dávky", "Připravuji %s…" % plural(len(cars), "auto", "auta", "aut"),
                       lambda p, stop: cbt.prepare_batch(ctrl, cars, s, p, stop, designs=designs), ready)
 
-    def test_hours(self):
-        """Odhad doby Testu simulací [h], i se zkouškou opatrného opakování a výpočtu přes dva uzly na konci."""
+    def test_hours(self, nodes=None):
+        """Odhad doby Testu simulací [h] na zaškrtnutých uzlech (nebo na nodes uzlech), i se zkouškou opatrného
+        opakování na konci."""
         e = cbt.estimate(dict(self.setup(), speeds=list(cc.SPEEDS)), cbt.TEST_MESH, cbt.TEST_ITER,
-                         cells=self.cells(self.car(), alone=True).get(cbt.TEST_MESH))
-        return e["hours"] + e["s_per_iter"] * (40 + 60 * (len(self.checked_nodes()) > 1)) / 3600.0
+                         min(max(nodes or len(self.checked_nodes()), 1), cbt.MAX_GROUP),
+                         self.cells(self.car(), alone=True).get(cbt.TEST_MESH), cbt.TEST_SPLIT)
+        return e["hours"] + e["s_per_iter"] * 40 / 3600.0
 
     def test_note(self, what, many):
         """Odstavec do dotazu před odesláním (what = "dávka" nebo "studie"): proč nejdřív pustit Test simulací, nebo "".
@@ -581,23 +595,25 @@ class CarStep(QObject):
                         "běžel ještě s jinými sítěmi" if old else "skončil chybou" if done else
                         "ještě není hotový a stažený" if last else "ještě neproběhl", "nový" if done else "ten",
                         ce.hours_text(self.test_hours()), what,
-                        " Se dvěma zaškrtnutými uzly ověří i výpočet přes víc uzlů." if many else ""))
+                        " Na stejných uzlech ověří i jejich společný výpočet." if many else ""))
         if rep.get("no_study"):
             return "Podle posledního Testu simulací ji zatím nespouštěj: %s." % rep["no_study"]
         return ""
 
     def send_test(self, win):
-        """Test simulací s vybraným autem na prvním zaškrtnutém uzlu; druhý se použije na zkoušku více uzlů."""
-        c, nodes, s = self.car(), self.checked_nodes(), self.setup()
+        """Test simulací s vybraným autem na zaškrtnutých uzlech, všechny počítají společně jako v dávce."""
+        c, nodes, s = self.car(), self.checked_nodes()[:cbt.MAX_GROUP], self.setup()
         if c is None or self.busy is not None or self.blocker_test():
             return
-        text = ("Spustit Test simulací na uzlu %s?\n\nAuto: %s\nHrubá síť a zkrácený výpočet při 25, 35 a 45 m/s, asi "
+        many = len(nodes) > 1
+        text = ("Spustit Test simulací na %s %s?\n\nAuto: %s\nHrubá síť a zkrácený výpočet při 25, 35 a 45 m/s, asi "
                 "%s.\n\nPo stažení aplikace porovná zadání s tím, co je opravdu nastavené ve Fluentu, a zkontroluje "
                 "síť, síly, teplo, exporty i opatrné opakování, které přijde na řadu po divergenci.\n\n" % (
-                    nodes[0], c["label"], ce.hours_text(self.test_hours())))
-        text += ("Na konci se krátce vyzkouší výpočet přes oba uzly, %s + %s. Druhý uzel do té doby čeká, ale zůstane "
-                 "zabraný." % (nodes[0], nodes[1]) if len(nodes) > 1 else
-            "Když zaškrtneš dva uzly, vyzkouší se i výpočet přes víc uzlů, který potřebují nejjemnější sítě.")
+                    "uzlech" if many else "uzlu", " + ".join(nodes), c["label"], ce.hours_text(self.test_hours())))
+        text += ("Všechny uzly počítají společně, nejdřív %g m/s a potom další dvě rychlosti zároveň. Test tak ověří "
+                 "i jejich spojení a licence pro %d jader." % (cc.FIRST_SPEED, len(nodes) * s["np"]) if many else
+                 "Když zaškrtneš víc uzlů, budou počítat společně a ověří se i jejich spojení. Nejlepší jsou stejné "
+                 "uzly, na kterých potom poběží dávka.")
         design, ctrl = cbt.design_of(self.ctrl, c), self.ctrl
         self._send_one("test", win, text, nodes, lambda p, stop: cbt.prepare_test(ctrl, c, s, p, stop, design=design))
 
@@ -605,18 +621,21 @@ class CarStep(QObject):
         """Convergence study na zaškrtnutých uzlech: (výpočty – cbt.study_jobs, jejich rozdělení – cbt.plan, poznámka
         do dotazu o výpočtu přes víc uzlů, kolik uzlů by přidalo extra jemnou síť – věta). Když výpočet přes víc uzlů
         v posledním testu nefungoval, zůstanou sítě, které se vejdou na jeden uzel."""
-        s, nodes, (works, note) = self.setup(), self.checked_nodes(), self.pair_test()
+        s, nodes, pair = self.setup(), self.checked_nodes(), self.pair_works()
         cells = self.cells(self.car(), alone=True)
-        jobs = cbt.study_jobs(s, nodes, works is not False, cells)
-        p = cbt.plan(jobs, nodes, pair=works is not False)
-        if works is False:
+        jobs = cbt.study_jobs(s, nodes, pair, cells)
+        p = cbt.plan(jobs, nodes, pair=pair)
+        if not pair:
             many = any(j["nodes"] > 1 for j in cbt.study_jobs(s, nodes, cells=cells))
-            return jobs, p, (note + " Studie proto použije jen sítě, které se vejdou na jeden uzel.") * many, ""
+            return jobs, p, (self.pair_test()[1] + " Studie proto použije jen sítě, které se vejdou na jeden uzel."
+                             ) * many, ""
+        size = max(p["on"].values(), default=1)
         extra = cbt.job("", cbt.study_setup(s), "extra", cbt.STUDY_ITER, cells=cells.get("extra"))
-        more = "" if cbt.fits(extra, nodes) else "Se %s by v ní byla i extra jemná síť (asi %s mil. buněk)." % (
+        more = "" if cbt.fits(extra, nodes) or cbt.too_big(extra) else (
+            "Se %s by v ní byla i extra jemná síť (asi %s mil. buněk).") % (
             {3: "třemi uzly", 4: "čtyřmi uzly"}.get(extra["nodes"], "%d uzly" % extra["nodes"]),
             ce.num(extra["cells"], 0))
-        return jobs, p, note if max(p["on"].values(), default=1) > 1 else "", more
+        return jobs, p, self.pair_test(size)[1] if size > 1 else "", more
 
     def send_study(self, win):
         """Convergence study: vybrané auto na třech nebo čtyřech sítích, každá na vlastním uzlu nebo skupině uzlů (na

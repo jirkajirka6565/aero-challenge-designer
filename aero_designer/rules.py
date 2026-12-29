@@ -95,6 +95,9 @@ def check(design, plat):
         tips = [v.O + a * v.u + b * v.v + v.height(a) * v.n for v in vanes for a in (-v.len / 2, v.len / 2)
                 for b in (-v.t / 2, v.t / 2)]
         V = np.vstack([V, tips])
+    cowls = [c.visible(d) for c in d.cowls]          # stejně tak hřbety za sacími hrdly
+    if cowls:
+        V = np.vstack([V, *cowls])
 
     # ---- obrys: horní nad spodním (křivky z řídicích bodů). Konec smí být špičatý (horní křivka sejde ke spodní,
     # šikmá úsečka konce) – u konců jen nesmí obrys protnout, jinde je výška aspoň 1 mm.
@@ -282,6 +285,7 @@ def _deep_inside(plat, cat, pose, P, depth=0.5):
 
 
 def _channels_rule(d, plat, chs):
+    from .cut import with_neck
     fails, warns, fpts, wpts = [], [], [], []
     tmin = np.inf
     for ch in chs:
@@ -293,10 +297,13 @@ def _channels_rule(d, plat, chs):
             sv = ch.s[::step]
             keep = (sv > rad[0] + 1.0) & (sv < ch.length - rad[-1] - 1.0)
             # hrdlo se stěnou smí z karoserie vystupovat (stěna je součástí karoserie)
-            if ch.end_mode("a") == "scoop":
-                keep &= sv > 0.5 * ch.length
-            if ch.end_mode("b") == "scoop":
-                keep &= sv < 0.5 * ch.length
+            g = with_neck(d, ch.geoms()[mi])
+            if g.get("reach"):
+                far = np.concatenate([[0.0], np.linalg.norm(np.diff(g["C"], axis=0), axis=1).cumsum()])
+                if "a" in g["reach"]:
+                    keep &= sv > max(0.5 * ch.length, far[g["reach"]["a"]])
+                if "b" in g["reach"]:
+                    keep &= sv < min(0.5 * ch.length, far[g["reach"]["b"]])
             if keep.any():
                 P = R[keep].reshape(-1, 3)
                 inside, clear = _enclosure(d, P, len(P), res=2.5)

@@ -486,17 +486,79 @@ def _strip(rings, closed_u=True):
     return pv.PolyData(rings.reshape(-1, 3), np.concatenate(f))
 
 
+NECK_DEEP = 0.5      # jak hluboko pod povrchem [mm] musí být vnější stěna hrdla, aby hrdlo mohlo skončit
+
+
+def with_neck(design, g):
+    """Kanál, jehož hrdlo sahá tak daleko, dokud z karoserie vyčnívá: nejmíň do půlky délky, u plochého kanálu pod
+    klesající střechou i dál ("reach": poslední průřez hrdla). Jinak by v karoserii zbyla škvíra za koncem stěny."""
+    if not g.get("scoop"):
+        return g
+    n, scoop, reach = len(g["C"]), {}, {}
+    for w, (t, _c, _t) in g["scoop"].items():
+        def deep(idx, t=t):
+            W = _ring_world(g, idx, _offset(g["R"][idx], t))
+            return body_field(design, W.reshape(-1, 3)).reshape(W.shape[:2]).max(axis=1) < -NECK_DEEP
+        im = n // 2
+        if not deep(np.array([im]))[0]:
+            ok = np.nonzero(deep(np.arange(n)))[0]
+            if len(g["scoop"]) == 1:                         # od ústí dál; když se neschová nikde, až na konec
+                ok = ok[ok > im] if w == "a" else ok[ok < im]
+                im = (n - 1 if w == "a" else 0) if not len(ok) else int(ok[0] if w == "a" else ok[-1])
+            elif len(ok):
+                im = int(ok[np.argmin(np.abs(ok - im))])
+        reach[w], scoop[w] = im, (t, g["C"][im].copy(), g["T"][im].copy())
+    return dict(g, scoop=scoop, reach=reach)
+
+
+def _half(g, which):
+    """Indexy průřezů té části kanálu, která patří hrdlu na konci which (viz with_neck)."""
+    n = len(g["C"])
+    im = g.get("reach", {}).get(which, n // 2)
+    return np.arange(0, im + 1) if which == "a" else np.arange(im, n)
+
+
+def _neck(g, which, t):
+    """Hrdlo i s vnitřkem jako těleso: kanál zvětšený o tloušťku stěny t."""
+    idx = _half(g, which)
+    return dict({k: g[k][idx] for k in ("C", "T", "U", "V")}, R=_offset(g["R"][idx], t), caps=(True, True))
+
+
+def _twins(groups):
+    """{id trubky: (id jejího zrcadla, na které straně osy auta leží)} pro kanály, jejichž zrcadlo je přesné (blízko
+    heatboxu mimo osu není) a jen se jich dotýká (Channel.divider)."""
+    out = {}
+    for _ci, gs in groups:
+        if len(gs) == 2 and gs[0].get("divider") and np.allclose(gs[0]["C"][:, 1], -gs[1]["C"][:, 1], atol=1e-9):
+            side = -1.0 if np.median(gs[0]["C"][:, 1]) < 0 else 1.0
+            out[id(gs[0])], out[id(gs[1])] = (id(gs[1]), side), (id(gs[0]), -side)
+    return out
+
+
+def _mouth(g, which, rows=8):
+    """Plocha ústí hrdla (koncový průřez kanálu)."""
+    e = 0 if which == "a" else -1
+    return _disc(_ring_world(g, np.array([e]), g["R"][[e]])[0], rows)
+
+
+def _disc(ring, rows=8):
+    """Rovinná plocha uvnitř prstence bodů."""
+    c = ring.mean(axis=0)
+    return _strip(c + (ring - c) * np.linspace(0.0, 1.0, rows)[:, None, None])
+
+
 def scoop_shell(g, which, t):
     """Vnější stěna hrdla a obruba v ústí (ještě neořezané karoserií)."""
-    n = len(g["C"])
-    im = n // 2
-    idx = np.arange(0, im + 1) if which == "a" else np.arange(im, n)
+    idx = _half(g, which)
     R = g["R"][idx]
     outer = _ring_world(g, idx, _offset(R, t))
     inner = _ring_world(g, idx, R)
     e = 0 if which == "a" else -1
     lip = np.stack([inner[e], outer[e]]) if which == "a" else np.stack([outer[e], inner[e]])
-    m = _strip(outer).merge(_strip(lip))
+    return _smooth(_strip(outer).merge(_strip(lip)))
+
+
+def _smooth(m):
     return m.compute_normals(point_normals=True, cell_normals=False, split_vertices=False,
                              auto_orient_normals=False, consistent_normals=False)
 
@@ -544,6 +606,46 @@ def _densify(R, step=0.6):
 TIE = 0.02    # export: stěna pozdější trubky končí o kousek před dřívější (splývající stěny drží jen jedna)
 
 
+def _cowl_parts(cowl, part, clip, bf, tf, others, mates, ov, closed, check=None):
+    """Díly vyhlazeného hrdla: oblá obruba ústí jednoho kanálu a u prvního z dvojice i hřbet se zadní stěnou (Cowl).
+    others = ostatní trubky, mates = které z nich patří ke stejnému hřbetu."""
+    import pyvista as pv
+
+    def free(W):
+        """Vzdálenost od cizích kanálů (záporná uvnitř)."""
+        f = np.full(len(W), FAR)
+        for g, mate in zip(others, mates):
+            m = np.zeros(len(W), bool) if mate else _bbox_mask(W, [g])
+            if m.any():
+                f[m] = np.minimum(f[m], tf(g, W[m]))
+        return f
+
+    def trim(m, *fields):
+        """Ořez jedním polem po druhém, aby rohy, kde se hrany řezu potkají, zůstaly přesné."""
+        for flat, f in fields:                        # (rovina, pole); řez rovinou je přesný i bez zjemnění
+            if closed and m.n_cells and not flat:
+                m = _refine_band(m, f, h=0.6, check=check)
+            m = clip(m, f, True, band=1.5, nsub=0 if closed else 1).triangulate() if m.n_cells else m
+        return m
+    out = []
+    lip = _smooth(_strip(part["lip"]))
+    if np.asarray(lip.point_data["Normals"])[:, 0].mean() > 0:                      # obruba míří proti proudu
+        lip = _smooth(_strip(part["lip"][:, ::-1]))
+    half = [(True, lambda W: part["side"] * W[:, 1])] if len(cowl.members) == 2 else []
+    out.append(trim(lip, *half, (False, free)))
+    if part is cowl.members[0]:
+        back = _smooth(_strip(cowl.rings[:, ::-1]))
+        out.append(trim(back, *([(True, lambda W: -cowl.beyond(W))] if cowl.whole else []),
+                        (False, lambda W: bf(W) + ov), (False, free)))
+        if cowl.whole:                                                              # zadní stěna hřbetu v rovině zádě
+            P, F = cowl.sheet()
+            m = _smooth(pv.PolyData(P, np.column_stack([np.full(len(F), 3), F]).ravel()))
+            ahead = np.array([0.05, 0.0, 0.0])                # v samotné rovině by vzdálenost od karoserie byla nula
+            out.append(trim(m, (False, lambda W: -cowl.inside(W)), (False, lambda W: bf(W - ahead) + ov),
+                            (False, free)))
+    return [m for m in out if m.n_cells]
+
+
 def _build(design, body, channels, cancel=None, closed=False):
     """Díly řezu: (karoserie s otvory, [(index kanálu, stěna jedné trubky)], [díly přidané ke karoserii]) nebo None.
 
@@ -555,7 +657,7 @@ def _build(design, body, channels, cancel=None, closed=False):
     def check():
         if cancel is not None and cancel():
             raise Cancelled()
-    groups = [(ci, ch.geoms()) for ci, ch in enumerate(channels) if ch is not None]
+    groups = [(ci, [with_neck(design, g) for g in ch.geoms()]) for ci, ch in enumerate(channels) if ch is not None]
     if not groups:
         return None
     ov = 0.0 if closed else EDGE_OVERLAP
@@ -566,7 +668,12 @@ def _build(design, body, channels, cancel=None, closed=False):
                   for ci, gs in groups]
     allg = [g for _, gs in groups for g in gs]
     order = {id(g): i for i, g in enumerate(allg)}
+    # vyhlazená sací hrdla (cowl): místo rovné obruby a stěny hrdla mají oblou obrubu a hřbet až na konec zádě
+    keys = {(ci, gi): id(g) for ci, gs in groups for gi, g in enumerate(gs)}
+    cowls = {keys[m["key"]]: (c, m) for c in design.cowls for m in c.members if m["key"] in keys}
     nacas = [g["naca"] for g in allg if g.get("naca") is not None]
+    necks = [(id(g), w_, _neck(g, w_, t_)) for g in allg for w_, (t_, _c, _t) in (g.get("scoop") or {}).items()]
+    twins = _twins(groups)
     if closed:
         check()
         sdf = {id(g): _Sdf(_tube_surface(dict(g, caps=(True, True)))) for g in allg}
@@ -578,22 +685,13 @@ def _build(design, body, channels, cancel=None, closed=False):
 
         def bf(W):
             return body_sdf(W)
-        # vnější stěna sacího hrdla jako těleso (trubka zvětšená o tloušťku stěny, jen v části hrdla)
-        outer = []
-        for g in allg:
-            for w_, (t_, cm, tm) in (g.get("scoop") or {}).items():
-                n = len(g["C"])
-                idx = np.arange(0, n // 2 + 1) if w_ == "a" else np.arange(n // 2, n)
-                go = {k: g[k][idx] for k in ("C", "U", "V")}
-                go["R"] = _offset(g["R"][idx], t_)
-                go["caps"] = (True, True)
-                outer.append(_Sdf(_tube_surface(go)))
+        outer = [cowls[i][0].field if i in cowls else _Sdf(_tube_surface(nk)) for i, _w, nk in necks]
     else:
         tf = tube_field
 
         def bf(W):
             return body_field(design, W)
-        outer = []
+        outer = [cowls[i][0].field if i in cowls else lambda W, nk=nk: tube_field(nk, W) for i, _w, nk in necks]
 
     def tubes(Q):
         f = np.full(len(Q), FAR)
@@ -605,9 +703,10 @@ def _build(design, body, channels, cancel=None, closed=False):
             f[near] = fq
         for nc in nacas:
             f = np.minimum(f, naca_field(design, nc, Q, throat=throat))
-        for so in outer:
+        for so in outer if closed else ():
             f = np.minimum(f, so(Q))
         return f
+
     def clip(mesh, fld, keep_positive, band=2.5, nsub=2):
         check()
         if closed:
@@ -626,16 +725,23 @@ def _build(design, body, channels, cancel=None, closed=False):
         for g in gs:
             check()
             tg = g
+            cowl, part = cowls.get(id(g), (None, None))
+            if cowl is not None:                              # kus stěny u ústí nahradí oblá obruba
+                tg = dict(g, **part["start"])
+                tg["R"] = _densify(tg["R"]) if closed else tg["R"]
             if closed:      # záslepky všude kromě ústí hrdla (ty, které leží mimo karoserii, ořez odstraní)
-                tg = dict(g, caps=tuple(w_ not in (g.get("scoop") or {}) for w_ in ("a", "b")))
+                tg = dict(tg, caps=tuple(w_ not in (g.get("scoop") or {}) for w_ in ("a", "b")))
             surf = _tube_surface(tg).triangulate().compute_normals(
                 point_normals=True, cell_normals=False, split_vertices=False, auto_orient_normals=False,
                 consistent_normals=False)
             others = [g2 for g2 in allg if g2 is not g]
 
-            def field(W, others=others, g=g):
+            def field(W, others=others, g=g, mouth=False):
                 fw = bf(W)
-                for w_, (t_, cm, tm) in (g.get("scoop") or {}).items():
+                for (i_, _w, _n), so in zip(necks, outer) if closed else ():    # i stěna cizího hrdla je materiál
+                    if i_ != id(g):
+                        fw = np.minimum(fw, so(W) + TIE)
+                for w_, (t_, cm, tm) in () if mouth else (g.get("scoop") or {}).items():
                     zone = ((W - cm) @ tm < 0) if w_ == "a" else ((W - cm) @ tm >= 0)
                     fw = np.where(zone, np.minimum(fw, -1.0), fw)     # vnitřek hrdla i nad karoserií
                 for g2 in others:
@@ -653,16 +759,40 @@ def _build(design, body, channels, cancel=None, closed=False):
             if w.n_cells:
                 walls.append((ci, w))
             # vnější stěna hrdla a obruba patří ke karoserii (sjednocení, ne výřez)
-            for w_, (t_, cm, tm) in (g.get("scoop") or {}).items():
+            if cowl is not None:
+                mates = [id(g2) in cowls and cowls[id(g2)][0] is cowl for g2 in others]
+                extra_body += _cowl_parts(cowl, part, clip, bf, tf, others, mates, ov, closed, check)
+                if closed:
+                    q = part["side"] if len(cowl.members) == 2 else None         # dvojici dělí rovina souměrnosti
+                    w = clip(_disc(part["lip"][-1]), lambda W, f=field, q=q: f(W, mouth=True) if q is None else
+                             np.maximum(f(W, mouth=True), -q * W[:, 1]), False)
+                    if w.n_cells:
+                        walls.append((ci, w))
+            for w_, (t_, cm, tm) in (g.get("scoop") or {}).items() if cowl is None else ():
                 check()
+                if closed:      # kde ústí sahá pod povrch karoserie (dno hrdla na střeše), má kanál stěnu i v něm
+                    w = clip(_mouth(g, w_), lambda W, f=field: f(W, mouth=True), False)
+                    if w.n_cells:
+                        walls.append((ci, w))
                 shell = scoop_shell(g, w_, t_)
 
-                def sfield(W, others=others):
+                def sfield(W, others=others, me=(id(g), w_)):
                     f2 = bf(W)
                     for g2 in others:
                         m = _bbox_mask(W, [g2])
                         if m.any():
                             f2[m] = np.minimum(f2[m], tf(g2, W[m]))
+                    # hrdla, která se překrývají, jsou jedno těleso: sání a jeho zrcadlo rozdělí rovina souměrnosti,
+                    # z jiných drží plochy ležící přesně na sobě jen to dřívější
+                    at = [nk[:2] for nk in necks].index(me)
+                    twin, side = twins.get(me[0], (None, 0.0))
+                    for k, ((i_, w2, nk), so) in enumerate(zip(necks, outer)):
+                        if i_ == twin and w2 == me[1]:
+                            f2 = np.minimum(f2, side * W[:, 1])
+                        elif k != at:
+                            m = _bbox_mask(W, [nk])
+                            if m.any():
+                                f2[m] = np.minimum(f2[m], so(W[m]) - (TIE + ov if k < at else -TIE))
                     return f2
                 sh = clip(shell, lambda W, f=sfield: f(W) + ov, True, band=1.5, nsub=nsub_wall)
                 if sh.n_cells:

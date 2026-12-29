@@ -69,7 +69,7 @@ def fetched_text(res):
 
 
 # ------------------------------------------------------------------ zápis
-EVAL = 3        # verze vyhodnocení testů a studií; po její změně si krok CFD starší vyhodnocení sám obnoví (renew)
+EVAL = 4        # verze vyhodnocení testů a studií; po její změně si krok CFD starší vyhodnocení sám obnoví (renew)
 # skupiny stěn a řezy, jak je pojmenovaly skripty
 NAMES = {"virice": "vířiče", "kanaly": "kanály",
          "rez_auto": "středem auta", "rez_shora": "shora", "rez_uplav": "úplav za autem",
@@ -207,6 +207,8 @@ def evaluate_test(batch, root=None):
     if summ is None:
         no_summary(log_solve, stage, add)
     else:
+        if same_turbulence(log_solve):
+            summ["warnings"] = [w for w in summ.get("warnings") or [] if "jiny model turbulence" not in str(w)]
         item = ce.load_item(batch, slug_, root)
         rows = settings_rows(info, summ, log_solve, ct._json(os.path.join(res_dir, "probe.json")) or {})
         bad = [r for r in rows if r[3] is False]
@@ -225,13 +227,15 @@ def evaluate_test(batch, root=None):
         if lost_parts(info, summ)[2]:                                  # hlásí to i síťovač; stačí jednou, s vysvětlením
             lines[:] = [r for r in lines if not r[1].startswith("Síť: díly bez ploch")]
         good = [r for r in ce.speed_rows(item) if not r["bad"]]
-        if ((batch.get("test") or {}).get("test") or {}).get("pair"):
+        if "pair" in (batch["test"].get("test") or {}):          # do 28. 12. 2026 se víc uzlů zkoušelo zvlášť
+            pair = (report(batch, root) or {}).get("pair")
+        else:
             pair = check_pair(item, base, good, add)
         held = batch["test"].get("held")
         if held:
-            add("POZOR" if held["free"] else "OK", "Uzel %s, který čekal na zkoušku víc uzlů, hlásil Chronos jako %s."
-                % (held["node"], "volný – mohl si ho vzít někdo jiný" if held["free"] else "obsazený"))
-        no_study = _estimates(batch, info, cells, log_mesh, base, minfo, good, (pair or {}).get("loss"), add)
+            add("POZOR" if held["free"] else "OK", "Uzel %s, který při síťování jen čekal, hlásil Chronos jako %s." % (
+                held["node"], "volný – mohl si ho vzít někdo jiný" if held["free"] else "obsazený"))
+        no_study = _estimates(batch, info, cells, log_mesh, base, minfo, good, add)
         if old_meshes(batch):
             no_study = "sítě se od něj změnily, pusť nový test"
         elif plain_hexcore(minfo, log_mesh):
@@ -246,11 +250,20 @@ def evaluate_test(batch, root=None):
     elif summ is not None and stage == "done":
         short += " Dávku aut zatím nespouštěj: %s." % no_study if no_study else " Dávka aut se může spustit."
     t = batch.get("test") or {}
-    title = "Test simulací %s – %s, síť %s, uzel %s" % (
+    title = "Test simulací %s – %s, síť %s, uzly %s" % (
         batch["id"], t.get("label", "?"), cbt.mesh_preset(cbt.item_mesh(batch, slug_))["label"].lower(),
-        t.get("node") or "?")
+        cbt.used_nodes(batch) or t.get("node") or "?")
     return write_report(batch, root, title, verdict_of(lines, [stage]), lines, tables, short,
                         runs={slug_: run_id(state)}, no_study=no_study, pair=pair)
+
+
+def same_turbulence(log_solve):
+    """Mají všechny části výpočtu stejný model turbulence (řádky Model v logu)? Skripty do 28. 12. 2026 porovnávaly celý
+    vypsaný stav a hlásily rozdíl i u stejného nastavení, protože po načtení případu v něm Fluent uvádí víc položek."""
+    keys = [r"'%s': ['\"]*([^'\",}]*)" % k for k in ("model", "k_omega_model", "transition_module")]
+    said = {tuple(m and m.group(1) for m in (re.search(rx, line) for rx in keys + [
+        r"'curvature_correction': \{'enabled': (\w+)"])) for line in re.findall(r"^>> Model: (.*)$", log_solve, re.M)}
+    return len(said) == 1
 
 
 def no_summary(log_solve, stage, add):
@@ -263,13 +276,27 @@ def no_summary(log_solve, stage, add):
         add("INFO", "Výpočet se nespustil (síť nevznikla).")
 
 
+def solve_runs(base):
+    """Výpočet podle env.txt: {část ("" = od první rychlosti, "cast_1" … = další rychlosti zároveň): {"nodes": [uzly],
+    "peak": největší obsazená paměť některého z nich [GB]}}."""
+    out = {}
+    for part, name, v in re.findall(r"^(?:(cast_\d) )?(uzly|spicka pameti (?!sit)\S+): (.*)$",
+                                    ct._text(os.path.join(base, "env.txt")) or "", re.M):
+        r = out.setdefault(part, {"nodes": [], "peak": 0.0})
+        if name == "uzly":
+            r["nodes"] = v.split()
+        else:
+            r["peak"] = max(r["peak"], int(v.split()[0]) / 1024.0)
+    return out
+
+
 def peak_memory(base):
-    """Špička paměti uzlu [GB] {"sit", "vypocet"} z env.txt; síť může mít víc pokusů, platí největší."""
-    peak = {}
-    for k, v in re.findall(r"^spicka pameti (sit|vypocet): (\d+) MB",
-                           ct._text(os.path.join(base, "env.txt")) or "", re.M):
-        peak[k] = max(int(v) / 1024.0, peak.get(k, 0.0))
-    return peak
+    """Špička paměti uzlu [GB] {"sit", "vypocet"} z env.txt; síť může mít víc pokusů a výpočet víc uzlů, platí
+    největší."""
+    mesh = re.findall(r"^spicka pameti sit: (\d+) MB", ct._text(os.path.join(base, "env.txt")) or "", re.M)
+    out = {"sit": max((int(v) / 1024.0 for v in mesh), default=0.0),
+           "vypocet": max((r["peak"] for r in solve_runs(base).values()), default=0.0)}
+    return {k: v for k, v in out.items() if v}
 
 
 # co Fluent zrovna dělal, podle poslední zprávy skriptu v logu
@@ -284,7 +311,7 @@ def peak_phase(base):
     for ln in (ct._text(os.path.join(base, "pamet.log")) or "").splitlines():
         p = ln.split(None, 3)
         step = p[0].replace("./log.", "") if len(p) == 4 and p[2].isdigit() else ""     # do 26. 12. 2026 "./log.solve"
-        key = {"mesh": "sit", "solve": "vypocet"}.get(step)
+        key = "sit" if step == "mesh" else "vypocet" if step.split("/")[-1] == "solve" else None
         if key and int(p[2]) > best.get(key, (0, ""))[0]:
             best[key] = int(p[2]), next((name for rx, name in DOING if re.search(rx, p[3])), "")
     return {k: phase for k, (_mb, phase) in best.items() if phase}
@@ -296,80 +323,72 @@ def node_memory(base):
     return float(int(m.group(1)) - int(m.group(2))) if m else cbt.SYSTEM_GB
 
 
-# proč výpočet přes víc uzlů vůbec nenaběhl (log řešiče; stejné vzory má run_item.sh)
-NO_LICENCE = re.compile(r"license not available|Unable to (check ?out|obtain) .*licen[cs]e|LICENSE MANAGER ERROR|"
-                        r"licen[cs]e (checkout|request) failed|Unexpected license problem", re.I)
-
-
 def check_pair(item, base, good, add):
-    """Zkouška výpočtu přes víc uzlů na konci testu (na clusteru složka uzly/): stejný výpočet, jen 60 iterací.
-    Vrací {"ok", "text" (co nefunguje), "loss" (ztráta na spojení uzlů pro cbt.speedup, None = nezměřená)}, nebo
-    None, když se nezkoušela."""
-    env = dict(re.findall(r"^(zkouska [a-z0-9 ]+|skupina uzlu): (.*)$", ct._text(os.path.join(base, "env.txt")) or "",
-                          re.M))
-    nodes, left = env.get("zkouska uzly", "").split(), czech(env.get("zkouska vynechane uzly", ""))
-    for spare, why in re.findall(r"^nahradni uzel: (\w+) \((.*)\)$", ct._text(os.path.join(base, "env.txt")) or "",
-                                 re.M):
-        add("INFO", "Zkoušku víc uzlů počítal náhradní uzel %s: %s." % (spare, czech(why)))
-    if len(nodes) < 2 and "neodpovídá" not in left:
-        if left:
-            add("POZOR", "Výpočet přes víc uzlů se nevyzkoušel: %s." % left)
-        elif "skupina uzlu" not in env:
-            add("INFO", "Výpočet přes víc uzlů se nezkoušel, test měl jen jeden uzel. Potřebují ho nejjemnější sítě – "
-                        "vyzkouší ho test se dvěma zaškrtnutými uzly.")
+    """Výpočet přes víc uzlů: spojily se všechny, běžely další rychlosti zároveň, jak rychle počítaly a kolik zabraly
+    paměti? Vrací {"ok", "text" (co nefunguje), "nodes" (na kolika uzlech běžel)}, nebo None, když měl test jen jeden
+    uzel."""
+    summ, env = item["summary"], ct._text(os.path.join(base, "env.txt")) or ""
+    log, runs = ct._text(os.path.join(base, "run.log")) or "", solve_runs(base)
+    group = (re.findall(r"^skupina uzlu: ([^(\n]*)", env, re.M) or [""])[0].split()
+    if len(group) < 2:
+        add("INFO", "Výpočet přes víc uzlů se nezkoušel, test měl jen jeden uzel. Vyzkouší ho test na stejných "
+                    "uzlech, jaké potom dostane dávka.")
         return None
-    log = ct._text(os.path.join(item["dir"], "uzly.log")) or ""
-    summ = ct._json(os.path.join(item["dir"], "uzly.json")) or {}
-    case, why = next(iter(summ.get("cases") or []), {}), ""
-    if len(nodes) < 2:
-        why = left
-    elif not summ.get("ok"):
-        err, ran = re.findall(r"^>> CHYBA: (.*)$", log, re.M), re.search(r"^>> ", log, re.M)
-        if err:
-            why = czech(err[-1][:200])
-        elif ran:
-            why = "Fluent skončil uprostřed výpočtu"
-        elif NO_LICENCE.search(log):
-            why = "chybí volné licence ANSYS pro víc jader"
-        else:
-            why = "uzly %s se nespojily" % " a ".join(nodes)
-    if why:
-        why = why.rstrip(".") + "."
-        add("POZOR", "Výpočet přes víc uzlů nefunguje: %s Nejjemnější sítě zatím spočítat nepůjdou." % (
-            why[0].lower() + why[1:]))
-        return {"ok": False, "text": why, "loss": None}
-    n, loss, parts, level = len(nodes), None, [], "OK"
-    one, many = next((r["case"].get("s_per_iter") for r in good if r["name"] == case.get("name")), None), case.get(
-        "s_per_iter")
-    if one and many:
-        gain = one / many
-        loss = min(max((n / gain - 1.0) / (n - 1), 0.0), 1.0)
-        parts.append("%s s na iteraci proti %s s na jednom, tedy %s (na větší síti bývá zrychlení větší)" % (
-            ce.num(many), ce.num(one), "%s× rychleji" % ce.num(gain, 2) if gain > 1.05 else "bez zrychlení"))
-        level = "OK" if gain > 1.05 else "POZOR"
-    peak = [int(m) / 1024.0 for m in re.findall(r"^zkouska spicka pameti(?: \w+)?: (\d+) MB", ct._text(
-        os.path.join(base, "env.txt")) or "", re.M) if int(m)]
-    if peak:
-        parts.append("paměť uzlů %s GB" % " a ".join("%.0f" % p for p in peak))
-    a, b = ce.history(item).get(case.get("name")), ce.history(item, "uzly.csv").get(case.get("name"))
-    if a and b:
-        its, i, j = np.intersect1d(a["it"], b["it"], return_indices=True)       # jedna iterace nestačí, síly kmitají
-        i, j = i[its >= 20], j[its >= 20]
-        if len(i):
-            e = max(abs(b[k][j].mean() - a[k][i].mean()) for k in ("D", "Lf", "Lr")) / abs(a["D"][i].mean())
-            level = level if e < 0.03 else "POZOR"
-            parts.append("v iteracích %d–%d se síly od výpočtu na jednom uzlu liší v průměru o %s %% odporu" % (
-                b["it"][j[0]], b["it"][j[-1]], ce.num(100.0 * e)))
-    if os.path.isfile(os.path.join(base, "log.spojeni1")):
+    for spare, why in re.findall(r"^nahradni uzel: (\w+) \((.*)\)$", env, re.M):
+        add("INFO", "Místo uzlu ze skupiny počítal %s: %s." % (spare, czech(why)))
+    n, why = summ.get("nodes") or 1, [czech(t) for t in re.findall(r"^vynechane uzly: (.*)$", env, re.M)]
+    if "licence" in log:
+        why.append("chybí volné licence ANSYS pro tolik jader")
+    elif "se nespojily" in log:
+        why.append("uzly se nespojily")
+    why = "; ".join(why) or "důvod je v logu výpočtu"
+    if n < 2:
+        add("POZOR", "Výpočet přes víc uzlů nefunguje: %s. Auta, která se nevejdou na jeden uzel, zatím spočítat "
+                     "nepůjdou." % why)
+        return {"ok": False, "text": why[0].upper() + why[1:] + ".", "nodes": 1}
+    level, first = "OK" if n >= len(group) else "POZOR", next(
+        (r for r in good if r["v"] == cc.FIRST_SPEED and (r["case"].get("nodes") or 1) == n), None)
+    alone = next((r for r in good if r["case"].get("nodes") == 1), None)
+    parts = []
+    if first:
+        parts.append("%g m/s po %s s na iteraci" % (first["v"], ce.num(first["case"]["s_per_iter"])))
+        if alone:
+            parts[-1] += ", tedy %s× rychleji než na jednom" % ce.num(
+                alone["case"]["s_per_iter"] / first["case"]["s_per_iter"], 2)
+    split = [p for p in summ.get("split") or [] if p.get("cases")]
+    rows = [[r for r in good if r["name"] in p["cases"]] for p in split]
+    if len(split) > 1 and all(rows):
+        parts.append("potom %s zároveň, %s" % (ce.phase_text(" ".join("v = %g m/s" % r["v"] for rs in rows
+                                                                      for r in rs)).replace(" + ", " a "),
+                                               " a ".join("na %d %s po %s s" % (
+                                                   p.get("nodes") or 1, "uzlu" if (p.get("nodes") or 1) == 1 else
+                                                   "uzlech", ce.num(rs[0]["case"]["s_per_iter"]))
+                                                          for p, rs in zip(split, rows))))
+    elif "se vypocet nespustil" in log:
+        level = "POZOR"
+        parts.append("druhá polovina uzlů se nespustila, další rychlosti proto běžely po sobě")
+    else:
+        parts.append("další rychlosti běžely po sobě")
+    card = re.search(r"^spojeni .*?: .*?(\w+) (\d+) Mb/s", env, re.M)
+    if card:
+        parts.append("spojuje je síťová karta %s (%s Gb/s)" % (card.group(1), ce.num(int(card.group(2)) / 1000.0, 0)))
+    if runs:
+        parts.append("paměť uzlů je nejvýš %.0f GB" % max(r["peak"] for r in runs.values()))
+    if os.path.isfile(os.path.join(base, "log.spojeni1")) and n == len(group):
         parts.append("uzly se spojily až jiným způsobem než obvykle (log.spojeni1)")
-    add(level, "Výpočet přes %d uzly (%s) funguje: %s." % (n, " + ".join(nodes), "; ".join(parts) or "doběhl"))
-    return {"ok": True, "text": "", "loss": loss}
+    add(level, "Výpočet přes %d %s funguje%s: %s." % (n, "uzly" if n < 5 else "uzlů", "" if n >= len(group) else
+                                                     ", test jich ale měl %d (%s)" % (len(group), why),
+                                                     "; ".join(parts)))
+    for err in dict.fromkeys(p["error"] for p in summ.get("split") or [] if p.get("error")):
+        add("POZOR", "Část výpočtu, která měla běžet zároveň s druhou, skončila chybou a počítala se znovu: %s." %
+            czech(err).rstrip("."))
+    return {"ok": True, "text": "", "nodes": n}
 
 
-def _estimates(batch, info, cells, log_mesh, base, minfo, good, loss, add):
-    """Paměť a čas ostrých sítí pro stejné auto podle toho, co test opravdu potřeboval. loss = změřená ztráta na
-    spojení uzlů, nebo None. Vrací důvod, proč by dávka na výchozí síti nešla spočítat, nebo "": výpočet se rozdělí na
-    tolik uzlů, kolik potřebuje, ale síť vzniká vždy na jednom."""
+def _estimates(batch, info, cells, log_mesh, base, minfo, good, add):
+    """Paměť a čas ostrých sítí pro stejné auto podle toho, co test opravdu potřeboval. Vrací důvod, proč by dávka na
+    výchozí síti nešla spočítat, nebo "": výpočet se rozdělí na tolik uzlů, kolik potřebuje, ale síť vzniká vždy na
+    jednom."""
     peak, own, phase, out = peak_memory(base), node_memory(base), peak_phase(base), ""
     if peak:
         add("INFO", "Největší obsazená paměť uzlu: %s; z toho %.0f GB zabírá samotný uzel a asi %.0f GB spuštěný "
@@ -380,23 +399,40 @@ def _estimates(batch, info, cells, log_mesh, base, minfo, good, loss, add):
     if not cells:
         return out
     mil, faces = cells / 1e6, mesh_makeup(log_mesh)[1]
-    spi = [r["case"].get("s_per_iter") for r in good if r["case"].get("s_per_iter")]
-    solve = max(peak.get("vypocet", 0.0) - own, 0.0) / mil                                    # GB na milion buněk
-    if faces and spi and solve:
-        add("INFO", "Na milion buněk: %s s na iteraci a %s GB paměti (odhady počítají s %s s a %s GB), ploch na buňku "
-            "je %s (odhad %s)." % tuple(ce.num(v) for v in (
-                np.mean(spi) / mil, solve, cbt.SEC_PER_MCELL,
-                cbt.GB_PER_MCELL + cbt.GB_PER_MFACE * cbt.FACES_PER_CELL, faces / cells, cbt.FACES_PER_CELL)))
+    # paměť na milion buněk ukáže nejlíp část na nejmíň uzlech; pace = kolikrát jsou iterace pomalejší, než je odhad
+    part = min(((max(len(r["nodes"]), 1), r["peak"]) for r in solve_runs(base).values() if r["peak"]), default=None)
+    solve = max(part[1] - own - cbt.GROUP_GB * (part[0] > 1), 0.0) * part[0] / mil if part else 0.0
+    timed = [r["case"] for r in good if r["case"].get("s_per_iter")]
+    pace = [cbt.pace_of(info.get("setup"), c["s_per_iter"], mil, c.get("nodes") or 1, c.get("eval_s_per_iter"))
+            for c in timed]
+    pace = float(np.mean(pace)) if pace else None
+    spent = [c["eval_s_per_iter"] for c in timed if c.get("eval_s_per_iter") is not None]
+    if spent:
+        add("INFO", "Vyhodnocení sil a tepla zabere %s s na iteraci." % ce.num(max(spent)))
+    if faces and pace and solve:
+        add("INFO", "Počítání iterací trvá %s× tolik co podle odhadu. Na milion buněk je potřeba %s GB paměti "
+            "(odhad %s GB), ploch na buňku je %s (odhad %s)." % (ce.num(pace, 2), *(ce.num(v) for v in (
+                solve, cbt.GB_PER_MCELL + cbt.GB_PER_MFACE * cbt.FACES_PER_CELL, faces / cells,
+                cbt.FACES_PER_CELL))))
     want = info.get("mesh_cells")                # odhad pro tohle auto na všech sítích; starší testy ho nemají
     if not want or old_meshes(batch):
         return out
     ratio = mil / want[info["mesh"]]
     add("OK" if 0.8 <= ratio <= 1.25 else "POZOR", "Síť má %s mil. buněk, odhad pro tohle auto byl %s mil." % (
         ce.num(mil, 2), ce.num(want[info["mesh"]], 2)))
+    mesh_slow = float(minfo.get("seconds") or 0.0) / 3600.0 / cbt.estimate(None, cells=mil)["mesh_h"] or 1.0
     for key in ("fine", "finest", "extra"):
         label, n = cbt.MESH_PRESETS[key]["label"], want[key] * ratio
-        k, least = cbt.estimate(info.get("setup"), key, cells=want[key])["nodes"], 1
+        k = least = cbt.estimate(info.get("setup"), key, cells=want[key])["nodes"]
         txt, level = "%s síť vyjde pro tohle auto asi na %s mil. buněk" % (label, ce.num(n)), "INFO"
+        mesher = peak.get("sit", own) + cbt.MESHER[1] * (n - mil)
+        if mesher > cbt.NODE_GB:
+            main = key == cbt.DEFAULT_MESH
+            add("POZOR" if main else "INFO", txt + ". Spočítat ji nepůjde: při vzniku by potřebovala asi %.0f GB "
+                                                   "paměti a uzel má %.0f GB." % (mesher, cbt.NODE_GB))
+            if main:
+                out = "%s síť by se při vzniku nevešla do paměti uzlu" % label.lower()
+            continue
         if solve:
             least = cbt.nodes_for(solve * n, own)
             level = "OK" if least <= k else "INFO"
@@ -404,17 +440,15 @@ def _estimates(batch, info, cells, log_mesh, base, minfo, good, loss, add):
                                            " na každém z %d uzlů" % max(k, least))
             if least > k:
                 txt += " (odhad počítal s %d, další volný uzel si výpočet vezme sám)" % k
-        if spi:
-            gain = cbt.speedup(max(k, least), n, *(() if loss is None else (loss, mil)))
-            txt += " a %s na auto se třemi rychlostmi" % ce.hours_text(tuple(
-                (float(np.mean(spi)) * cbt.iterations(cbt.ITER, 3, i) / gain + float(minfo.get("seconds") or 0.0))
-                * n / mil / 3600.0 for i in ("min", "max")))
+        if pace:
+            took = []
+            for i in sorted({max(k, least), max(k, least, 4), cbt.MAX_GROUP}):
+                e = cbt.estimate(dict(info.get("setup") or {}, speeds=list(cc.SPEEDS)), key, None, i, n, pace=pace)
+                more = (mesh_slow - 1.0) * e["mesh_h"]
+                took.append("na %d %s %s" % (i, "uzlu" if i == 1 else "uzlech", ce.hours_text(
+                    (e["hours_min"] + more, e["hours"] + more))))
+            txt += ". Tři rychlosti potrvají " + ", ".join(took)
         add(level, txt + ".")
-        mesher = peak.get("sit", own) + cbt.MESHER_GB * (n - mil)
-        if mesher > cbt.NODE_GB:
-            add("POZOR", "%s síť by se při vzniku nevešla do paměti uzlu (asi %.0f GB)." % (label, mesher))
-            if key == cbt.DEFAULT_MESH:
-                out = "%s síť by se při vzniku nevešla do paměti uzlu" % label.lower()
     return out
 
 
@@ -532,6 +566,11 @@ def settings_rows(info, summ, log_solve, probe):
         "Transition SST" if trans else "k-ω SST s přechodem (%s)" % gamma.group(1) if sst and gamma else "k-ω SST"
         if sst else vis[:60] or "?", None if not vis else (trans or bool(gamma)) if setup["turb"] != "sst"
         else sst and not gamma)
+    if "curvature" in info:
+        on = re.search(r"'curvature_correction': \{'enabled': (true|false)", vis)
+        row("Oprava na zakřivení proudnic", "zapnutá" if info["curvature"] else "vypnutá",
+            "?" if not on else "zapnutá" if on.group(1) == "true" else "vypnutá",
+            None if not on else (on.group(1) == "true") == bool(info["curvature"]))
     tu, ratio = _number(_find(inlet, ["turbulent_intensity"])), _number(_find(inlet, ["turbulent_viscosity_ratio"]))
     row("Turbulence na vstupu", "%s %%, poměr viskozit %g" % (ce.num(setup["tu"], 2), cbt.VISC_RATIO),
         "?" if tu is None or ratio is None else "%s %%, poměr viskozit %g" % (ce.num(100 * tu, 2), ratio),
@@ -664,10 +703,11 @@ def check_solve(item, info, summ, cells, add):
         add("OK" if not miss else "INFO" if tiny else "POZOR", "Díly auta v síti: %d z %d%s%s." % (
             len(parts), len(parts) + len(miss), " – chybí " + ", ".join(miss) if miss else "", "; je z toho vidět jen "
             "%.0f mm² a síť to připojila k sousednímu dílu, celkové síly to nemění" % lost if tiny else ""))
-    fine, bad = summ.get("fine_parts") or {}, ce.fine_text(summ)
+    fine, bad = summ.get("fine_parts") or {}, ce.fine_text(summ, info)
     if fine:
-        add("POZOR" if bad else "OK", "%s." % ("; ".join(bad) if bad else ", ".join(
-            "%s mají v síti %.0f %% plochy" % (ce.FINE[z], 100 * share) for z, share in fine.items())).capitalize())
+        text = "; ".join(bad) if bad else ", ".join(
+            "%s mají v síti %.0f %% plochy" % (ce.fine_name(z, info), 100 * share) for z, share in fine.items())
+        add("POZOR" if bad else "OK", text[0].upper() + text[1:] + ".")
     ex = summ.get("volume_extra")
     if ex is not None:
         add("OK" if abs(ex) <= 0.1 else "POZOR", "Objem vzduchu proti geometrii: %+.1f %% objemu auta "

@@ -15,7 +15,8 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QFileDialog, QHBoxLay
 from .car_panel import CarLeft, CarSetupPanel, CarStep, plural
 from .editor2d import Editor2D, ViewState
 from .exp_panel import ExperimentsPanel
-from .model import EDITABLE, STAGE_LABEL, Controller
+from .geometry import Design
+from .model import DATA_KEYS, EDITABLE, STAGE_LABEL, Controller
 from . import experiments, rules
 from .platform_step import load_platform
 from .theme import K
@@ -81,6 +82,8 @@ class MainWindow(QMainWindow):
     _rulesDone = Signal(object)
     _updateChecked = Signal(object, bool)      # výsledek kontroly aktualizací, tichá kontrola
     _exportDone = Signal(object)               # (cesta, (síť, info) | výjimka | None = zrušeno)
+    _fitTick = Signal(str)                     # co automatická oprava zrovna dělá
+    _autoDone = Signal(object)                 # (model, návrh, výsledek automatické úpravy nebo None, kdo ho převezme)
 
     def __init__(self):
         super().__init__()
@@ -92,6 +95,8 @@ class MainWindow(QMainWindow):
         self._after_load = None
         self.rule_results, self.rule_focus, self.rule_highlight = [], None, False
         self._pick = None          # výběr bodů kanálu ve 3D: {"what": "new"|"a"|"b", "a": cíl}
+        self._auto_busy = False    # běží automatická úprava tvaru (interiér do karoserie, zaoblení přídě)
+        self._fitted = None        # (opravený návrh, jde vrátit) – dokud ho uživatel nezmění
         self.resize(1600, 960)
         self.setMinimumSize(1200, 720)
         self._build_menu()
@@ -619,6 +624,10 @@ class MainWindow(QMainWindow):
         self.strip.selected.connect(lambda i: self.vs.set(station=i, sec_pt=None))
         self.strip.addRequested.connect(self.p_sec.add_station)
         self.strip.removeRequested.connect(self.p_sec.remove_station)
+        self.view3d.lineClicked.connect(self.start_line_pick)
+        self.view3d.pointAdded.connect(self.editor.add_curve_point)
+        self.view3d.pointDelete.connect(self.editor.delete_selected)
+        self.p_sec.lineRequested.connect(self.start_line_pick)
         self.chan_strip.selected.connect(lambda i: self.vs.set(ch_sec=i, ch_pt=None, ch_item=None))
         self.chan_strip.addRequested.connect(self.p_chan.add_section)
         self.chan_strip.removeRequested.connect(self.p_chan.remove_section)
@@ -653,6 +662,14 @@ class MainWindow(QMainWindow):
         c.colliderReady.connect(self._rules_timer.start)
         c.notice.connect(self.flash)
         c.collisionBlocked.connect(self._collision_blocked)
+        self._fitTick.connect(lambda text: self._show_fit(text, color="acc"))
+        self._autoDone.connect(self._auto_ready)
+        self.p_side.nose.clicked.connect(self.round_nose)
+        self.p_sec.nose.fix.clicked.connect(self.round_nose)
+        self.view3d.fitClicked.connect(self.fit_interior)
+        self.rules_popup.fitClicked.connect(self.fit_interior)
+        for p in (self.p_side, self.p_plan):
+            p.layout_block.fitClicked.connect(self.fit_interior)
         self._models_changed()
         self._undo_state()
 
@@ -742,7 +759,10 @@ class MainWindow(QMainWindow):
             return
         changed = stage != self.vs.stage
         self.vs.stage = stage
-        if self._pick is not None and stage != ("experiments" if self._pick["what"] == "vg" else "channels"):
+        if changed and stage == "sections":
+            self.vs.side_sel = None                   # panel začne průřezem, ne bodem z Bočního obrysu
+        if self._pick is not None and stage != {"vg": "experiments", "line": "sections"}.get(self._pick["what"],
+                                                                                             "channels"):
             self._end_pick(None)
         cfd = stage == "cfd"
         if not cfd:
@@ -984,12 +1004,21 @@ class MainWindow(QMainWindow):
         if self.ctrl.platform is None:
             return
         d = self.ctrl.design()
+        if self._fitted is not None and d is not self._fitted[0] and not self._auto_busy:
+            self._fitted = None                    # opravený návrh se dál změnil, výsledek opravy už neplatí
+            self._show_fit()
         n = len(d.st_u)
         if n and self.vs.station >= n:
             self.vs.station = n - 1
-        if not self.view3d.results_mode:
+        if self.vs.line is not None and self.vs.line >= len(d.lines):
+            self.vs.line = self.vs.line_pt = None
+        elif self.vs.line_pt is not None and self.vs.line_pt >= len(d.lines[self.vs.line]["knots"]):
+            self.vs.line_pt = None
+        if self.vs.side_sel and self.vs.side_sel[1] >= len(d.top if self.vs.side_sel[0] == "top" else d.bottom):
+            self.vs.side_sel = None
+        if not self.view3d.results_mode:                                # u podélné čáry se průřez neoznačuje
             self.view3d.update_design(self.car.design() if self.car.active else d,
-                                      -1 if self.car.active else self.vs.station)
+                                      -1 if self.car.active or self.vs.line is not None else self.vs.station)
         self.p_side.refresh(d)
         self.p_plan.refresh(d)
         self.p_sec.refresh(d)
@@ -1233,6 +1262,21 @@ class MainWindow(QMainWindow):
         self.p_exp.set_picking(True)
         self.flash("Klikněte ve 3D na místo, kam řada vířičů přijde. Esc = zrušit.")
 
+    def start_line_pick(self):
+        """Klik ve 3D na místo, kudy povede nová podélná čára; druhé stisknutí tlačítka výběr zruší."""
+        if self._pick is not None:
+            self._end_pick("Výběr zrušen.")
+            return
+        if self.ctrl.platform is None:
+            return
+        if self.view3d.render_mode:
+            self.set_render(False)
+        if not self.view3d.isVisible():
+            self.set_split(True)
+        self._pick = {"what": "line", "a": None}
+        self.view3d.set_pick_mode("line")
+        self.flash("Klikněte ve 3D na místo, kudy čára povede. Esc = zrušit.")
+
     def _pick_hint(self):
         what = self._pick["what"]
         if what == "b" or (what == "new" and self._pick["a"] is not None):
@@ -1262,6 +1306,10 @@ class MainWindow(QMainWindow):
         if what == "vg":
             self._end_pick("Řadu jde přetáhnout myší, klávesa Delete ji smaže.")
             self.p_exp.add_at(tgt["p"])
+            return
+        if what == "line":
+            self._end_pick(None)
+            self.editor.add_line_at(*self.ctrl.design().surface_col(tgt["p"]))
             return
         if what == "new" and self._pick["a"] is None:
             self._pick["a"] = tgt
@@ -1350,12 +1398,92 @@ class MainWindow(QMainWindow):
         self._update_rule_marks()
         self._show_collisions()
 
+    # ------------------------------------------------------------ automatické úpravy tvaru
+    def _auto_start(self, make, ready):
+        """Automatická úprava tvaru ve vlákně: make(návrh, platforma, kolize dílů) vrátí výsledek s novými daty etap
+        (data). Když se návrh mezitím nezmění, použije se jako jeden krok zpět. ready(výsledek) ho potom převezme
+        v hlavním vlákně, None = nepoužil se."""
+        import threading
+        from . import collision
+        shown, plat, model = self.ctrl.design(), self.ctrl.platform, self.ctrl.model
+        d = Design(shown.data)
+        d.tubes                                    # kanály a clonu vyhodnotit v hlavním vlákně
+        self._auto_busy = True
+        for b in (self.p_side.nose, self.p_sec.nose.fix):
+            b.setEnabled(False)
+
+        def work():
+            try:
+                res = make(d, plat, collision.get(plat))
+            except Exception:  # noqa: BLE001 – automatická úprava nesmí shodit editor
+                traceback.print_exc()
+                res = None
+            self._autoDone.emit((model, shown, res, ready))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _auto_ready(self, payload):
+        model, shown, res, ready = payload
+        now = self.ctrl.design()
+        if res is None:
+            self.flash("Automatická úprava se nepovedla.")
+        elif self.ctrl.model is not model or any(now.data.get(k) != shown.data.get(k) for k in DATA_KEYS):
+            self.flash("Návrh se mezitím změnil, úprava se nepoužila.")
+            res = None
+        else:
+            self.ctrl.set_stages(res.data)
+        ready(res)
+        self._auto_busy = False
+        for b in (self.p_side.nose, self.p_sec.nose.fix):
+            b.setEnabled(True)
+
+    def fit_interior(self):
+        """Tlačítko Opravit: poloha interiéru, podběhy a tvar karoserie se upraví tak, aby se interiér vešel
+        (fairing.fit_interior). Po opravě totéž tlačítko vrátí předchozí tvar."""
+        if self._auto_busy or self.ctrl.platform is None:
+            return
+        if self._fitted is not None:
+            if self._fitted[1]:
+                self.ctrl.undo()
+            return
+        from . import fairing
+        self.rules_popup.hide()
+        self._show_fit("Připravuji opravu…", color="acc")
+        self._auto_start(lambda d, plat, col: fairing.fit_interior(d, plat, col, self._fitTick.emit), self._fit_ready)
+
+    def _fit_ready(self, res):
+        if res is None:
+            self._show_fit()
+            return
+        self._fitted = (self.ctrl.design(), bool(res.data))
+        self._show_fit(res.headline(), "Vrátit" if res.data else "", "acc" if res.ok else "amber", res.steps())
+        self.flash(res.headline() + ".")
+
+    def round_nose(self):
+        """Tlačítko Zaoblit a zjemnit příď (nose.soft_nose, asi vteřina)."""
+        if self._auto_busy or self.ctrl.platform is None:
+            return
+        from . import nose
+        self.flash("Zaobluji příď…")
+        self._auto_start(nose.soft_nose, lambda res: res and self.flash(res.headline() + "."))
+
+    def _show_fit(self, text="", button="", color="red", steps=()):
+        """Stav opravy do proužku ve 3D a do panelů Rozmístění dílů; bez textu zpátky přesah interiéru."""
+        self.view3d.set_fit(dict(text=text, button=button, color=color, steps=steps) if text else None)
+        r = next((r for r in self.rule_results if r.key == "interier"), None)
+        if not text and r is not None and r.status != "ok":
+            text = "Interiér se nevejde do karoserie." if r.status == "fail" else "Interiér: %s k povrchu karoserie." % r.value
+            button = "Opravit"
+        for p in (self.p_side, self.p_plan):
+            p.layout_block.set_fit(". ".join([text] + [s[:1].upper() + s[1:] for s in steps]), button, color)
+
     def _show_collisions(self):
         """Kolize dílů z kontroly pravidel do panelů Rozmístění (upozornění a tlačítko k odsunutí)."""
         r = next((r for r in self.rule_results if r.key == "ulozeni"), None)
         items = (r.data or []) if r is not None else []
         for p in (self.p_side, self.p_plan):
             p.layout_block.set_collisions(items)
+        if not self._auto_busy and self._fitted is None:
+            self._show_fit()
 
     def run_rules(self):
         if self.ctrl.platform is None or not self.ctrl.models:
@@ -1651,23 +1779,39 @@ class MainWindow(QMainWindow):
 
     # ================================================================== nápověda
     def show_controls(self):
-        QMessageBox.information(self, "Ovládání", (
+        """Nápověda k ovládání v okně s posuvníkem (celá by se na obrazovku nevešla)."""
+        import re
+        from html import escape
+        from PySide6.QtWidgets import QDialog, QTextBrowser
+        text = (
             "2D pohledy (Bok, Půdorys, Čelo)\n"
             "• tažení bodu levým tlačítkem – úprava tvaru\n"
             "• Shift + tažení – pouze svislý posun bodu v boku\n"
             "• dvojklik na prázdné místo – přidání bodu\n"
             "• Delete nebo pravé tlačítko na bodu – smazání bodu\n"
             "• kolečko – zoom, pravé/prostřední tlačítko – posun, F – přizpůsobit\n\n"
-            "• tažení interiéru nebo heatboxu – posun dílu\n\n"
-            "Čelo: průřez je volná křivka. Zelené čtverečky (napojení na boční obrys) jsou pevné, "
-            "tyrkysový kosočtverec (napojení na půdorys) se posouvá jen svisle. Body nad 100 % výšky "
+            "• tažení interiéru nebo heatboxu – posun dílu (interiér drží střed auta, jde jen po délce a na výšku)\n\n"
+            "3D pohled v krocích Boční obrys a Průřezy: body bočního obrysu (zelené) a podélných čar (fialové) jdou táhnout "
+            "přímo na karoserii – za bod volně, za barevnou šipku jen podél jedné osy. Dvojklik na obrysu nebo na čáře "
+            "přidá bod, Delete ho smaže. Boční obrys určuje výšku všech průřezů, ty se mění s ním.\n\n"
+            "Čelo: průřez je volná křivka. Zelené čtverečky jsou výška bočního obrysu v místě průřezu, tažením nahoru "
+            "a dolů se mění. Tyrkysový kosočtverec (napojení na půdorys) se posouvá jen svisle. Body nad 100 % výšky "
             "vystoupí nad boční obrys (např. blatníky). Pravé tlačítko na bodu nebo na čáře: ostrá hrana a ostré "
             "spojení bodů (rovná úsečka), stejně i v panelu vpravo. Pás pod pohledem začíná průřezem přídě a končí "
             "průřezem zádě.\n\n"
             "Odtržení proudu: panel průřezu zádě ukazuje, jestli je hrana zádě ostrá a jestli se k ní karoserie "
             "zužuje nejvýš o 12°, na bocích za kolem o 10° – tak má proud vydržet až na konec a odtrhnout se vždy na "
-            "stejném místě. Kde je sklon větší, vede v Boku a Půdorysu čárkovaná čára, za kterou by tvar neměl "
-            "klesnout; tlačítko Pozvolný ostrý konec ho na ni upraví.\n\n"
+            "stejném místě. Strmější tvar upraví tlačítko Pozvolný ostrý konec. Tenké čáry u zádě v Boku a Půdorysu "
+            "ukazují úhly 5 až 30°, každá začíná tam, odkud je obrys strmější než ona.\n\n"
+            "Podélné čáry: v kroku Průřezy tlačítko Podélná čára vlevo dole ve 3D a klik na karoserii. Čára vede po celé "
+            "délce auta na obou bocích a její body karoserii plynule tvarují. Na průřezech nezávisí: posunutý bod (plný) "
+            "drží svou polohu, i když se průřezy změní, a čára zase nemění je – výsledný tvar v Čele ukazuje čárkovaná "
+            "křivka. Prázdný bod je volný a řídí se průřezy. Delete smaže vybraný bod, bez výběru bodu celou čáru.\n\n"
+            "Zaoblení přídě: tlačítko Zaoblit a zjemnit příď (Boční obrys a průřez přídě) zaoblí její hrany co největším "
+            "poloměrem do 25 mm. Poloměry jdou změnit i ručně v poli Čelo nahoře a Čelo dole.\n\n"
+            "Interiér v karoserii: v neprůhledném režimu (O) je červeně vyznačené, kde z ní vyčnívá. Tlačítko Opravit "
+            "dole ve 3D, v Rozmístění a v Pravidlech posune interiér, stáhne podběhy ke kolům a zbytek dotvaruje tak, "
+            "aby čelní plocha auta vzrostla co nejméně.\n\n"
             "Historie: úpravy se dělají v rozpracovaném stavu. Uložit krok (Ctrl+Enter) přidá krok do historie – "
             "pokud vybraný krok už má pokračování, vznikne odbočka. Přepsat zapíše změnu do vybraného kroku "
             "a promítne ji do všech navazujících.\n\n"
@@ -1711,7 +1855,18 @@ class MainWindow(QMainWindow):
             "a výstupy uzavřou koncovými plochami potrubí. Odebrat ji jde pravým tlačítkem v seznamu.\n\n"
             "Pravidla: tlačítko v horní liště (Ctrl+R) – kontrola se přepočítává po každé úpravě. "
             "Klik na pravidlo zvýrazní místo porušení ve 3D i 2D (Ctrl+Shift+R zapne/vypne zvýraznění).\n\n"
-            "Pohledy 1–4, V vizualizace, O neprůhledný model, E úprava sítě, Ctrl+Z / Ctrl+Y zpět a znovu."))
+            "Pohledy 1–4, V vizualizace, O neprůhledný model, E úprava sítě, Ctrl+Z / Ctrl+Y zpět a znovu.")
+        dlg, view, close = QDialog(self), QTextBrowser(), text_button("Zavřít")
+        dlg.setWindowTitle("Ovládání")
+        view.setStyleSheet("QTextBrowser { background: transparent; border: none; padding: 4px 8px; }")
+        heads = re.sub(r"(^|\n\n)([^•:(\n]{2,45}?)(?= ?[:(])", r"\1<b>\2</b>", escape(text))     # témata tučně
+        view.setHtml(heads.replace("\n", "<br>"))
+        close.clicked.connect(dlg.accept)
+        v = QVBoxLayout(dlg)
+        v.addWidget(view, 1)
+        v.addWidget(close, 0, Qt.AlignRight)
+        dlg.resize(660, min(780, int(0.85 * self.screen().availableGeometry().height())))
+        dlg.exec()
 
     def show_about(self):
         from . import updater

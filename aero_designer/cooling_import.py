@@ -640,7 +640,9 @@ def _sample(P, n):
 
 
 def placement_violations(plat, duct_pts, hb_pts, off, sdf=None, interior_off=(0, 0, 0), arches=None):
-    """Porušení pravidel pro posun heatboxu off (soustava se posouvá s ním): dict {klíč: hloubka mm}."""
+    """Porušení pravidel pro posun heatboxu off (soustava se posouvá s ním): dict {klíč: hloubka mm}. arches = podběhy
+    karoserie, bez nich ty, které dostane nový model."""
+    from .geometry import FRESH_ARCHES
     from .platform_step import OVERHANG
     off = np.asarray(off, float)
     P = duct_pts + off
@@ -658,7 +660,7 @@ def placement_violations(plat, duct_pts, hb_pts, off, sdf=None, interior_off=(0,
     v["heatbox"] = float(max(0.0, plat.z_top - hlo[2], plat.x_min - hlo[0], hhi[0] - plat.x_max,
                              abs(hlo[1]) - plat.half_width if hlo[1] < -plat.half_width else 0.0))
     wv = 0.0
-    a = arches or {"gap": 2.0, "extra": 3.0, "lip": 5.0}
+    a = arches or FRESH_ARCHES
     for w in plat.wheels:
         r_out = w.r + a["gap"] + a["extra"] + a["lip"] + 1.5
         dist = np.hypot(P[:, 0] - w.cx, P[:, 2] - w.cz)
